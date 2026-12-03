@@ -938,10 +938,17 @@ to the writable ERF for the prefix. Other resources in that ERF are preserved.
 If Moonglow cannot identify the Merge option, it skips the upload and keeps
 the local export.
 The log gives the export path, ERF ID and reload result. Moonglow checks both
-resources before requesting the reload. If Sinfar's instance update changes
-playback settings on the same placed sounds, Moonglow lists the differences
-and requests the reload using the portal's copy. Missing resources, changes
-to sound placements and other unexpected differences stop the reload.
+resources before requesting the reload. Sinfar may omit the ARE's save counter
+from the download, so an omitted DWORD `Version` on the ARE root is accepted.
+The verifier also accepts reordered localized text variants when their keys and
+text bytes match.
+When Sinfar reports a completed instance update, Moonglow compares each
+eligible placeable or sound field with the saved project before this Ctrl+S
+and the portal copy before upload. The reload can go ahead if each difference
+is a pre-existing blueprint value and the import preserved the builder's edits.
+Moonglow can match a moved instance to its previous settings using a unique
+blueprint and tag. The log lists any retained portal values. Placement, XDATA
+and missing resources still block the reload if the downloaded copies differ.
 The portal account needs permission to reload the area.
 
 ## Where the settings are kept

@@ -4,6 +4,8 @@ use crate::{Log, SinfarSaveMode, Tab};
 use mg_core::{ResRef, ResType};
 use mg_module::Module;
 use mg_resman::ResKey;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -44,7 +46,7 @@ enum Job {
     Login { login: Login, remember: bool },
     Refresh,
     Logout,
-    Save { area: String, archive: Vec<u8> },
+    Save { area: String, archive: Vec<u8>, path: PathBuf, local_before: Option<Vec<u8>> },
 }
 enum Reply {
     Access { session: Result<(String, Vec<Erf>), String>, remembered: Option<std::io::Result<()>> },
@@ -73,6 +75,7 @@ impl Worker {
         let (tx, replies) = mpsc::channel();
         std::thread::spawn(move || {
             let mut session: Option<SignedIn> = None;
+            let mut unverified = BTreeMap::new();
             for job in requests {
                 let reply = match job {
                     Job::Login { login: (name, password), remember } => {
@@ -107,18 +110,24 @@ impl Worker {
                         }
                         Reply::Logout
                     }
-                    Job::Save { area, archive } => Reply::Message((|| {
+                    Job::Save { area, archive, path, local_before } => Reply::Message((|| {
                         let s = session
                             .as_ref()
                             .ok_or_else(|| format!("{area}: Upload skipped. {SIGN_IN}"))?;
                         let erf = destination(&s.erfs, &area)
                             .map_err(|e| format!("{area}: Upload skipped. {e}."))?;
                         let label = format!("{area} (ERF {})", erf.id);
-                        s.client
-                            .publish(erf, &area, &archive)
-                            .map(|m| format!("{label}: {m}"))
-                            .map_err(|e| format!("{label}: {e}"))
-                    })()),
+                        // An unsuccessful portal save must not turn a lost edit
+                        // into an unchanged field on the next Ctrl+S.
+                        let key = (erf.id, path, area.clone());
+                        let original = unverified.entry(key.clone()).or_insert(local_before);
+                        let result = s.client.publish(erf, &area, &archive, original.as_deref());
+                        if result.is_ok() {
+                            unverified.remove(&key);
+                        }
+                        result.map(|m| format!("{label}: {m}")).map_err(|e| format!("{label}: {e}"))
+                    })(
+                    )),
                 };
                 if tx.send(reply).is_err() {
                     break;
@@ -358,6 +367,7 @@ impl Portal {
         module: &Module,
         area: ResRef,
         mode: SinfarSaveMode,
+        local_before: Option<Vec<u8>>,
     ) -> Result<String, String> {
         let name = area.to_lowercase().to_string();
         if mode == SinfarSaveMode::Off {
@@ -378,7 +388,8 @@ impl Portal {
         let automatic = self.sign_in_for_save().map_err(|e| format!("{saved} {e}"))?;
         // The worker routes the saved bytes using the account active after
         // earlier jobs, including any sign-in still in progress.
-        self.queue(Job::Save { area: name, archive }).map_err(|e| format!("{saved} {e}"))?;
+        self.queue(Job::Save { area: name, archive, path, local_before })
+            .map_err(|e| format!("{saved} {e}"))?;
         let next = if automatic {
             "Signing in with the saved Sinfar login, then uploading if the prefix is writable."
         } else {
@@ -446,7 +457,7 @@ pub(super) fn save_with_test_login(origin: &str, archive: &[u8]) -> Result<Strin
         })),
         ..Portal::default()
     };
-    let queued = portal.saved(&module, area, SinfarSaveMode::UploadAndReload)?;
+    let queued = portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None)?;
     assert!(queued.contains("Signing in with the saved Sinfar login"));
     assert_eq!(
         std::fs::read(path.with_added_extension("sinfar").join("atcg.erf")).unwrap(),
@@ -515,7 +526,7 @@ mod tests {
             }
             if revision == 0 {
                 let message =
-                    portal.saved(&module, area, SinfarSaveMode::UploadAndReload).unwrap_err();
+                    portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None).unwrap_err();
                 assert!(
                     message.contains("Sign in")
                         && message.contains(path.display().to_string().as_str())
@@ -527,7 +538,7 @@ mod tests {
                 if portal.worker.is_none() {
                     portal.worker = Some(Worker { jobs: jobs.clone(), replies: mpsc::channel().1 });
                 }
-                portal.saved(&module, area, SinfarSaveMode::UploadAndReload).unwrap();
+                portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None).unwrap();
                 expected.push((name, area_erf(&module, area).unwrap()));
             }
             let bytes = std::fs::read(&path).unwrap();
@@ -536,7 +547,7 @@ mod tests {
             assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         }
         for (name, snapshot) in expected {
-            let Job::Save { area, archive } = queued.try_recv().unwrap() else {
+            let Job::Save { area, archive, .. } = queued.try_recv().unwrap() else {
                 panic!("expected area save")
             };
             assert_eq!(area, name);
@@ -561,7 +572,7 @@ mod tests {
                 gff.root.set("Tag", mg_gff::Value::String(tag.to_vec()));
                 module.set(ResKey::new(area, ty), gff.to_bytes().unwrap());
             }
-            let message = portal.saved(&module, area, SinfarSaveMode::LocalErf).unwrap();
+            let message = portal.saved(&module, area, SinfarSaveMode::LocalErf, None).unwrap();
             assert!(message.contains("Ready for manual upload"));
             assert_eq!(std::fs::read(&path).unwrap(), area_erf(&module, area).unwrap());
         }

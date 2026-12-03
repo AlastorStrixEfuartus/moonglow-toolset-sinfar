@@ -281,7 +281,13 @@ impl Session {
         Ok(erfs.into_values().collect())
     }
 
-    pub(super) fn publish(&self, erf: &Erf, area: &str, archive: &[u8]) -> Result<String> {
+    pub(super) fn publish(
+        &self,
+        erf: &Erf,
+        area: &str,
+        archive: &[u8],
+        local_before: Option<&[u8]>,
+    ) -> Result<String> {
         let url =
             Url::parse(&format!("{}/erf/list?search_type=id&search_value={}", self.origin, erf.id))
                 .unwrap();
@@ -292,6 +298,16 @@ impl Session {
             .and_then(|f| f.upload)
             .ok_or("The account no longer has write access to this prefix")?;
         let prefix = area_prefix(area)?;
+        let limit = archive.len() as u64 + (16 << 20);
+        let portal_before = local_before.and_then(|_| {
+            let name = mg_core::ResRef::from_str(area).ok()?;
+            let download = self.download_area(erf.id, area, "git", limit).ok()?;
+            let data = area_download(&download, limit).ok()?;
+            downloaded_resource(&data, name, mg_core::ResType::GIT, "git", limit)
+                .ok()
+                .flatten()
+                .map(Cow::into_owned)
+        });
         let boundary = format!("Moonglow{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..));
         let mut data = Vec::new();
         for (k, v) in &form.fields {
@@ -323,14 +339,15 @@ impl Session {
 
         // A 200 response is also used for rejected/partial imports. Verify the two saved
         // resources before asking the live world to reload anything.
-        let instance_update = lower.contains("updating the instances");
-        let sound_changes =
-            self.verify_area(erf.id, area, archive, instance_update).map_err(|e| {
+        let instance_update = lower.contains("updating the instances... done!");
+        let before = ImportBaseline { local: local_before, portal: portal_before.as_deref() };
+        let retained =
+            self.verify_area(erf.id, area, archive, instance_update, before).map_err(|e| {
                 format!("Upload sent. {e} Reload was skipped. Portal report: {message}")
             })?;
-        let upload = match sound_changes {
+        let upload = match retained {
             Some(fields) => format!(
-                "Uploaded {prefix}.erf in Merge mode. Sinfar changed placed sound settings during import ({fields})."
+                "Uploaded {prefix}.erf in Merge mode. Sinfar kept portal blueprint settings ({fields})."
             ),
             None => format!("Upload verified ({prefix}.erf, Merge mode)."),
         };
@@ -360,43 +377,47 @@ impl Session {
         Ok(format!("{upload} Sinfar accepted the area reload request."))
     }
 
+    fn download_area(&self, id: u64, area: &str, ext: &str, limit: u64) -> Result<Vec<u8>> {
+        let url = format!("{}/res_download.php?erf_id={id}&res_name={area}.{ext}", self.origin);
+        self.agent
+            .get(url)
+            .call()
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| e.to_string())
+    }
+
     fn verify_area(
         &self,
         id: u64,
         area: &str,
         archive: &[u8],
         instance_update: bool,
+        before: ImportBaseline<'_>,
     ) -> Result<Option<String>> {
         let erf = mg_erf::Erf::read(archive).map_err(|e| e.to_string())?;
         let resref = mg_core::ResRef::from_str(area).map_err(|e| e.to_string())?;
-        let mut sound_changes = None;
+        let mut retained = None;
         let mut verify = |ty, ext, remote: &[u8]| -> Result<()> {
             let local = erf
                 .get(&resref, ty)
                 .ok_or("Incomplete local area archive")?
                 .map_err(|e| e.to_string())?;
-            if let Some(fields) =
-                compare_resource(&local, remote, instance_update).map_err(|e| {
+            if let Some(fields) = compare_resource(&local, remote, instance_update, before)
+                .map_err(|e| {
                     format!("The portal copy of {area}.{ext} differs from the save: {e}")
                 })?
             {
-                sound_changes = Some(fields);
+                retained = Some(fields);
             }
             Ok(())
         };
         for (ty, ext) in [(mg_core::ResType::ARE, "are"), (mg_core::ResType::GIT, "git")] {
-            let url = format!("{}/res_download.php?erf_id={id}&res_name={area}.{ext}", self.origin);
             let limit = archive.len() as u64 + (16 << 20);
-            let remote = self
-                .agent
-                .get(url)
-                .call()
-                .map_err(|e| e.to_string())?
-                .body_mut()
-                .with_config()
-                .limit(limit)
-                .read_to_vec()
-                .map_err(|e| e.to_string())?;
+            let remote = self.download_area(id, area, ext, limit)?;
             let remote = area_download(&remote, limit)?;
             let contained = |ty, ext| downloaded_resource(&remote, resref, ty, ext, limit);
             let payload = contained(ty, ext)?
@@ -409,7 +430,7 @@ impl Session {
                 break;
             }
         }
-        Ok(sound_changes)
+        Ok(retained)
     }
 }
 
@@ -534,35 +555,30 @@ fn downloaded_resource<'a>(
     Ok(bytes.starts_with(filetype).then_some(Cow::Borrowed(bytes)))
 }
 
-fn compare_resource(local: &[u8], portal: &[u8], instance_update: bool) -> Result<Option<String>> {
-    fn sorted(s: &mut mg_gff::Struct) {
-        s.fields.sort_by(|x, y| x.label.as_bytes().cmp(y.label.as_bytes()));
-        for field in &mut s.fields {
-            match &mut field.value {
-                mg_gff::Value::Struct(s) => sorted(s),
-                mg_gff::Value::List(list) => list.iter_mut().for_each(sorted),
-                _ => {}
+#[derive(Clone, Copy, Default)]
+struct ImportBaseline<'a> {
+    local: Option<&'a [u8]>,
+    portal: Option<&'a [u8]>,
+}
+
+fn normalize_order(s: &mut mg_gff::Struct) {
+    s.fields.sort_by(|x, y| x.label.as_bytes().cmp(y.label.as_bytes()));
+    for field in &mut s.fields {
+        match &mut field.value {
+            mg_gff::Value::Struct(s) => normalize_order(s),
+            mg_gff::Value::List(list) => list.iter_mut().for_each(normalize_order),
+            mg_gff::Value::LocString(text) => {
+                // Portal imports can reorder variants. Stable sorting preserves
+                // which value is selected first if a key occurs more than once.
+                text.strings.sort_by_key(|(key, _)| *key);
             }
+            _ => {}
         }
     }
-    if local == portal {
-        return Ok(None);
-    }
-    let mut a = mg_gff::Gff::read(local).map_err(|e| format!("unreadable saved GFF ({e})"))?;
-    let mut b = mg_gff::Gff::read(portal).map_err(|e| format!("unreadable portal GFF ({e})"))?;
-    // The classic portal omits the root ARE version marker written by the toolset.
-    if a.file_type == *b"ARE "
-        && a.root.dword("Version") == Some(7)
-        && b.root.get("Version").is_none()
-    {
-        a.root.remove("Version");
-    }
-    sorted(&mut a.root);
-    sorted(&mut b.root);
-    if a == b {
-        return Ok(None);
-    }
-    let differences = mg_gff::diff(&a, &b, 7);
+}
+
+fn difference_summary(a: &mg_gff::Gff, b: &mg_gff::Gff) -> String {
+    let differences = mg_gff::diff(a, b, 7);
     let mut fields: Vec<_> = differences
         .iter()
         .take(6)
@@ -574,46 +590,244 @@ fn compare_resource(local: &[u8], portal: &[u8], instance_update: bool) -> Resul
     if differences.len() > fields.len() {
         fields.push("…");
     }
-    let detail = fields.join(", ");
-    if instance_update && a.file_type == *b"GIT " && b.file_type == *b"GIT " {
-        // Sinfar reapplies blueprint sound properties on import. Compare the entire
-        // trees again so a later difference hidden by the display limit still counts.
-        if let (Some(saved), Some(remote)) =
-            (a.root.list_mut("SoundList"), b.root.list_mut("SoundList"))
+    fields.join(", ")
+}
+
+const SOUND_BLUEPRINT_FIELDS: &[&str] = &[
+    "LocName",
+    "Tag",
+    "Positional",
+    "Priority",
+    "Sounds",
+    "Volume",
+    "Continuous",
+    "Looping",
+    "Interval",
+    "IntervalVrtn",
+    "VolumeVrtn",
+];
+const PLACEABLE_BLUEPRINT_FIELDS: &[&str] = &[
+    "AnimationState",
+    "Description",
+    "Fort",
+    "HP",
+    "Hardness",
+    "HasInventory",
+    "ItemList",
+    "KeyName",
+    "KeyRequired",
+    "LocName",
+    "Locked",
+    "OnDamaged",
+    "OnHeartbeat",
+    "OnInvDisturbed",
+    "OpenLockDC",
+    "Plot",
+    "PortraitId",
+    "Ref",
+    "Tag",
+    "Useable",
+    "VarTable",
+    "Will",
+];
+
+fn same_blueprint(a: &mg_gff::Struct, b: &mg_gff::Struct) -> bool {
+    a.id == b.id
+        && a.resref("TemplateResRef")
+            .is_some_and(|r| !r.is_empty() && Some(r) == b.resref("TemplateResRef"))
+}
+
+fn same_instance(a: &mg_gff::Struct, b: &mg_gff::Struct, position: &[&str; 3]) -> bool {
+    same_blueprint(a, b)
+        && position.iter().all(|label| a.get(label).is_some() && a.get(label) == b.get(label))
+}
+
+fn unique_match(
+    list: &[mg_gff::Struct],
+    mut matches: impl FnMut(&mg_gff::Struct) -> bool,
+) -> Option<&mg_gff::Struct> {
+    let mut matching = list.iter().filter(|row| matches(row));
+    let instance = matching.next()?;
+    matching.next().is_none().then_some(instance)
+}
+
+fn unique_instance<'a>(
+    list: &'a [mg_gff::Struct],
+    current: &mg_gff::Struct,
+    position: &[&str; 3],
+) -> Option<&'a mg_gff::Struct> {
+    unique_match(list, |other| same_instance(current, other, position))
+}
+
+fn previous_instance<'a>(
+    previous: &'a [mg_gff::Struct],
+    saved: &[mg_gff::Struct],
+    current: &mg_gff::Struct,
+    position: &[&str; 3],
+) -> Option<&'a mg_gff::Struct> {
+    // Match a moved instance by a tag unique within its blueprint. Compare
+    // tags within one side because Sinfar can assign its own blueprint tag.
+    if let Some(tag) = current.string("Tag").filter(|tag| !tag.is_empty()) {
+        let matches = |other: &mg_gff::Struct| {
+            same_blueprint(current, other) && other.string("Tag") == Some(tag)
+        };
+        if unique_match(saved, matches).is_some()
+            && let Some(row) = unique_match(previous, matches)
         {
-            for (left, right) in saved.iter_mut().zip(remote.iter_mut()) {
-                if left
-                    .resref("TemplateResRef")
-                    .is_some_and(|r| !r.is_empty() && Some(r) == right.resref("TemplateResRef"))
-                {
-                    for label in [
-                        "LocName",
-                        "Tag",
-                        "Positional",
-                        "Priority",
-                        "Sounds",
-                        "Volume",
-                        "Continuous",
-                        "Looping",
-                        "Interval",
-                        "IntervalVrtn",
-                        "VolumeVrtn",
-                    ] {
-                        if let (Some(x), Some(y)) = (left.get(label), right.get(label))
-                            && x.field_type() == y.field_type()
-                        {
-                            left.remove(label);
-                            right.remove(label);
+            return Some(row);
+        }
+    }
+    unique_instance(previous, current, position)
+}
+
+fn xdata_rows(object: &mg_gff::Struct) -> impl Iterator<Item = &mg_gff::Struct> {
+    object
+        .list("VarTable")
+        .into_iter()
+        .flatten()
+        .filter(|var| var.string("Name").is_some_and(|name| name.eq_ignore_ascii_case(b"XDATA")))
+}
+
+fn remove_retained_blueprint_values(
+    a: &mut mg_gff::Gff,
+    b: &mut mg_gff::Gff,
+    before: ImportBaseline<'_>,
+) -> Vec<String> {
+    let (Some(mut local_before), Some(mut portal_before)) = (
+        before.local.and_then(|bytes| mg_gff::Gff::read(bytes).ok()),
+        before.portal.and_then(|bytes| mg_gff::Gff::read(bytes).ok()),
+    ) else {
+        return Vec::new();
+    };
+    if local_before.file_type != *b"GIT " || portal_before.file_type != *b"GIT " {
+        return Vec::new();
+    }
+    normalize_order(&mut local_before.root);
+    normalize_order(&mut portal_before.root);
+    let sound_fields = SOUND_BLUEPRINT_FIELDS
+        .iter()
+        .copied()
+        .chain(["Active", "MaxDistance", "MinDistance"])
+        .collect::<Vec<_>>();
+    let mut retained = Vec::new();
+    for (name, position, fields) in [
+        ("Placeable List", ["X", "Y", "Z"], PLACEABLE_BLUEPRINT_FIELDS),
+        ("SoundList", ["XPosition", "YPosition", "ZPosition"], sound_fields.as_slice()),
+    ] {
+        let (Some(saved), Some(remote), Some(old_local), Some(old_portal)) = (
+            a.root.list_mut(name),
+            b.root.list_mut(name),
+            local_before.root.list(name),
+            portal_before.root.list(name),
+        ) else {
+            continue;
+        };
+        for index in 0..saved.len().min(remote.len()) {
+            let (left, right) = (&saved[index], &remote[index]);
+            if left == right
+                || !same_instance(left, right, &position)
+                || unique_instance(saved, left, &position).is_none()
+                || unique_instance(remote, right, &position).is_none()
+            {
+                continue;
+            }
+            let (Some(previous_edit), Some(previous_import)) = (
+                previous_instance(old_local, saved, left, &position),
+                previous_instance(old_portal, remote, right, &position),
+            ) else {
+                continue;
+            };
+            let (left, right) = (&mut saved[index], &mut remote[index]);
+            for &label in fields {
+                let (l, r) = (left.get(label), right.get(label));
+                if l == r || l != previous_edit.get(label) || r != previous_import.get(label) {
+                    continue;
+                }
+                // A variable table can be restored by a blueprint. XDATA is an
+                // instance edit, so every XDATA entry still has to match.
+                if label == "VarTable" && !xdata_rows(left).eq(xdata_rows(right)) {
+                    continue;
+                }
+                if [&*left, &*right, previous_edit, previous_import].iter().any(|row| {
+                    row.fields
+                        .iter()
+                        .filter(|field| field.label.as_bytes() == label.as_bytes())
+                        .nth(1)
+                        .is_some()
+                }) {
+                    continue;
+                }
+                left.remove(label);
+                right.remove(label);
+                retained.push(format!("/{name}[{index}]/{label}"));
+            }
+        }
+    }
+    retained
+}
+
+fn compare_resource(
+    local: &[u8],
+    portal: &[u8],
+    instance_update: bool,
+    before: ImportBaseline<'_>,
+) -> Result<Option<String>> {
+    if local == portal {
+        return Ok(None);
+    }
+    let mut a = mg_gff::Gff::read(local).map_err(|e| format!("unreadable saved GFF ({e})"))?;
+    let mut b = mg_gff::Gff::read(portal).map_err(|e| format!("unreadable portal GFF ({e})"))?;
+    // Sinfar can omit the root ARE save counter, whose value changes as the area is saved.
+    if a.file_type == *b"ARE "
+        && b.file_type == *b"ARE "
+        && a.root.dword("Version").is_some()
+        && b.root.get("Version").is_none()
+    {
+        a.root.remove("Version");
+    }
+    normalize_order(&mut a.root);
+    normalize_order(&mut b.root);
+    if a == b {
+        return Ok(None);
+    }
+    if instance_update && a.file_type == *b"GIT " && b.file_type == *b"GIT " {
+        let retained = remove_retained_blueprint_values(&mut a, &mut b, before);
+        if a == b {
+            let count = retained.len();
+            let paths = retained.iter().take(6).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let tail = if count > 6 { ", …" } else { "" };
+            let noun = if count == 1 { "field" } else { "fields" };
+            return Ok(Some(format!("{count} {noun} including {paths}{tail}")));
+        }
+        // Keep support for established sound imports when the area has no
+        // prior local GIT (such as the first upload of a new area).
+        if before.local.is_none() {
+            let detail = difference_summary(&a, &b);
+            if let (Some(saved), Some(remote)) =
+                (a.root.list_mut("SoundList"), b.root.list_mut("SoundList"))
+            {
+                for (left, right) in saved.iter_mut().zip(remote.iter_mut()) {
+                    if left
+                        .resref("TemplateResRef")
+                        .is_some_and(|r| !r.is_empty() && Some(r) == right.resref("TemplateResRef"))
+                    {
+                        for &label in SOUND_BLUEPRINT_FIELDS {
+                            if let (Some(x), Some(y)) = (left.get(label), right.get(label))
+                                && x.field_type() == y.field_type()
+                            {
+                                left.remove(label);
+                                right.remove(label);
+                            }
                         }
                     }
                 }
             }
-        }
-        if a == b {
-            return Ok(Some(detail));
+            if a == b {
+                return Ok(Some(detail));
+            }
         }
     }
-    Err(detail)
+    Err(difference_summary(&a, &b))
 }
 
 fn reload_name(html: &str, area: &str) -> Option<String> {
@@ -768,7 +982,7 @@ mod tests {
         });
         let s = Session { origin, agent: ureq::Agent::new_with_defaults() };
         let erf = Erf { id: 1059, prefixes: vec!["atcg".into()], writable: true };
-        assert_eq!(s.publish(&erf, AREA, b"").unwrap_err(), NO_MERGE);
+        assert_eq!(s.publish(&erf, AREA, b"", None).unwrap_err(), NO_MERGE);
         server.join().unwrap();
     }
 
@@ -790,22 +1004,99 @@ mod tests {
     #[test]
     fn sinfar_reports_gameplay_changes_after_area_version_normalization() {
         let mut local = mg_gff::Gff::new(*b"ARE ");
-        local.root.set("Version", mg_gff::Value::Dword(7));
         let mut remote = mg_gff::Gff::new(*b"ARE ");
+        for counter in [7, 130, 131] {
+            local.root.set("Version", mg_gff::Value::Dword(counter));
+            compare_resource(
+                &local.to_bytes().unwrap(),
+                &remote.to_bytes().unwrap(),
+                true,
+                ImportBaseline::default(),
+            )
+            .unwrap();
+        }
         let saved = local.to_bytes().unwrap();
-        compare_resource(&saved, &remote.to_bytes().unwrap(), true).unwrap();
         remote.root.set("Width", mg_gff::Value::Int(2));
         assert!(
-            compare_resource(&saved, &remote.to_bytes().unwrap(), true)
+            compare_resource(&saved, &remote.to_bytes().unwrap(), true, ImportBaseline::default())
                 .unwrap_err()
                 .contains("Width")
         );
         remote.root.remove("Width");
         remote.root.set("Version", mg_gff::Value::Dword(6));
         assert!(
-            compare_resource(&saved, &remote.to_bytes().unwrap(), true)
+            compare_resource(&saved, &remote.to_bytes().unwrap(), true, ImportBaseline::default())
                 .unwrap_err()
                 .contains("Version")
+        );
+        remote.root.remove("Version");
+        local.root.set("Version", mg_gff::Value::Int(130));
+        assert!(
+            compare_resource(
+                &local.to_bytes().unwrap(),
+                &remote.to_bytes().unwrap(),
+                true,
+                ImportBaseline::default()
+            )
+            .is_err()
+        );
+        local.root.set("Version", mg_gff::Value::Dword(130));
+        local.file_type = *b"GIT ";
+        remote.file_type = *b"GIT ";
+        assert!(
+            compare_resource(
+                &local.to_bytes().unwrap(),
+                &remote.to_bytes().unwrap(),
+                true,
+                ImportBaseline::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sinfar_accepts_reordered_localized_text_and_reports_changed_placeable_values() {
+        use mg_core::{LocString, LocStringKey, StrRef};
+        use mg_gff::{Gff, Struct, Value};
+
+        let variants =
+            [(LocStringKey(0), b"Main Hall".to_vec()), (LocStringKey(2), b"Grand hall".to_vec())];
+        let git = |strings, hardness| {
+            let mut git = Gff::new(*b"GIT ");
+            let mut placeable = Struct::new(9);
+            placeable.set("LocName", Value::LocString(LocString { strref: StrRef::NONE, strings }));
+            placeable.set("Hardness", Value::Byte(hardness));
+            git.root.set("Placeable List", Value::List(vec![placeable]));
+            git.to_bytes().unwrap()
+        };
+        let local = git(variants.to_vec(), 35);
+        let mut reordered = variants.to_vec();
+        reordered.reverse();
+        assert_eq!(
+            compare_resource(&local, &git(reordered.clone(), 35), true, ImportBaseline::default()),
+            Ok(None)
+        );
+        assert_eq!(
+            compare_resource(&local, &git(reordered.clone(), 0), true, ImportBaseline::default()),
+            Err("/Placeable List[0]/Hardness".to_string())
+        );
+        reordered[0].1 = b"New hall".to_vec();
+        assert_eq!(
+            compare_resource(&local, &git(reordered, 35), true, ImportBaseline::default()),
+            Err("/Placeable List[0]/LocName".to_string())
+        );
+
+        let repeated = vec![variants[0].clone(), (variants[0].0, b"Other hall".to_vec())];
+        let mut reversed = repeated.clone();
+        reversed.reverse();
+        assert_eq!(
+            compare_resource(
+                &git(repeated, 35),
+                &git(reversed, 35),
+                true,
+                ImportBaseline::default()
+            ),
+            Err("/Placeable List[0]/LocName".to_string())
         );
     }
 
@@ -815,32 +1106,93 @@ mod tests {
         Missing,
         Updated,
         Moved,
+        BuilderMovedSound,
+        BuilderMoveLost,
+        RetainedPlaceable,
+        LostPlaceableEdit,
+        LostXdataEdit,
     }
 
     fn upload_fixture(sound_copy: PortalSound, bundled: bool) {
-        upload_fixture_with(sound_copy, bundled, |origin, archive| {
+        upload_fixture_with(sound_copy, bundled, |origin, archive, before| {
             let client = Session::login_at(origin, "Builder", "A&B")?;
             let erfs = client.erfs()?;
-            client.publish(destination(&erfs, AREA)?, AREA, archive)
+            client.publish(destination(&erfs, AREA)?, AREA, archive, before)
         });
     }
 
     fn upload_fixture_with(
         sound_copy: PortalSound,
         bundled: bool,
-        upload: impl FnOnce(&str, &[u8]) -> Result<String>,
+        upload: impl FnOnce(&str, &[u8], Option<&[u8]>) -> Result<String>,
     ) {
         let area = mg_core::ResRef::from_str(AREA).unwrap();
-        let are = mg_gff::Gff::new(*b"ARE ").to_bytes().unwrap();
+        let mut saved_area = mg_gff::Gff::new(*b"ARE ");
+        let are = saved_area.to_bytes().unwrap();
+        saved_area.root.set("Version", mg_gff::Value::Dword(130));
         let mut git = mg_gff::Gff::new(*b"GIT ");
-        if sound_copy != PortalSound::Empty {
+        let placeable = matches!(
+            sound_copy,
+            PortalSound::RetainedPlaceable
+                | PortalSound::LostPlaceableEdit
+                | PortalSound::LostXdataEdit
+        );
+        let builder_moved_sound =
+            matches!(sound_copy, PortalSound::BuilderMovedSound | PortalSound::BuilderMoveLost);
+        if placeable {
+            let mut row = mg_gff::Struct::new(9);
+            row.set("TemplateResRef", mg_gff::Value::ResRef(b"atcg_shield_cc1".to_vec()));
+            row.set("Hardness", mg_gff::Value::Byte(35));
+            for axis in ["X", "Y", "Z"] {
+                row.set(axis, mg_gff::Value::Float(1.0));
+            }
+            let mut xdata = mg_gff::Struct::new(0);
+            xdata.set("Name", mg_gff::Value::String(b"XDATA".to_vec()));
+            xdata.set("Type", mg_gff::Value::Dword(3));
+            xdata.set("Value", mg_gff::Value::String(b"1234".to_vec()));
+            row.set("VarTable", mg_gff::Value::List(vec![xdata]));
+            git.root.set("Placeable List", mg_gff::Value::List(vec![row]));
+        } else if sound_copy != PortalSound::Empty {
             let mut sound = mg_gff::Struct::new(0);
             sound.set("TemplateResRef", mg_gff::Value::ResRef(b"atcg_jukebox".to_vec()));
             sound.set("Volume", mg_gff::Value::Byte(71));
             sound.set("XPosition", mg_gff::Value::Float(12.0));
+            sound.set("YPosition", mg_gff::Value::Float(1.0));
+            sound.set("ZPosition", mg_gff::Value::Float(0.0));
+            sound.set("Tag", mg_gff::Value::String(b"S_ATCG_JUKEBOX_SFX".to_vec()));
             git.root.set("SoundList", mg_gff::Value::List(vec![sound]));
         }
+        let mut local_before = git.clone();
         let mut remote = git.clone();
+        if placeable {
+            let saved = &mut local_before.root.list_mut("Placeable List").unwrap()[0];
+            let imported = &mut remote.root.list_mut("Placeable List").unwrap()[0];
+            imported.set("Hardness", mg_gff::Value::Byte(0));
+            if sound_copy == PortalSound::LostPlaceableEdit {
+                saved.set("Hardness", mg_gff::Value::Byte(30));
+            }
+            if sound_copy == PortalSound::LostXdataEdit {
+                for row in [saved, imported] {
+                    row.list_mut("VarTable").unwrap()[0]
+                        .set("Value", mg_gff::Value::String(b"0000".to_vec()));
+                }
+            }
+        }
+        let mut portal_before = remote.clone();
+        if builder_moved_sound {
+            let imported = &mut remote.root.list_mut("SoundList").unwrap()[0];
+            imported.set("Tag", mg_gff::Value::String(b"Atcg_Jukebox".to_vec()));
+            imported.set("Volume", mg_gff::Value::Byte(127));
+            portal_before = remote.clone();
+            git.root.list_mut("SoundList").unwrap()[0].set("XPosition", mg_gff::Value::Float(14.0));
+            if sound_copy == PortalSound::BuilderMovedSound {
+                remote.root.list_mut("SoundList").unwrap()[0]
+                    .set("XPosition", mg_gff::Value::Float(14.0));
+            }
+        }
+        let prior_git =
+            (placeable || builder_moved_sound).then(|| local_before.to_bytes().unwrap());
+        let prior_portal_git = portal_before.to_bytes().unwrap();
         if matches!(sound_copy, PortalSound::Updated | PortalSound::Moved) {
             let sound = &mut remote.root.list_mut("SoundList").unwrap()[0];
             sound.set("Volume", mg_gff::Value::Byte(127));
@@ -848,17 +1200,29 @@ mod tests {
                 sound.set("XPosition", mg_gff::Value::Float(30.0));
             }
             assert!(
-                compare_resource(&git.to_bytes().unwrap(), &remote.to_bytes().unwrap(), false)
-                    .is_err()
+                compare_resource(
+                    &git.to_bytes().unwrap(),
+                    &remote.to_bytes().unwrap(),
+                    false,
+                    ImportBaseline::default()
+                )
+                .is_err()
             );
         } else if sound_copy == PortalSound::Missing {
             remote.root.remove("SoundList");
         }
         let remote_git = remote.to_bytes().unwrap();
         let git = git.to_bytes().unwrap();
-        let skip_reload = matches!(sound_copy, PortalSound::Missing | PortalSound::Moved);
+        let skip_reload = matches!(
+            sound_copy,
+            PortalSound::Missing
+                | PortalSound::Moved
+                | PortalSound::BuilderMoveLost
+                | PortalSound::LostPlaceableEdit
+                | PortalSound::LostXdataEdit
+        );
         let mut archive = mg_erf::ErfWriter::new(*b"ERF ");
-        archive.add(area, mg_core::ResType::ARE, are.clone()).unwrap();
+        archive.add(area, mg_core::ResType::ARE, saved_area.to_bytes().unwrap()).unwrap();
         archive.add(area, mg_core::ResType::GIT, git.clone()).unwrap();
         let archive = archive.to_bytes().unwrap();
         let copy = archive.clone();
@@ -866,9 +1230,11 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             // Ordered requests; a failed GIT check ends before the resource/reload page.
-            for step in
-                (-1..if skip_reload { 7 } else { 9 }).filter(|&step| !(bundled && step == 6))
-            {
+            let steps = (-1..4)
+                .chain((placeable || builder_moved_sound).then_some(10))
+                .chain(4..if skip_reload { 7 } else { 9 })
+                .filter(|&step| !(bundled && step == 6));
+            for step in steps {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut request = String::new();
@@ -913,6 +1279,7 @@ mod tests {
                     }
                     5=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.are ",if bundled {BUNDLED_AREA.to_vec()} else {are.clone()}),
                     6=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.git ",remote_git.clone()),
+                    10=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.git ",prior_portal_git.clone()),
                     7=>("GET /res_list.php?erf_id=1059 ",format!("{AUTH}<img onclick=\"reloadArea(this, 'atcg_stellarnurs.are')\">").into_bytes()),
                     _=>{assert_eq!(data,b"name=atcg_stellarnurs.are&erfId=1059");("POST /reload_area.php ",vec![])}
                 };
@@ -931,20 +1298,53 @@ mod tests {
                 socket.write_all(&body).unwrap();
             }
         });
-        let result = upload(&origin, &archive);
+        let result = upload(&origin, &archive, prior_git.as_deref());
         if skip_reload {
             let error = result.unwrap_err();
-            assert!(error.contains("Reload was skipped") && error.contains("SoundList"), "{error}");
+            let path = match sound_copy {
+                PortalSound::LostPlaceableEdit => "/Placeable List[0]/Hardness",
+                PortalSound::LostXdataEdit => "/Placeable List[0]/VarTable[0]/Value",
+                PortalSound::BuilderMoveLost => "/SoundList[0]/XPosition",
+                _ => "SoundList",
+            };
+            assert!(error.contains("Reload was skipped") && error.contains(path), "{error}");
         } else {
             let ack = result.unwrap();
             assert!(ack.contains("accepted") && ack.contains("atcg.erf"), "{ack}");
-            assert_eq!(ack.contains("SoundList[0]/Volume"), sound_copy == PortalSound::Updated);
+            assert_eq!(
+                ack.contains("SoundList[0]/Volume"),
+                matches!(sound_copy, PortalSound::Updated | PortalSound::BuilderMovedSound)
+            );
+            if sound_copy == PortalSound::BuilderMovedSound {
+                assert!(ack.contains("SoundList[0]/Tag"), "{ack}");
+            }
+            assert_eq!(
+                ack.contains("1 field including /Placeable List[0]/Hardness"),
+                sound_copy == PortalSound::RetainedPlaceable
+            );
         }
         server.join().unwrap();
     }
     #[test]
     fn sinfar_first_save_signs_in_with_the_saved_login_before_uploading_and_reloading() {
-        upload_fixture_with(PortalSound::Empty, false, crate::sinfar::save_with_test_login);
+        upload_fixture_with(PortalSound::Empty, false, |origin, archive, _| {
+            crate::sinfar::save_with_test_login(origin, archive)
+        });
+    }
+
+    #[test]
+    fn sinfar_reloads_when_a_placeable_keeps_a_proven_existing_blueprint_value() {
+        upload_fixture(PortalSound::RetainedPlaceable, false);
+    }
+
+    #[test]
+    fn sinfar_blocks_reload_when_the_import_loses_a_placeable_edit() {
+        upload_fixture(PortalSound::LostPlaceableEdit, false);
+    }
+
+    #[test]
+    fn sinfar_blocks_reload_when_the_import_loses_xdata() {
+        upload_fixture(PortalSound::LostXdataEdit, false);
     }
 
     #[test]
@@ -959,6 +1359,35 @@ mod tests {
     fn sinfar_reloads_the_imported_sound_settings_after_the_prefix_erf_upload() {
         upload_fixture(PortalSound::Updated, false)
     }
+    #[test]
+    fn sinfar_reloads_a_builder_moved_sound_with_existing_portal_playback_values() {
+        upload_fixture(PortalSound::BuilderMovedSound, false);
+    }
+
+    #[test]
+    fn sinfar_blocks_reload_when_the_import_loses_a_builder_sound_move() {
+        upload_fixture(PortalSound::BuilderMoveLost, false);
+    }
+
+    #[test]
+    fn sinfar_does_not_match_a_moved_sound_by_an_ambiguous_tag() {
+        use mg_gff::{Struct, Value};
+        let row = |x| {
+            let mut row = Struct::new(6);
+            row.set("TemplateResRef", Value::ResRef(b"atcg_jukebox".to_vec()));
+            row.set("Tag", Value::String(b"Atcg_Jukebox".to_vec()));
+            row.set("XPosition", Value::Float(x));
+            row.set("YPosition", Value::Float(1.0));
+            row.set("ZPosition", Value::Float(0.0));
+            row
+        };
+        let position = ["XPosition", "YPosition", "ZPosition"];
+        let prior = [row(12.0), row(18.0)];
+        let saved = [row(14.0), row(18.0)];
+        assert!(previous_instance(&prior, &saved, &saved[0], &position).is_none());
+        assert_eq!(previous_instance(&prior, &saved, &saved[1], &position), Some(&prior[1]));
+    }
+
     #[test]
     fn sinfar_rejects_moved_instances_even_if_sound_properties_also_changed() {
         upload_fixture(PortalSound::Moved, false)
