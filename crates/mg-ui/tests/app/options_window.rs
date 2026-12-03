@@ -32,6 +32,33 @@ fn options(mode: Mode, width: f32, page: &str) -> Harness<'static, Moonglow> {
     h
 }
 
+#[test]
+fn sinfar_save_radio_buttons_store_one_mode_and_keep_the_legacy_checkbox_setting() {
+    use mg_ui::SinfarSaveMode;
+    let legacy: mg_ui::Settings = ron::from_str("(sinfar_upload_on_save: true)").unwrap();
+    assert_eq!(legacy.sinfar_save_mode(), SinfarSaveMode::UploadAndReload);
+
+    let mut h = options(Mode::Tabs, 1200.0, "Sinfar");
+    assert_eq!(h.state().settings.sinfar_save_mode(), SinfarSaveMode::Off);
+    for (label, mode) in [
+        ("Upload and reload active area", SinfarSaveMode::UploadAndReload),
+        ("Save module only", SinfarSaveMode::Off),
+        ("Export local ERF only", SinfarSaveMode::LocalErf),
+    ] {
+        let radio = h.get_by_label(label);
+        assert_eq!(radio.accesskit_node().role(), egui::accesskit::Role::RadioButton);
+        radio.click();
+        settle(&mut h);
+        assert_eq!(h.state().options.as_ref().unwrap().sinfar_save_mode, mode);
+    }
+    h.get_by_label("Options header").get_by_label("OK").click();
+    settle(&mut h);
+    let settings = &h.state().settings;
+    assert!(!settings.sinfar_upload_on_save);
+    let restored: mg_ui::Settings = ron::from_str(&ron::to_string(settings).unwrap()).unwrap();
+    assert_eq!(restored.sinfar_save_mode(), SinfarSaveMode::LocalErf);
+}
+
 /// The page list's row of `page` (the list is the leftmost of the names:
 /// the menus and the Status Bar have some of them too).
 fn page_row<'h>(h: &'h Harness<'_, Moonglow>, page: &'h str) -> egui_kittest::Node<'h> {

@@ -33,7 +33,7 @@ generated: { by: claude-code/claude-opus-5-5, at: 2026-11-30T01:28:43Z }
   without administrator rights (or for all users, if you choose), adds a
   Start menu entry and, if you check it, opens `.mod` files with Moonglow.
 - **Windows, Scoop**: `scoop bucket add moonglow
-  https://github.com/jadzziaa/moonglow-toolset`, then `scoop install
+  https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar`, then `scoop install
   moonglow`; `scoop update moonglow` for a newer release.
 - **Windows, zip**: unpack it and run `moonglow.exe`. Nothing is
   installed: no Start menu entry, no `.mod` association.

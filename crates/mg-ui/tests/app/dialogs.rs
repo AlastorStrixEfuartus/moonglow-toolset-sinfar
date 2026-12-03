@@ -82,6 +82,21 @@ fn about_harness(name: &str) -> Harness<'static, Moonglow> {
 
 const ABOUT: &str = "About Moonglow Toolset";
 
+#[test]
+fn the_sinfar_asec_title_and_about_identify_the_fork() {
+    let h = about_harness("ui-dialogs-about-sinfar");
+    let name = "Moonglow Toolset - Sinfar ASEC edition";
+    assert_eq!(app_with(Vec::new()).title(), name);
+    let module_name =
+        h.state().module_path().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(h.state().title(), format!("{name} - {module_name}"));
+    h.get_by_label(name);
+    h.get_by_label("Sinfar ASEC modifications");
+    h.get_by_label_contains("XDATA texture mappings");
+    h.get_by_label_contains("merge it into the matching portal ERF");
+    h.get_by_label("Check for Updates…");
+}
+
 /// The title row is the dialog's handle: a drag on it moves the dialog;
 /// a drag on its body where no control is (its margin) does not.
 #[test]

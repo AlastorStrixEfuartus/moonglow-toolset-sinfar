@@ -1539,10 +1539,9 @@ fn visuals_page_lists_materials_emitters_and_long_names() {
     assert_eq!(disabled, 1, "the long one's");
 }
 
-/// Select Texture leaves the interface's pictures (a portrait here) out,
-/// unless asked for them.
+/// Select Texture lets portraits and other interface pictures be included independently.
 #[test]
-fn select_texture_leaves_the_interface_out() {
+fn select_texture_portraits_are_opt_in_independently_of_the_interface() {
     let Some((mut h, _key)) = blueprint_harness("plc_chest1", "chest_interface", ResType::UTP)
     else {
         return;
@@ -1570,12 +1569,72 @@ fn select_texture_leaves_the_interface_out() {
     assert_eq!(none, 0);
     h.get_by_label("Interface textures too").click();
     settle(&mut h);
-    assert!(h.query_by_label("po_hezrou_h").is_some(), "listed when asked for");
+    let (found, interface_only) = count(&h);
+    assert_eq!(found, 0);
+    assert!(interface_only > models);
+    assert!(h.query_by_label("po_hezrou_h").is_none());
+
+    h.get_by_label("Include portrait textures").click();
+    settle(&mut h);
     let (one, all) = count(&h);
     assert_eq!(one, 1);
-    assert!(all > models + 5000, "{models} of the models', {all} in all");
+    assert!(all > interface_only);
+    assert!(h.query_by_label("po_hezrou_h").is_some());
+    h.get_by_label("Interface textures too").click();
+    settle(&mut h);
+    assert_eq!(count(&h), (1, models + all - interface_only));
+    h.get_by_label("po_hezrou_h").click();
+    settle(&mut h);
+    h.get_by_label("Include portrait textures").click();
+    settle(&mut h);
+    assert_eq!(count(&h), (0, models));
+    assert!(h.query_by_label("po_hezrou_h").is_none());
+    assert!(h.get_all_by_label("OK").last().unwrap().accesskit_node().is_disabled());
     h.get_all_by_label("Cancel").last().unwrap().click();
     h.run();
+}
+
+#[test]
+fn select_texture_includes_custom_portraits_from_folders_and_the_module_when_checked() {
+    let user = mg_testkit::scratch_dir("ui-bp-chest-portraits-user");
+    for (folder, name) in [("portraits", "sample_heros"), ("override", "sample_orcs")] {
+        std::fs::create_dir_all(user.join(folder)).unwrap();
+        let image = mg_image::tga::write(&mg_image::Rgba::new(32, 64), false);
+        std::fs::write(user.join(folder).join(format!("{name}.tga")), image).unwrap();
+    }
+    let Some((mut h, _)) =
+        blueprint_harness_with("plc_chest1", "chest_portraits", ResType::UTP, Some(user))
+    else {
+        return;
+    };
+    let module = &mut h.state_mut().ws.as_mut().unwrap().module;
+    for (name, height) in [("sample_faces", 64), ("sample_walls", 32)] {
+        let tga = mg_image::tga::write(&mg_image::Rgba::new(32, height), false);
+        module.set(ResKey::parse(name, ResType::TGA).unwrap(), tga);
+    }
+    h.run();
+    page(&mut h, "Visuals");
+    h.run();
+    h.get_all_by_label("Select Texture…").next().unwrap().click();
+    settle(&mut h);
+    let find = || {
+        egui_kittest::kittest::by().predicate(|n: &egui_kittest::kittest::AccessKitNode<'_>| {
+            n.placeholder() == Some("Find")
+        })
+    };
+    h.get(find()).click();
+    settle(&mut h);
+    h.get(find()).type_text("sample_");
+    settle(&mut h);
+    for name in ["sample_faces", "sample_heros", "sample_orcs"] {
+        assert!(h.query_by_label(name).is_none(), "{name}");
+    }
+    assert!(h.query_by_label("sample_walls").is_some());
+    h.get_by_label("Include portrait textures").click();
+    settle(&mut h);
+    for name in ["sample_faces", "sample_heros", "sample_orcs", "sample_walls"] {
+        assert!(h.query_by_label(name).is_some(), "{name}");
+    }
 }
 
 /// GitHub issue 32: an animation replacement picked from the animations of
@@ -5599,4 +5658,70 @@ fn a_creature_s_ok_sorts_its_feats_by_name() {
     h.state_mut().actions.push(mg_ui::Action::Undo);
     settle(&mut h);
     assert_eq!(feats(&mut h), before);
+}
+
+#[test]
+fn sinfar_texture_edits_only_the_string_local_and_undo_restores_the_object() {
+    let Some((mut h, key)) = blueprint_harness("plc_chest1", "sinfar_visuals", ResType::UTP) else {
+        return;
+    };
+    h.run();
+    page(&mut h, "Visuals");
+    h.run();
+    let before = field(&mut h, &key);
+    h.get_by_label("Sinfar replacements (XDATA)").click();
+    h.run();
+    type_into_hint(&mut h, "Texture", "st_bar");
+    type_into_hint(&mut h, "Drawn as", "s_bird");
+    h.get_all_by_label("Add").next().unwrap().click();
+    h.run();
+    let actual = field(&mut h, &key);
+    let mut expected = before.clone();
+    let mut vars = before.list("VarTable").unwrap_or_default().to_vec();
+    let mut x = mg_gff::Struct::new(0);
+    x.set("Name", mg_gff::Value::String(b"XDATA".to_vec()));
+    x.set("Type", mg_gff::Value::Dword(3));
+    x.set("Value", mg_gff::Value::String(b"801055521324005192C1081100".to_vec()));
+    vars.push(x);
+    expected.set("VarTable", mg_gff::Value::List(vars));
+    assert_eq!(actual, expected);
+
+    h.get_by_label("XDATA adjustments").click();
+    settle(&mut h);
+    let controls = [
+        ("Scale factor", 1.5),
+        ("X offset", 2.25),
+        ("Y offset", -3.5),
+        ("Z offset", 0.25),
+        ("X rotation", 45.0),
+        ("Y rotation", 90.0),
+        ("Z rotation", 270.0),
+        ("Red", -128.0),
+        ("Green", 127.0),
+        ("Blue", -1.0),
+        ("Alpha", 64.0),
+    ];
+    for (label, value) in controls {
+        let control = h
+            .get_all_by_label(label)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
+            .unwrap_or_else(|| panic!("missing XDATA control {label}"));
+        set_number(&h, &control, value);
+        settle(&mut h);
+    }
+    let mut vars = expected.list("VarTable").unwrap().to_vec();
+    vars.last_mut().unwrap().set("Value", mg_gff::Value::String(
+        b"BC1F0000C03F00001040000060C00000803EDB0F493FDB0FC93FE4CB96400F807FFF4055521324005192C1081100".to_vec(),
+    ));
+    let mut adjusted = expected.clone();
+    adjusted.set("VarTable", mg_gff::Value::List(vars));
+    assert_eq!(field(&mut h, &key), adjusted);
+    for _ in controls {
+        h.state_mut().actions.push(mg_ui::Action::Undo);
+        h.run();
+    }
+    assert_eq!(field(&mut h, &key), expected);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    h.run();
+    assert_eq!(field(&mut h, &key), before);
 }

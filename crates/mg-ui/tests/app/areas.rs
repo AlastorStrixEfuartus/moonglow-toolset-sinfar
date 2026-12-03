@@ -1525,3 +1525,71 @@ fn areas_together_keeps_a_leading_space_in_its_order() {
     };
     assert!(row(&h, "Zeta Keep").top() < row(&h, "Apple Inn").top(), "the leading space first");
 }
+
+#[test]
+fn sinfar_ctrl_s_saves_the_active_area_on_disk_when_signed_out() {
+    sinfar_save_area(mg_ui::SinfarSaveMode::UploadAndReload, "sinfar-save", "Sign in");
+}
+
+#[test]
+fn sinfar_ctrl_s_exports_local_erf_only_for_manual_upload() {
+    sinfar_save_area(
+        mg_ui::SinfarSaveMode::LocalErf,
+        "sinfar-local-erf",
+        "Ready for manual upload",
+    );
+}
+
+fn sinfar_save_area(mode: mg_ui::SinfarSaveMode, folder: &str, status: &str) {
+    let area = ResRef::from_str("atcg_stellarnurs").unwrap();
+    let prepare = |module: &mut Module, _: &mg_rules::GameData, source: ResRef| {
+        for ty in [ResType::ARE, ResType::GIT] {
+            let data = module.get(&ResKey::new(source, ty)).unwrap().to_vec();
+            module.set(ResKey::new(area, ty), data);
+        }
+    };
+    let Some((mut h, _)) = area_ui_harness_with(folder, "ttr01", None, 4, None, &prepare) else {
+        return;
+    };
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
+    h.run();
+    settle(&mut h);
+    let path = h.state().module_path().unwrap();
+    let key = ResKey::new(area, ResType::ARE);
+    assert_eq!(h.state().settings.sinfar_save_mode(), mg_ui::SinfarSaveMode::Off);
+    h.state_mut().settings.sinfar_save_mode = Some(mode);
+    let edit = mg_edit::Edit::SetField {
+        key,
+        path: mg_edit::GffPath::root(),
+        label: "Tag".into(),
+        value: Some(mg_gff::Value::String(b"sinfar_save_test".to_vec())),
+    };
+    h.state_mut()
+        .actions
+        .push(mg_ui::Action::Apply(mg_edit::Command::new("Change area tag", vec![edit])));
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    settle(&mut h);
+    let saved = Module::open(&path).unwrap();
+    let disk = saved.gff(&key).unwrap().unwrap();
+    assert_eq!(disk.root.string("Tag"), Some(b"sinfar_save_test".as_slice()));
+    let file =
+        std::fs::read(path.with_added_extension("sinfar").join("atcg.erf")).unwrap_or_else(|e| {
+            panic!("Expected an export for the active area: {e}; {}", h.state().log.text())
+        });
+    let erf = mg_erf::Erf::read(&file).unwrap();
+    assert_eq!(erf.entries.len(), 2);
+    for ty in [ResType::ARE, ResType::GIT] {
+        assert_eq!(
+            erf.get(&area, ty).unwrap().unwrap().as_ref(),
+            saved.get(&ResKey::new(area, ty)).unwrap()
+        );
+    }
+    assert!(
+        h.state()
+            .log
+            .entries
+            .iter()
+            .any(|(_, msg)| msg.contains("atcg.erf") && msg.contains(status))
+    );
+}

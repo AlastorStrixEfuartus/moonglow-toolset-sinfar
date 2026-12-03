@@ -903,6 +903,47 @@ described above, and install updates themselves.
 
 The command-line tool, `mg`, never checks.
 
+## Sinfar
+
+Sign in with your Sinfar portal player name and password. Expand **Writable ERFs**
+or **Read-only ERFs** to see the prefixes and IDs visible to that account.
+**Refresh ERFs** checks the portal again. The session lasts until you sign out or
+close Moonglow.
+
+On Windows, check **Remember this login** before signing in to save your player
+name and password in Windows Credential Manager for the current Windows user
+on this PC. Choose **Sign in with saved login** to reconnect manually.
+**Forget saved login** deletes it from Credential Manager. **Sign out**
+ends the current session and disables automatic sign-in until Moonglow restarts.
+
+Under **On Ctrl+S**, choose **Upload and reload active area** to publish to
+Sinfar, or **Export local ERF only** to keep an archive for manual upload.
+**Save module only** turns off both Sinfar actions. Click **OK**, then save with
+the area or one of its placed objects active. In either ERF mode, Moonglow saves
+to disk first, then writes an ERF containing the active area's ARE and GIT. The
+filename uses the prefix before the first underscore. For example, saving
+`atcg_stellarnurs` in `world.mod` writes
+`world.mod.sinfar/atcg.erf` beside the module. Every save overwrites that
+prefix's local ERF with just the active area's resources, including when you
+are signed out. Saving another `atcg_` area replaces the same file. Each queued
+upload uses the contents captured for its own save. **Export local ERF only**
+works while signed out and skips portal sign-in, upload and reload. The first upload-enabled
+save that needs a sign-in tries the saved login, if available. After signing
+in, it checks the account’s writable ERFs and continues with that same save.
+If the login fails, the module and ERF are already on disk. Sign in under
+**Options → Sinfar** before saving again to upload.
+
+When signed in, Moonglow selects **Merge** on the portal and uploads the file
+to the writable ERF for the prefix. Other resources in that ERF are preserved.
+If Moonglow cannot identify the Merge option, it skips the upload and keeps
+the local export.
+The log gives the export path, ERF ID and reload result. Moonglow checks both
+resources before requesting the reload. If Sinfar's instance update changes
+playback settings on the same placed sounds, Moonglow lists the differences
+and requests the reload using the portal's copy. Missing resources, changes
+to sound placements and other unexpected differences stop the reload.
+The portal account needs permission to reload the area.
+
 ## Where the settings are kept
 
 | System | Folder |

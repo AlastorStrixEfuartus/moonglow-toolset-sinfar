@@ -20,22 +20,25 @@ pub struct Api {
 /// GitHub's latest release of Moonglow (REST API): drafts and pre-releases
 /// are never it.
 pub const LATEST_API: &str =
-    "https://api.github.com/repos/jadzziaa/moonglow-toolset/releases/latest";
+    "https://api.github.com/repos/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest";
 
 /// The releases, newest first: Include pre-releases asks for these.
-pub const LIST_API: &str =
-    "https://api.github.com/repos/jadzziaa/moonglow-toolset/releases?per_page=20";
+pub const LIST_API: &str = "https://api.github.com/repos/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases?per_page=20";
 
 /// The releases' page, where a release's own page isn't known.
-pub const RELEASES_PAGE: &str = "https://github.com/jadzziaa/moonglow-toolset/releases/latest";
+pub const RELEASES_PAGE: &str =
+    "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest";
 
 impl Default for Api {
     fn default() -> Api {
         Api {
             latest: LATEST_API.into(),
             list: LIST_API.into(),
-            pages: "https://github.com/jadzziaa/moonglow-toolset/releases/".into(),
-            downloads: "https://github.com/jadzziaa/moonglow-toolset/releases/download/".into(),
+            pages: "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/"
+                .into(),
+            downloads:
+                "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/download/"
+                    .into(),
         }
     }
 }
@@ -156,7 +159,7 @@ mod tests {
         serde_json::json!({
             "tag_name": tag,
             "name": format!("Moonglow Toolset {tag}"),
-            "html_url": format!("https://github.com/jadzziaa/moonglow-toolset/releases/tag/{tag}"),
+            "html_url": format!("https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/tag/{tag}"),
             "draft": draft,
             "prerelease": pre,
             "body": "## What's new\n\n- Updates install from the app.",
@@ -164,7 +167,7 @@ mod tests {
                 {
                     "name": "SHA256SUMS",
                     "size": 300,
-                    "browser_download_url": format!("https://github.com/jadzziaa/moonglow-toolset/releases/download/{tag}/SHA256SUMS"),
+                    "browser_download_url": format!("https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/download/{tag}/SHA256SUMS"),
                 },
                 {
                     "name": "evil.AppImage",
@@ -187,7 +190,7 @@ mod tests {
         assert_eq!(latest.tag, "v2.10.0");
         assert_eq!(
             latest.page,
-            "https://github.com/jadzziaa/moonglow-toolset/releases/tag/v2.10.0"
+            "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/tag/v2.10.0"
         );
         assert!(latest.notes.starts_with("## What's new"));
         // Its downloads, but not a link elsewhere.

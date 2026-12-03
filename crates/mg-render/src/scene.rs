@@ -36,6 +36,8 @@ pub struct Instance {
     /// Texture names to use instead of the model's (lower case); under the
     /// empty name, the texture of meshes that name none.
     pub textures: Option<Arc<std::collections::HashMap<String, String>>>,
+    /// Signed changes to the diffuse texture's RGBA bytes, after replacement.
+    pub rgba_adjustment: [i8; 4],
     /// How opaque the whole instance is (each mesh's alpha times this):
     /// below 1, see-through, as a blueprint about to be placed.
     pub opacity: f32,
@@ -108,6 +110,7 @@ impl Instance {
             env_map_default: false,
             plt_colors: None,
             textures: None,
+            rgba_adjustment: [0; 4],
             opacity: 1.0,
             unlit: false,
             tile: false,

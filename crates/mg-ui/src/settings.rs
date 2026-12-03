@@ -745,6 +745,15 @@ pub const AREA_RIGHT_RULES: mg_uikit::stack::StackRules<'static, AreaRightPanel>
         },
     };
 
+/// What Ctrl+S does with the active area besides saving the module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SinfarSaveMode {
+    #[default]
+    Off,
+    UploadAndReload,
+    LocalErf,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1257,6 +1266,11 @@ pub struct Settings {
     /// change, off (on by default; Moonglow's).
     #[serde(default)]
     pub no_auto_reload: bool,
+    /// Older installations store only the upload checkbox.
+    #[serde(default)]
+    pub sinfar_upload_on_save: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sinfar_save_mode: Option<SinfarSaveMode>,
     /// Options > General: Show reserved Blueprint ResRef namespace warning,
     /// off.
     pub no_namespace_warning: bool,
@@ -1520,6 +1534,15 @@ pub const AUTOSAVE_MINUTES: u32 = 5;
 pub const DIALOG_BACKUP_MINUTES: u32 = 5;
 
 impl Settings {
+    /// The Ctrl+S mode, falling back to an older settings file's upload checkbox.
+    pub fn sinfar_save_mode(&self) -> SinfarSaveMode {
+        self.sinfar_save_mode.unwrap_or(if self.sinfar_upload_on_save {
+            SinfarSaveMode::UploadAndReload
+        } else {
+            SinfarSaveMode::Off
+        })
+    }
+
     /// The settings of a new installation (no settings file yet: the
     /// desktop app's first start, [`Settings::read_eframe`]): the shell as
     /// the redesign has it, the Bottom Dock closed (the log's last line in

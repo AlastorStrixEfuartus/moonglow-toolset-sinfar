@@ -653,18 +653,25 @@ pub(crate) fn about_window(app: &mut Moonglow, ctx: &egui::Context) {
         .resizable(false)
         .show_bare(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.heading("Moonglow Toolset");
+                ui.heading(crate::APP_TITLE);
                 ui.label(format!("Version {}", mg_core::release::version()));
                 if ui
                     .button("Check for Updates…")
-                    .on_hover_text("Ask GitHub whether a newer Moonglow is out")
+                    .on_hover_text("Check the Sinfar fork’s GitHub releases")
                     .clicked()
                 {
                     check = true;
                 }
                 ui.add_space(6.0);
-                ui.label("A module toolset for Neverwinter Nights: Enhanced Edition.");
+                ui.label("A Neverwinter Nights toolset based on jadzziaa’s Moonglow Toolset.");
             });
+            ui.add_space(10.0);
+            ui.strong("Sinfar ASEC modifications");
+            ui.label("• Edit and preview placeable XDATA texture mappings, scaling, position, orientation and RGBA.");
+            ui.label("• Sign in to the Sinfar portal, view writable ERFs and optionally remember the login in Windows Credential Manager for the first upload-enabled save.");
+            ui.label("• Ctrl+S can export a local prefix ERF for manual upload, or merge it into the matching portal ERF and request a reload after verification.");
+            ui.label("• Show portraits on demand in Select Texture, independently of other interface textures.");
+            ui.label("• Check for updates from the AlastorStrixEfuartus GitHub fork.");
             ui.add_space(10.0);
             ui.label(
                 "Moonglow is free software: you can redistribute it and/or modify it under \

@@ -19,6 +19,7 @@ mg-core.workspace = true
 mg-area.workspace = true
 mg-audio = { workspace = true, features = ["decode"] }
 mg-edit.workspace = true
+mg-erf.workspace = true
 mg-image.workspace = true
 glam.workspace = true
 image.workspace = true
@@ -48,23 +49,31 @@ notify.workspace = true
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+scraper = "0.24"
+ureq = { workspace = true, features = ["cookies"] }
+url = "2"
+sevenz-rust2.workspace = true
+zip.workspace = true
 siphasher.workspace = true
 skrifa.workspace = true
 toml.workspace = true
 wgpu.workspace = true
+
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
-mg-erf.workspace = true
 mg-nwsync = { workspace = true, features = ["fixtures", "http"] }
 mg-testkit.workspace = true
 # (The UI tests' releases, from a server of their own on 127.0.0.1,
 # through the app's client.)
 mg-update = { workspace = true, features = ["http", "serve"] }
-zip.workspace = true
 
 [lints]
 workspace = true

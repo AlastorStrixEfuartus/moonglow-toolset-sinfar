@@ -12135,6 +12135,42 @@ fn textured_quad(gpu: &Gpu, texture: &str, at: Vec3, size: f32) -> Instance {
     Instance::new(model, t)
 }
 
+#[test]
+fn sinfar_rgba_is_rendered_after_replacement_and_kept_per_instance() {
+    let Some(gpu) = gpu() else { return };
+    let mut assets = TestAssets::default();
+    assets.solid("original", [240, 16, 16, 255]);
+    assets.solid("replacement", [64, 96, 128, 255]);
+    assets.solid("expected", [112, 64, 144, 191]);
+    let camera = Camera {
+        eye: Vec3::new(0.0, -6.0, 1.0),
+        target: Vec3::Z,
+        fov_y: 0.8,
+        near: 0.1,
+        far: 100.0,
+    };
+    let mut plain = textured_quad(&gpu, "original", Vec3::new(-1.0, 0.0, 1.0), 0.65);
+    let at = Mat4::from_translation(2.0 * Vec3::X) * plain.transform;
+    let renames = |name: &str| Arc::new([("original".into(), name.into())].into_iter().collect());
+    plain.textures = Some(renames("replacement"));
+    let adjusted = Instance { transform: at, rgba_adjustment: [48, -32, 16, -64], ..plain.clone() };
+    let expected = Instance { textures: Some(renames("expected")), transform: at, ..plain.clone() };
+    let scene = |right| Scene {
+        instances: vec![plain.clone(), right],
+        area: mg_render::AreaLight { ambient: Vec3::ONE, diffuse: Vec3::ZERO, direction: Vec3::Z },
+        background: [0.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    for shaders in [false, true] {
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, 1);
+        r.game_shaders = shaders;
+        let actual = r.render_image(&gpu, &assets, &scene(adjusted.clone()), &camera, 128, 128);
+        let reference = r.render_image(&gpu, &assets, &scene(expected.clone()), &camera, 128, 128);
+        assert!(actual.data == reference.data, "adjusted texture differs from its reference");
+        assert_ne!(actual.pixel(39, 64), actual.pixel(89, 64), "the two instances look different");
+    }
+}
+
 /// A texture read uncompressed (a TGA) whose transparent texels have a
 /// color of their own shows it from afar, as the game client draws it
 /// (`batch9_soft_edge_levels` in `mg-corpus-tests`' `client_render`): its

@@ -519,6 +519,49 @@ struct Surface {
 /// What a texture's name is given to stand for its gray
 /// ([`TextureEntry::lost`]) in a material's key: no resource's name has it.
 const LOST_SUFFIX: &str = "\u{1}lost";
+const RGBA_SUFFIX: &str = "\u{1}rgba";
+
+/// Render-time texture variants use the ordinary texture reader and cache,
+/// including its asynchronous reads and memory limits.
+fn adjusted_name(name: &str, rgba: [i8; 4]) -> String {
+    format!("{name}{RGBA_SUFFIX}{:08x}", u32::from_be_bytes(rgba.map(|v| v as u8)))
+}
+
+fn split_adjustment(name: &str) -> (&str, Option<[i8; 4]>) {
+    if let Some((base, suffix)) = name.rsplit_once(RGBA_SUFFIX)
+        && suffix.len() == 8
+        && let Ok(value) = u32::from_str_radix(suffix, 16)
+    {
+        return (base, Some(value.to_be_bytes().map(|b| b as i8)));
+    }
+    (name, None)
+}
+
+/// Apply Sinfar's signed offsets to the encoded color channels, with
+/// saturation. Each stored mip is adjusted before sampling and lighting.
+fn adjust_picture(t: &mut mg_image::Texture, offsets: [i8; 4]) {
+    let shifts = offsets.map(i16::from);
+    for level in 0..t.mips.len() {
+        let (width, height) = t.level_dims(level);
+        let mip = &mut t.mips[level];
+        if t.format != mg_image::Format::Rgba8 {
+            *mip = mg_image::bc::decode(t.format, width, height, mip);
+        }
+        for pixel in mip.as_chunks_mut::<4>().0 {
+            if !t.has_alpha {
+                pixel[3] = 255;
+            }
+            for (byte, shift) in pixel.iter_mut().zip(shifts) {
+                *byte = (i16::from(*byte) + shift).clamp(0, 255) as u8;
+            }
+        }
+    }
+    t.format = mg_image::Format::Rgba8;
+    if offsets[3] != 0 {
+        t.has_alpha = true;
+        t.alpha_mean = None;
+    }
+}
 
 /// What a model's [`Surface`]s are kept by: the model, and of the
 /// instance its texture renames, its environment map (and whether that
@@ -533,6 +576,7 @@ struct SurfaceKey {
     env_default: bool,
     scene_env: u32,
     plt: Option<[u8; 10]>,
+    rgba_adjustment: [i8; 4],
     /// Its material values ([`Renderer::values_id`]).
     values: u32,
 }
@@ -1406,9 +1450,10 @@ fn load_texture(
     palettes: &crate::Palettes,
     role: Role,
 ) -> Option<TextureEntry> {
-    if let Some(txi) = assets.txi(name).filter(|t| t.cube()) {
+    let (source, rgba) = split_adjustment(name);
+    if let Some(txi) = assets.txi(source).filter(|t| t.cube()) {
         let faces: Option<Vec<mg_image::Texture>> =
-            (0..6).map(|i| assets.texture(&format!("{name}{i}")).map(|t| t.texture)).collect();
+            (0..6).map(|i| assets.texture(&format!("{source}{i}")).map(|t| t.texture)).collect();
         if let Some(faces) = faces.and_then(|f| <[mg_image::Texture; 6]>::try_from(f).ok()) {
             let gpu = refused(name, GpuTexture::try_upload_cube(gpu, name, &faces))?;
             return Some(TextureEntry {
@@ -1431,7 +1476,7 @@ fn load_texture(
             });
         }
     }
-    let t = assets.texture_kept(name, palettes)?;
+    let mut t = assets.texture_kept(source, palettes)?;
     // (Shiny water that the procedure would draw gray: Moonglow's own
     // water draws that gray, as it did before the game's `fswater` was
     // given the picture whole.)
@@ -1441,8 +1486,23 @@ fn load_texture(
             texture_entry(gpu, name, gray, role, None).map(Arc::new)
         })
         .flatten();
-    let own_mean = own_image_mean(assets, name, palettes, &t);
-    Some(TextureEntry { own_mean, ..texture_entry(gpu, name, t, role, lost)? })
+    let own_mean = own_image_mean(assets, source, palettes, &t);
+    let Some(offsets) = rgba else {
+        return Some(TextureEntry { own_mean, ..texture_entry(gpu, name, t, role, lost)? });
+    };
+    let original_mean =
+        client_alpha_mean(&t.texture, &t.txi, crate::assets::split_colors(source).1.is_some());
+    adjust_picture(&mut t.texture, offsets);
+    let alpha_mean = if offsets[3] == 0 {
+        original_mean
+    } else {
+        client_alpha_mean(&t.texture, &mg_image::txi::Txi::default(), false)
+    };
+    Some(TextureEntry {
+        own_mean: if offsets[3] == 0 { own_mean } else { alpha_mean },
+        alpha_mean,
+        ..texture_entry(gpu, name, t, role, lost)?
+    })
 }
 
 /// The alpha mean of the image of `name`'s own name where an MTR has that
@@ -1488,7 +1548,8 @@ fn texture_entry(
     lost: Option<Arc<TextureEntry>>,
 ) -> Option<TextureEntry> {
     // (Its alpha mean, from the picture as read.)
-    let plt = crate::assets::split_colors(name).1.is_some();
+    let (source, rgba) = split_adjustment(name);
+    let plt = crate::assets::split_colors(source).1.is_some();
     let alpha_mean = client_alpha_mean(&t.texture, &t.txi, plt);
     // What the rippling procedure makes of the picture where it doesn't
     // ripple it: of a DDS, a flat gray (the client loses its picture);
@@ -1505,7 +1566,7 @@ fn texture_entry(
     // procedure takes it: a compressed texture is a DDS to it.)
     // (A name in colors is a PLT's colored copy: only a PLT is asked for
     // so, `Assets::takes_colors`.)
-    let compressed = (role.compressed(t.txi.blending(), plt) && !t.txi.arturo())
+    let compressed = (rgba.is_none() && role.compressed(t.txi.blending(), plt) && !t.txi.arturo())
         .then(|| crate::texture::compressed(gpu, &t.texture, t.txi.mipmap()))
         .flatten();
     let uploaded = GpuTexture::try_upload(
@@ -2935,6 +2996,7 @@ impl Renderer {
             env_default: inst.env_map_default,
             scene_env: scene_env_id,
             plt: inst.plt_colors,
+            rgba_adjustment: inst.rgba_adjustment,
             values: inst.material_values.as_ref().map_or(0, |v| self.values_id(v)),
         };
         if let Some(surfaces) = self.cache.surfaces.get(&key) {
@@ -2995,9 +3057,14 @@ impl Renderer {
             let n = inst.textures.as_ref().and_then(|t| t.get(named)).map_or(named, String::as_str);
             // (In its colors where it takes them: a plain DDS or TGA
             // is one texture for every set of colors.)
-            Some(match (i, inst.plt_colors) {
+            let name = match (i, inst.plt_colors) {
                 (0, Some(c)) if assets.takes_colors(n) => crate::assets::colored_name(n, c),
                 _ => n.to_string(),
+            };
+            Some(if i == 0 && inst.rgba_adjustment != [0; 4] {
+                adjusted_name(&name, inst.rgba_adjustment)
+            } else {
+                name
             })
         });
         // (Each texture read, or asked for: where one is being read, the
@@ -3043,7 +3110,9 @@ impl Renderer {
         let bitmap_mtr = slots.mtr.as_deref().filter(|m| {
             mat.mtr.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(m))
                 && slots.names[0].as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
-                && names[0].as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
+                && names[0]
+                    .as_deref()
+                    .is_some_and(|n| split_adjustment(n).0.eq_ignore_ascii_case(m))
         });
         let bitmap_names_mtr = bitmap_mtr.is_some();
         let blending = match bitmap_mtr {
@@ -5852,6 +5921,31 @@ mod tests {
     /// `alphamean`; an uncompressed picture's texels (1 without alpha); a
     /// compressed one's 0.5 with alpha, else 1. And the order it gives:
     /// the highest first, before every draw that isn't a static mesh's.
+    #[test]
+    fn sinfar_rgba_variants_adjust_every_mip_with_saturation() {
+        use super::{adjust_picture, adjusted_name, split_adjustment};
+        let rgba = [-40, 80, 5, -64];
+        let key = adjusted_name("stone", rgba);
+        assert_eq!(split_adjustment(&key), ("stone", Some(rgba)));
+        assert_eq!(split_adjustment("stone"), ("stone", None));
+        let color = [20, 200, 80, 0];
+        let mut picture = mg_image::Texture {
+            width: 2,
+            height: 2,
+            format: mg_image::Format::Rgba8,
+            mips: vec![color.repeat(4), color.to_vec()],
+            has_alpha: false,
+            alpha_mean: Some(1.0),
+        };
+        let original = picture.clone();
+        adjust_picture(&mut picture, rgba);
+        assert!(picture.has_alpha);
+        assert_eq!(picture.alpha_mean, None);
+        let expected = [0, 255, 85, 191];
+        assert_eq!(picture.mips, [expected.repeat(4), expected.to_vec()]);
+        assert_eq!(original.mips, [color.repeat(4), color.to_vec()]);
+    }
+
     #[test]
     fn a_texture_s_alpha_mean_is_the_client_s() {
         use super::{client_alpha_mean, see_through_order};

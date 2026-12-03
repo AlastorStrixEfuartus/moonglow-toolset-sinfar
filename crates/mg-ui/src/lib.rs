@@ -118,6 +118,8 @@ pub mod settings;
 mod shell;
 mod shown_path;
 mod side_doc;
+mod sinfar;
+mod sinfar_portal;
 mod sky_picker;
 pub mod store_wizard;
 pub mod swaps;
@@ -202,11 +204,14 @@ pub use mg_render::dx12;
 /// Carrying on when one model fails (for the application's panic hook).
 pub use mg_render::guard as model_guard;
 pub use options::{OptionsDraft, OptionsPage, UI_SCALES};
-pub use settings::{AreasHeight, GraphicsBackend, OpenEditors, Settings};
+pub use settings::{AreasHeight, GraphicsBackend, OpenEditors, Settings, SinfarSaveMode};
 pub use tabs::Tab;
 pub use text::set_edit_language;
 pub use transfer::{ExportDraft, ImportDraft};
 pub use wizards::{AreaWizard, Wizard};
+
+/// The desktop edition name shown in the window title and About.
+pub const APP_TITLE: &str = "Moonglow Toolset - Sinfar ASEC edition";
 
 /// `setup` (egui-wgpu's: the window's, or a test's) with the backend
 /// options every wgpu instance Moonglow makes takes: Direct3D 12 compiles
@@ -1771,6 +1776,7 @@ pub struct Moonglow {
     pub about: bool,
     /// Help › Check for Updates… and the daily check (`updates`).
     pub updates: updates::Updates,
+    sinfar: sinfar::Portal,
     /// What the Welcome page and No area open keep between frames (the
     /// update line's sight, whether the module has areas, a drag's paths).
     welcome: welcome::Kept,
@@ -2202,6 +2208,7 @@ impl Moonglow {
             manual: Default::default(),
             about: false,
             updates: Default::default(),
+            sinfar: Default::default(),
             welcome: Default::default(),
             screen: None,
             tree_width: None,
@@ -2264,12 +2271,12 @@ impl Moonglow {
     pub fn title(&self) -> String {
         match (&self.ws, self.module_path()) {
             (Some(ws), Some(p)) => format!(
-                "Moonglow Toolset - {}{}",
+                "{APP_TITLE} - {}{}",
                 p.file_name().unwrap_or_default().to_string_lossy(),
                 if ws.is_modified() { " *" } else { "" }
             ),
-            (Some(_), None) => "Moonglow Toolset - (new module)".into(),
-            _ => "Moonglow Toolset".into(),
+            (Some(_), None) => format!("{APP_TITLE} - (new module)"),
+            _ => APP_TITLE.into(),
         }
     }
 
@@ -2301,6 +2308,7 @@ impl Moonglow {
         // windows are now: `Settings::scale_window_sizes`.)
         settings.scale_window_sizes();
         let mut app = Moonglow::new(settings.install(), dialogs);
+        app.sinfar.use_saved_login_on_save();
         set_edit_language(mg_core::Language(settings.edit_language.unwrap_or(0)));
         // (From the start, so that it has a module opened at once.)
         trace::set(trace::wanted(!settings.no_debug_log));
@@ -2310,6 +2318,7 @@ impl Moonglow {
 
     /// Draws the whole application.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.sinfar.poll(ui.ctx(), &mut self.log);
         // (A text field's right-click menu: what its row asked, sent to
         // the field as its keys send it, and its keys, before anything
         // reads the events.)
@@ -6220,7 +6229,7 @@ impl Moonglow {
                     && !plugin_events::hold_save(self, Action::Save)
                     && !bake_view::hold_save(self, Action::Save)
                 {
-                    self.save(None)
+                    self.save_from_editor(None)
                 }
             }
             Action::Claim(area) => claims::claim(self, area, false),
@@ -6259,7 +6268,7 @@ impl Moonglow {
                 if !self.refuse_save_under_hak()
                     && !plugin_events::hold_save(self, Action::SaveAt(loc.clone()))
                 {
-                    self.save(Some(loc));
+                    self.save_from_editor(Some(loc));
                 }
             }
             Action::Close => self.close(),
@@ -6801,6 +6810,25 @@ impl Moonglow {
     }
 
     fn save(&mut self, to: Option<ModuleLocation>) {
+        self.save_module(to, None);
+    }
+
+    fn save_from_editor(&mut self, to: Option<ModuleLocation>) {
+        let mode = self.settings.sinfar_save_mode();
+        let export = (mode != SinfarSaveMode::Off)
+            .then(|| table_view::front_of_focused(self))
+            .flatten()
+            .as_ref()
+            .and_then(sinfar::area_of)
+            .map(|area| (area, mode));
+        self.save_module(to, export);
+    }
+
+    fn save_module(
+        &mut self,
+        to: Option<ModuleLocation>,
+        export: Option<(mg_core::ResRef, SinfarSaveMode)>,
+    ) {
         if self.refuse_save_under_hak() {
             return;
         }
@@ -6924,6 +6952,12 @@ impl Moonglow {
                 let path = self.module_path().unwrap_or_default();
                 self.log.info(format!("Saved {}", path.display()));
                 self.settings.remember_saved(&path);
+                if let (Some((area, mode)), Some(ws)) = (export, &self.ws) {
+                    match self.sinfar.saved(&ws.module, area, mode) {
+                        Ok(msg) => self.log.info(msg),
+                        Err(msg) => self.log.warn(msg),
+                    }
+                }
                 self.forget_recovery();
                 // (Saved elsewhere, or a new module's first save: the copy
                 // made under its old place holds work that is saved now,

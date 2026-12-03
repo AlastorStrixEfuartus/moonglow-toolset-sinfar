@@ -11,7 +11,7 @@
 set -euo pipefail
 
 version=${1:?usage: update-manifest.sh VERSION}
-repo=jadzziaa/moonglow-toolset
+repo=AlastorStrixEfuartus/moonglow-toolset-sinfar
 asset="Moonglow-$version-windows-x64.zip"
 manifest="$(dirname "$0")/../../bucket/moonglow.json"
 

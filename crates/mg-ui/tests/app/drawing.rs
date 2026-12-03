@@ -1336,6 +1336,80 @@ fn a_preview_follows_its_blueprint_s_editor() {
 }
 
 #[test]
+fn sinfar_placed_preview_updates_from_the_instance_xdata() {
+    use mg_ui::model_view::Source;
+    let Some((mut h, area)) = area_harness("sinfar-instance-preview") else { return };
+    let key = ResKey::new(area, ResType::GIT);
+    let path = mg_edit::GffPath::root().item("Placeable List", 0);
+    let set = |label: &str, value| mg_edit::Edit::SetField {
+        key,
+        path: path.clone(),
+        label: label.into(),
+        value: Some(value),
+    };
+    let vars = |hex: &[u8]| {
+        let mut local = mg_gff::Struct::new(0);
+        local.set("Name", mg_gff::Value::String(b"XDATA".to_vec()));
+        local.set("Type", mg_gff::Value::Dword(3));
+        local.set("Value", mg_gff::Value::String(hex.to_vec()));
+        mg_gff::Value::List(vec![local])
+    };
+    place_tinted_chest(h.state_mut(), key);
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new(
+        "Load XDATA",
+        vec![
+            set("Static", mg_gff::Value::Byte(1)),
+            set("VarTable", vars(b"BC0C000000400000803F000000C00000003FDB0FC93F0DE040C0")),
+        ],
+    )));
+    settle(&mut h);
+    let in_area = |h: &Harness<'_, Moonglow>| {
+        h.state().area_views[&area]
+            .model
+            .as_ref()
+            .unwrap()
+            .object(mg_area::ObjectKind::Placeable, 0)
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .base
+            .clone()
+    };
+    let initial = in_area(&h);
+    assert_eq!(initial.rgba_adjustment, [-32, 0, 64, -64]);
+    assert!(
+        initial
+            .local
+            .unwrap()
+            .transform_point3(glam::Vec3::ZERO)
+            .abs_diff_eq(glam::Vec3::new(2.0, -4.0, 1.0), 1e-5)
+    );
+
+    h.state_mut()
+        .actions
+        .push(mg_ui::Action::OpenTab(Tab::InstanceModel { area, path: path.clone() }));
+    settle(&mut h);
+    let source = Source::Instance { area, path: path.clone() };
+    let in_view =
+        |h: &Harness<'_, Moonglow>| h.state().model_views[&source].preview().unwrap().base.clone();
+    assert_eq!(in_view(&h), initial);
+    // Reset the transform and leave a green adjustment in the XDATA string.
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new(
+        "Edit XDATA",
+        vec![set("VarTable", vars(b"80080220"))],
+    )));
+    settle(&mut h);
+    let edited = in_view(&h);
+    assert!(edited.local.is_none());
+    assert_eq!(edited.rgba_adjustment, [0, 32, 0, 0]);
+
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
+    settle(&mut h);
+    assert_eq!(in_area(&h), edited);
+}
+
+#[test]
 fn placed_objects_preview_as_placed() {
     use mg_module::instances::{Placement, Placing, instance};
     let Some((mut h, area)) = area_harness("instance-preview") else { return };

@@ -1,13 +1,13 @@
 {
     "version": "5.12.0",
     "description": "A module toolset for Neverwinter Nights: Enhanced Edition (the Aurora Toolset, rebuilt)",
-    "homepage": "https://github.com/jadzziaa/moonglow-toolset",
+    "homepage": "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar",
     "license": "GPL-3.0-only",
     "notes": "Moonglow needs an installation of Neverwinter Nights: Enhanced Edition and reads the game's files from it.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/jadzziaa/moonglow-toolset/releases/download/v5.12.0/Moonglow-5.12.0-windows-x64.zip",
-            "hash": "0fbd31eb856063077b3bc87f5a305911342a74839681beb4a977e5ef5aae3c4c"
+            "url": "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/download/v5.12.0/Moonglow-5.12.0-windows-x64.zip",
+            "hash": "ea494b268687c35e087c008d5d64dfff2cf4b3edcdd6707cd35f6e534714dbdf"
         }
     },
     "bin": "mg.exe",
@@ -18,12 +18,12 @@
         ]
     ],
     "checkver": {
-        "github": "https://github.com/jadzziaa/moonglow-toolset"
+        "github": "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar"
     },
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/jadzziaa/moonglow-toolset/releases/download/v$version/Moonglow-$version-windows-x64.zip"
+                "url": "https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/download/v$version/Moonglow-$version-windows-x64.zip"
             }
         }
     }

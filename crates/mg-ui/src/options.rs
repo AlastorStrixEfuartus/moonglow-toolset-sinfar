@@ -31,6 +31,7 @@ pub enum OptionsPage {
     Language,
     Keyboard,
     Updates,
+    Sinfar,
 }
 
 /// Options › General › Show duplicate tags warning, on hover.
@@ -47,7 +48,7 @@ const ALIASED: [&str; 7] =
     ["hak", "tlk", "override", "development", "modules", "portraits", "patch"];
 
 /// Options' pages and their names.
-pub(crate) const PAGES: [(OptionsPage, &str); 11] = [
+pub(crate) const PAGES: [(OptionsPage, &str); 12] = [
     (OptionsPage::Folders, "Folders"),
     (OptionsPage::Area, "Area"),
     (OptionsPage::General, "General"),
@@ -59,6 +60,7 @@ pub(crate) const PAGES: [(OptionsPage, &str); 11] = [
     (OptionsPage::Language, "Language"),
     (OptionsPage::Keyboard, "Keyboard"),
     (OptionsPage::Updates, "Updates"),
+    (OptionsPage::Sinfar, "Sinfar"),
 ];
 
 /// The Options window's fields: folders as typed (empty to detect), and
@@ -124,6 +126,7 @@ pub struct OptionsDraft {
     pub test_character: Option<std::path::PathBuf>,
     pub local_characters: Vec<(String, std::path::PathBuf)>,
     pub auto_reload: bool,
+    pub sinfar_save_mode: crate::settings::SinfarSaveMode,
     pub backups: bool,
     pub autosave: bool,
     pub autosave_minutes: u32,
@@ -435,6 +438,7 @@ impl OptionsDraft {
             test_character: None,
             local_characters: Vec::new(),
             auto_reload: !s.no_auto_reload,
+            sinfar_save_mode: s.sinfar_save_mode(),
             backups: !s.no_backups,
             autosave: !s.no_autosave,
             autosave_minutes: s.autosave_every(),
@@ -574,6 +578,8 @@ impl OptionsDraft {
             test_quick_start,
             test_characters,
             no_auto_reload,
+            sinfar_upload_on_save,
+            sinfar_save_mode,
             no_backups,
             no_autosave,
             autosave_minutes,
@@ -651,6 +657,15 @@ impl OptionsDraft {
 
     /// Every option of the draft written over `s`.
     fn written_over(&self, s: &Settings) -> Settings {
+        let (sinfar_save_mode, sinfar_upload_on_save) =
+            if self.sinfar_save_mode == s.sinfar_save_mode() {
+                (s.sinfar_save_mode, s.sinfar_upload_on_save)
+            } else {
+                (
+                    Some(self.sinfar_save_mode),
+                    self.sinfar_save_mode == crate::SinfarSaveMode::UploadAndReload,
+                )
+            };
         Settings {
             game_root: path(&self.game_root),
             user_dir: path(&self.user_dir),
@@ -714,6 +729,8 @@ impl OptionsDraft {
                 chosen
             },
             no_auto_reload: !self.auto_reload,
+            sinfar_upload_on_save,
+            sinfar_save_mode,
             no_backups: !self.backups,
             no_autosave: !self.autosave,
             autosave_minutes: (self.autosave_minutes != crate::settings::AUTOSAVE_MINUTES)
@@ -854,6 +871,7 @@ pub(crate) fn page_icon(page: OptionsPage) -> mg_uikit::Icon {
         OptionsPage::Language => Icon::TalkTable,
         OptionsPage::Keyboard => Icon::Command,
         OptionsPage::Updates => Icon::ArrowDown,
+        OptionsPage::Sinfar => Icon::Settings,
     }
 }
 
@@ -960,7 +978,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
     let pressed = crate::blueprint::ok_cancel_header(ui, &title, false, OK_CANCEL_TIPS);
     // (Enter where its hint says so: not while Options › Keyboard waits for
     // a key, which takes Enter as one, M4's U23 fix.)
-    let enter = over && crate::shell::enter_is_ok(draft.recording.is_some(), ui.ctx());
+    let enter = draft.page != OptionsPage::Sinfar
+        && over
+        && crate::shell::enter_is_ok(draft.recording.is_some(), ui.ctx());
     let ok = pressed == Some(crate::blueprint::Pressed::Ok) || (enter && crate::widgets::enter(ui));
     if ok {
         close = true;
@@ -1030,6 +1050,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
         };
         egui::Frame::NONE.inner_margin(inner).show(ui, |ui| match draft.page {
             OptionsPage::Keyboard => keyboard(ui, draft),
+            OptionsPage::Sinfar => app.sinfar.options(ui, &mut draft.sinfar_save_mode),
             OptionsPage::Folders => {
                 crate::widgets::section_heading(ui, "Game Installation");
                 crate::widgets::field_label(ui, "Neverwinter Nights installation");

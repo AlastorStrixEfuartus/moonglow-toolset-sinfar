@@ -44,7 +44,7 @@ which sets it as it starts (`mg_core::release`). A release:
 | `flatpak/` | The Flatpak manifest, `cargo_sources.py` and `build-flatpak.sh`. |
 | `windows/` | The Inno Setup script, `build-installer.ps1`, and `dxc.ps1` with `dxc/` (the pinned DirectX Shader Compiler: [DXC](#dxc-direct3d-12s-shader-compiler)). The executable's icon and version information come from `apps/moonglow/build.rs`. |
 | `macos/` | `Info.plist` and `build-app.sh`. |
-| `sign-release.sh` | Signs a release's packages' checksums with the owner's minisign key and uploads them ([Signing a release](#signing-a-release)); `minisign.pub` beside it, once made, is the public key built into the app. |
+| `sign-release.sh` | Signs a release's packages' checksums with the owner's minisign key and uploads them ([Signing a release](#signing-a-release)); `sinfar-minisign.pub` beside it, once made, is the public key built into the app. |
 | `third_party_licenses.py` | Writes `THIRD-PARTY-LICENSES.txt`: every crate the programs are built from, its license, and the license texts, with those of what Moonglow's own crates bundle (`fonts/`, and `icons/`: mg-uikit's Ubuntu Bold and the Lucide notice of its icons) and, on Windows, DXC's (`--dxc`). `crates/mg-uikit/tests/kit/licenses.rs` runs it. |
 
 The application ID is `io.github.moonglow_toolset.Moonglow`
@@ -63,7 +63,7 @@ project's [minisign](https://jedisct1.github.io/minisign/) key, its
 trusted comment names the release's tag (`Moonglow Toolset v2.9.0`), and
 the downloaded package's checksum is the one in it
 (`docs/update-install-proposal.md`; `crates/mg-update`). The public key
-is built into the app from `packaging/minisign.pub`
+is built into the app from `packaging/sinfar-minisign.pub`
 (`apps/moonglow/build.rs`); a build without that file carries no key and
 installs nothing, linking the release page as before. The secret key is
 the owner's, kept off GitHub and out of the repository (`.gitignore`
@@ -76,8 +76,8 @@ key means a new public key, and copies built with the old one can't
 install updates signed with the new):
 
 ```sh
-minisign -G -p packaging/minisign.pub -s ~/.minisign/moonglow.key
-git add packaging/minisign.pub
+minisign -G -p packaging/sinfar-minisign.pub -s ~/.minisign/moonglow-sinfar.key
+git add packaging/sinfar-minisign.pub
 git commit -m "The update key"
 ```
 
@@ -90,9 +90,9 @@ packaging/sign-release.sh v2.9.0
 
 It downloads the draft's packages (`Moonglow-*`) with `gh` into a
 scratch folder, writes `SHA256SUMS`, signs it (`minisign -S -s
-~/.minisign/moonglow.key -m SHA256SUMS -t "Moonglow Toolset v2.9.0"`,
+~/.minisign/moonglow-sinfar.key -m SHA256SUMS -t "Moonglow Toolset v2.9.0"`,
 asking for the password), verifies the signature against
-`packaging/minisign.pub`, and uploads `SHA256SUMS` and
+`packaging/sinfar-minisign.pub`, and uploads `SHA256SUMS` and
 `SHA256SUMS.minisig` to the release (`gh release upload --clobber`).
 Then publish the release. A package added or rebuilt after signing
 needs the script run again. `MOONGLOW_MINISIGN_KEY` names another
@@ -218,7 +218,7 @@ read the Inno Setup 6.7 installer), puts `mg` on the PATH and adds a Start
 menu entry.
 
 ```powershell
-scoop bucket add moonglow https://github.com/jadzziaa/moonglow-toolset
+scoop bucket add moonglow https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar
 scoop install moonglow
 scoop update moonglow
 ```

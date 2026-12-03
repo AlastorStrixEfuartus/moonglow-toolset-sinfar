@@ -1085,6 +1085,12 @@ impl ModelView {
         let own_models = if model { Vec::new() } else { preview_models_own(app, &preview) };
         let same_models = same_composed_own(&own_models, &self.composed_own);
         let same_preview = self.preview.as_ref() == Some(&preview);
+        // Keep a fixed reference for a placeable's XDATA transform edits.
+        // Fitting the adjusted bounds each time conceals a translation or scale change.
+        let keep_xdata_frame = self.preview.as_ref().is_some_and(|p| {
+            p.base.model == preview.base.model
+                && (p.base.local.is_some() || preview.base.local.is_some())
+        });
         // (A model's preview is its name, the same whatever its bytes.)
         if !model && !load_changed && same_models && same_preview {
             return;
@@ -1113,7 +1119,7 @@ impl ModelView {
         // the sides of a tall Preview. Moved by hand, it stays; a model's
         // file read again keeps its camera, and a picture of another shape
         // is framed by its points as they are now, not by the fit kept.)
-        if self.framed && !model && !same_preview {
+        if self.framed && !model && !same_preview && !keep_xdata_frame {
             self.frame();
         }
         if model {

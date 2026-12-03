@@ -43,6 +43,8 @@ impl Pairs {
         new: "NewTexture",
         titles: ("Texture", "Drawn as"),
     };
+    const SINFAR: Pairs =
+        Pairs { what: "Sinfar texture replacement", field: "XDATA", ..Self::TEXTURES };
     const ANIMATIONS: Pairs = Pairs {
         what: "Animation replacement",
         field: "AnimationReplace",
@@ -54,11 +56,57 @@ impl Pairs {
     };
 
     fn items(&self, f: &Form<'_>) -> Vec<Struct> {
+        if self.field == "XDATA" {
+            return mg_preview::sinfar::XData::from_object(&f.root)
+                .into_iter()
+                .flat_map(|data| data.textures)
+                .filter_map(|(old, new)| {
+                    Some(self.entry(ResRef::from_str(&old).ok()?, ResRef::from_str(&new).ok()?))
+                })
+                .collect();
+        }
         f.nested_list(self.field, self.list)
     }
 
     fn set(&self, f: &mut Form<'_>, items: Vec<Struct>) {
-        f.set_nested_list(self.what, self.field, self.id, self.list, items);
+        if self.field != "XDATA" {
+            f.set_nested_list(self.what, self.field, self.id, self.list, items);
+        } else {
+            match self.sinfar_command(f, &items) {
+                Ok(Some(cmd)) => f.app.actions.push(crate::Action::Apply(cmd)),
+                Ok(None) => {}
+                Err(e) => f.app.log.error(e),
+            }
+        }
+    }
+
+    fn sinfar_command(
+        &self,
+        f: &mut Form<'_>,
+        items: &[Struct],
+    ) -> Result<Option<mg_edit::Command>, &'static str> {
+        use mg_preview::sinfar::{Mappings, XData};
+        let previous = XData::from_object(&f.root)?.textures;
+        let mut next = Mappings::new();
+        for row in items {
+            let old = resref_text(row, self.old).to_ascii_lowercase();
+            let new = resref_text(row, self.new).to_ascii_lowercase();
+            if !new.is_empty() {
+                next.insert(old, new);
+            }
+        }
+        xdata_command(f, self.what, |data| {
+            let original = data.textures.clone();
+            for old in previous.keys().filter(|old| !next.contains_key(*old)) {
+                data.textures.remove(old);
+            }
+            for (old, new) in &next {
+                if previous.get(old) != Some(new) {
+                    data.textures.insert(old.clone(), new.clone());
+                }
+            }
+            Ok(original != data.textures)
+        })
     }
 
     /// A new entry: `old` drawn or played as `new`.
@@ -275,11 +323,153 @@ fn small_picture(f: &mut Form<'_>, ui: &mut Ui, name: &str, plt: Option<[u8; 10]
     }
 }
 
+/// Apply the same adjustment to each selected placeable's own XDATA.
+fn xdata_command(
+    f: &mut Form<'_>,
+    what: &str,
+    update: impl Fn(&mut mg_preview::sinfar::XData) -> Result<bool, &'static str>,
+) -> Result<Option<mg_edit::Command>, &'static str> {
+    let targets: Vec<_> = f.targets().map(|(key, path)| (key, path.clone())).collect();
+    let ws = f.app.ws.as_mut().ok_or("No open module")?;
+    let mut edits = Vec::new();
+    for (key, path) in targets {
+        let object = path
+            .get(&ws.doc(&key).map_err(|_| "Cannot read placeable")?.root)
+            .ok_or("The placeable no longer exists")?;
+        let mut data = mg_preview::sinfar::XData::from_object(object)?;
+        if !update(&mut data)? {
+            continue;
+        }
+        let value = data.encode()?;
+        let mut vars = object.list("VarTable").unwrap_or_default().to_vec();
+        let index = vars
+            .iter()
+            .position(|v| v.string("Name") == Some(b"XDATA") && v.integer("Type") == Some(3));
+        match (index, value) {
+            (Some(i), Some(s)) => vars[i].set("Value", Value::String(s.into_bytes())),
+            (Some(i), None) => {
+                vars.remove(i);
+            }
+            (None, Some(s)) => {
+                let mut v = Struct::new(0);
+                v.set("Name", Value::String(b"XDATA".to_vec()));
+                v.set("Type", Value::Dword(3));
+                v.set("Value", Value::String(s.into_bytes()));
+                vars.push(v);
+            }
+            (None, None) => continue,
+        }
+        edits.push(mg_edit::Edit::SetField {
+            key,
+            path,
+            label: "VarTable".into(),
+            value: Some(Value::List(vars)),
+        });
+    }
+    Ok((!edits.is_empty()).then(|| mg_edit::Command::new(what, edits)))
+}
+
+fn xdata_adjustments(f: &mut Form<'_>, ui: &mut Ui, data: &mg_preview::sinfar::XData) {
+    use mg_preview::sinfar::Adjustment::{self, *};
+    type Section<'a> = (&'a str, &'a [(&'a str, Adjustment)], f64, usize);
+    let sections: [Section<'_>; 4] = [
+        ("Scaling", &[("Scale factor", Scale)], 0.01, 3),
+        (
+            "Position offset",
+            &[("X offset", PositionX), ("Y offset", PositionY), ("Z offset", PositionZ)],
+            0.05,
+            3,
+        ),
+        (
+            "Orientation (degrees)",
+            &[
+                ("X rotation", OrientationX),
+                ("Y rotation", OrientationY),
+                ("Z rotation", OrientationZ),
+            ],
+            0.5,
+            3,
+        ),
+        (
+            "RGBA adjustment",
+            &[("Red", Red), ("Green", Green), ("Blue", Blue), ("Alpha", Alpha)],
+            1.0,
+            0,
+        ),
+    ];
+    let mut edits = Vec::new();
+    for (heading, fields, speed, decimals) in sections {
+        ui.strong(heading);
+        ui.horizontal_wrapped(|ui| {
+            for &(label, field) in fields {
+                ui.push_id(label, |ui| {
+                    let label = ui.label(label);
+                    let (value, _, response) =
+                        crate::widgets::drag_number_shown(ui, data.adjustment(field), |d| {
+                            d.range(field.range()).speed(speed).max_decimals(decimals)
+                        });
+                    response.labelled_by(label.id);
+                    if let Some(value) = value {
+                        edits.push((field, value));
+                    }
+                });
+            }
+        });
+    }
+    if edits.is_empty() {
+        return;
+    }
+    match xdata_command(f, "Sinfar XDATA adjustments", |data| {
+        let mut changed = false;
+        for &(field, value) in &edits {
+            changed |= data.set_adjustment(field, value)?;
+        }
+        Ok(changed)
+    }) {
+        Ok(Some(cmd)) => f.app.actions.push(crate::Action::Apply(cmd)),
+        Ok(None) => {}
+        Err(e) => f.app.log.error(e),
+    }
+}
+
 /// Texture replacements: the models' textures, each with what it is drawn
 /// as, Select Texture… and Reset; then the entries for textures the models
 /// lack, and a row to add any name.
 pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
-    let p = Pairs::TEXTURES;
+    let mut p = Pairs::TEXTURES;
+    if f.restype() == ResType::UTP {
+        let local = f
+            .root
+            .list("VarTable")
+            .unwrap_or_default()
+            .iter()
+            .find(|v| v.string("Name") == Some(b"XDATA") && v.integer("Type") == Some(3));
+        let id = f.id("sinfar-texture-mode");
+        let mut enabled = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(local.is_some());
+        if ui.checkbox(&mut enabled, "Sinfar replacements (XDATA)").changed() {
+            ui.data_mut(|d| {
+                d.insert_temp(id, enabled);
+                d.remove::<TexturePick>(f.id("texture-gallery"));
+            });
+        }
+        if enabled {
+            p = Pairs::SINFAR;
+            if let Some(raw) = local.and_then(|v| v.string("Value")) {
+                ui.collapsing("XDATA string", |ui| {
+                    ui.monospace(String::from_utf8_lossy(raw));
+                });
+            }
+            match mg_preview::sinfar::XData::from_object(&f.root) {
+                Ok(data) => {
+                    ui.collapsing("XDATA adjustments", |ui| xdata_adjustments(f, ui, &data));
+                }
+                Err(e) => {
+                    ui.label(format!("{e}. Inspect the string in Variables."));
+                    return;
+                }
+            }
+        }
+    }
     // (Select Texture's list begun apart, before it is asked for.)
     let _ = game_textures(f.app, ui.ctx());
     let offered = offered(f, ui);
@@ -400,6 +590,9 @@ pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
                                 }
                                 let r = ResRef::from_str(buf.trim()).ok()?;
                                 let all = p.replaced(items.clone(), row.entry, &row.name, r)?;
+                                if p.field == "XDATA" {
+                                    return p.sinfar_command(form, &all).ok().flatten();
+                                }
                                 Some(form.nested_list_command(p.what, p.field, p.id, p.list, all))
                             });
                             let button = ui.button("Select Texture…");
@@ -477,9 +670,7 @@ struct TexturePick {
     chosen: Option<String>,
     /// The textures to pick from.
     textures: Arc<Textures>,
-    /// The interface's pictures are listed too (icons, portraits, load
-    /// screens, maps and the GUI's own).
-    interface: bool,
+    filters: TextureFilters,
     /// Scrolled to the one chosen, once.
     placed: bool,
     /// The textures are still being listed ([`game_textures`]).
@@ -508,25 +699,73 @@ fn thumb_key(name: &str, side: u32) -> String {
     format!("{}#thumb{side}", name.to_ascii_lowercase())
 }
 
-/// The textures Select Texture offers, by name (lower case), each with
-/// whether it is one of the interface's pictures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureKind {
+    Model,
+    Interface,
+    Portrait,
+}
+
+impl TextureKind {
+    fn of(name: &str, icons: &[String], canvas: impl FnOnce(ResRef) -> Option<(u32, u32)>) -> Self {
+        if is_portrait(name, canvas) {
+            Self::Portrait
+        } else if is_interface(name, icons) {
+            Self::Interface
+        } else {
+            Self::Model
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TextureFilters {
+    interface: bool,
+    portraits: bool,
+}
+
+impl TextureFilters {
+    fn shows(self, kind: TextureKind) -> bool {
+        match kind {
+            TextureKind::Model => true,
+            TextureKind::Interface => self.interface,
+            TextureKind::Portrait => self.portraits,
+        }
+    }
+}
+
+/// The textures Select Texture offers, sorted by lowercase name.
 #[derive(Default)]
 struct Textures {
     names: Vec<String>,
-    interface: Vec<bool>,
+    kinds: Vec<TextureKind>,
+    counts: [usize; 3],
 }
 
 impl Textures {
-    fn of(mut names: Vec<String>, icons: &[String]) -> Textures {
+    fn of(mut names: Vec<String>, mut classify: impl FnMut(&str) -> TextureKind) -> Textures {
         names.sort_unstable();
         names.dedup();
-        let interface = names.iter().map(|n| is_interface(n, icons)).collect();
-        Textures { names, interface }
+        let mut counts = [0; 3];
+        let kinds = names
+            .iter()
+            .map(|n| {
+                let kind = classify(n);
+                counts[kind as usize] += 1;
+                kind
+            })
+            .collect();
+        Textures { names, kinds, counts }
     }
 
-    /// How many there are, of the interface's or not.
-    fn count(&self, interface: bool) -> usize {
-        if interface { self.names.len() } else { self.interface.iter().filter(|i| !**i).count() }
+    fn kind(&self, name: &str) -> Option<TextureKind> {
+        self.names.binary_search_by(|n| n.as_str().cmp(name)).ok().map(|i| self.kinds[i])
+    }
+
+    fn count(&self, filters: TextureFilters) -> usize {
+        self.counts[TextureKind::Model as usize]
+            + usize::from(filters.interface) * self.counts[TextureKind::Interface as usize]
+            + usize::from(filters.portraits) * self.counts[TextureKind::Portrait as usize]
     }
 }
 
@@ -597,11 +836,8 @@ enum GameTextures {
 }
 
 /// The game's and the haks' DDS and TGA textures, each name once, listed
-/// once for the load order: where the window keeps going
-/// ([`crate::Moonglow::background_jobs`]) on a thread of its own, begun as
-/// a model's Textures page is first drawn (`None` until it is done: a
-/// world's 135,000 took 6 to 7 ms, Select Texture's first opening 12), and
-/// else at once.
+/// and classified once for the load order. The work starts when Visuals
+/// opens and runs in the background when enabled (`None` until ready).
 fn game_textures(app: &crate::Moonglow, ctx: &egui::Context) -> Option<Arc<Textures>> {
     let game = app.game.clone()?;
     let id = egui::Id::unique("select-texture-names");
@@ -649,7 +885,50 @@ fn list_game_textures(game: &mg_rules::GameData) -> Arc<Textures> {
             .filter(|k| k.restype == ResType::DDS || k.restype == ResType::TGA)
             .map(|k| k.resref),
     );
-    Arc::new(Textures::of(names, &icon_prefixes(game)))
+    let icons = icon_prefixes(game);
+    Arc::new(Textures::of(names, |name| {
+        TextureKind::of(name, &icons, |resref| {
+            let (ty, layer) = game.resman.texture_layer(resref)?;
+            let key = mg_resman::ResKey::new(resref, ty);
+            let header = game.resman.layers()[layer].container.read_start(&key, 20).ok()?;
+            texture_canvas(ty, &header)
+        })
+    }))
+}
+
+/// The reserved portrait prefix identifies stock portraits. A custom name can be
+/// anything, so its final letter must agree with the full canvas in the image header.
+fn is_portrait(name: &str, canvas: impl FnOnce(ResRef) -> Option<(u32, u32)>) -> bool {
+    let Some((&suffix, base)) = name.as_bytes().split_last() else { return false };
+    let width = match suffix.to_ascii_lowercase() {
+        b'h' => 256,
+        b'l' => 128,
+        b'm' => 64,
+        b's' => 32,
+        b't' => 16,
+        _ => return false,
+    };
+    if base.is_empty() {
+        return false;
+    }
+    if base.len() > 3 && base[..3].eq_ignore_ascii_case(b"po_") {
+        return true;
+    }
+    ResRef::from_str(name).ok().and_then(canvas) == Some((width, 2 * width))
+}
+
+fn texture_canvas(ty: ResType, header: &[u8]) -> Option<(u32, u32)> {
+    let u32_at = |i| Some(u32::from_le_bytes(header.get(i..i + 4)?.try_into().ok()?));
+    match ty {
+        ResType::TGA => {
+            let u16_at =
+                |i| Some(u16::from_le_bytes(header.get(i..i + 2)?.try_into().ok()?) as u32);
+            Some((u16_at(12)?, u16_at(14)?))
+        }
+        ResType::DDS if header.starts_with(b"DDS ") => Some((u32_at(16)?, u32_at(12)?)),
+        ResType::DDS => Some((u32_at(0)?, u32_at(4)?)),
+        _ => None,
+    }
 }
 
 /// The textures a replacement can draw with: the game's, the haks' and the
@@ -669,6 +948,8 @@ fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Option<Arc<Textures>> {
                     count += 1;
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     k.hash(&mut h);
+                    let canvas = ws.module.get(k).and_then(|b| texture_canvas(t, b));
+                    canvas.hash(&mut h);
                     xor ^= h.finish();
                 }
             }
@@ -685,19 +966,37 @@ fn texture_names(app: &crate::Moonglow, ui: &Ui) -> Option<Arc<Textures>> {
         &(app.load_order, own_sig),
         || {
             let Some(ws) = &app.ws else { return listed.clone() };
-            let own: Vec<String> = ws
-                .module
-                .keys_of(ResType::DDS)
-                .chain(ws.module.keys_of(ResType::TGA))
-                .map(|k| k.resref.to_lowercase().to_string())
-                .filter(|n| listed.names.binary_search(n).is_err())
-                .collect();
-            if own.is_empty() {
+            let own = sorted_names(
+                ws.module
+                    .keys_of(ResType::DDS)
+                    .chain(ws.module.keys_of(ResType::TGA))
+                    .map(|k| k.resref),
+            );
+            let icons = icon_prefixes(&game);
+            let mut changed = std::collections::HashMap::new();
+            for name in own {
+                let kind = TextureKind::of(&name, &icons, |resref| {
+                    let module =
+                        |k: &mg_resman::ResKey| ws.module.get(k).map(std::borrow::Cow::Borrowed);
+                    let (ty, data, _) = game.resman.texture_over(resref, module)?;
+                    texture_canvas(ty, &data)
+                });
+                if listed.kind(&name) != Some(kind) {
+                    changed.insert(name, kind);
+                }
+            }
+            if changed.is_empty() {
                 return listed.clone();
             }
             let mut names = listed.names.clone();
-            names.extend(own);
-            Arc::new(Textures::of(names, &icon_prefixes(&game)))
+            names.extend(changed.keys().cloned());
+            Arc::new(Textures::of(names, |name| {
+                changed
+                    .get(name)
+                    .copied()
+                    .or_else(|| listed.kind(name))
+                    .unwrap_or(TextureKind::Model)
+            }))
         },
     ))
 }
@@ -736,14 +1035,26 @@ fn open_gallery(f: &mut Form<'_>, ui: &Ui, entry: Option<usize>, old: String, cu
 }
 
 impl TexturePick {
-    /// The textures to pick from, once they are listed: the one it is
-    /// drawn with now shown, of the interface's or not.
     fn listed(&mut self, textures: Option<Arc<Textures>>) {
         let Some(textures) = textures.filter(|_| self.listing) else { return };
-        self.interface = (self.chosen.as_ref())
-            .is_some_and(|c| textures.names.binary_search(c).is_ok_and(|i| textures.interface[i]));
+        self.filters.interface |= self
+            .chosen
+            .as_deref()
+            .is_some_and(|c| textures.kind(c) == Some(TextureKind::Interface));
         self.textures = textures;
         self.listing = false;
+        self.clear_hidden_portrait();
+    }
+
+    fn clear_hidden_portrait(&mut self) {
+        if !self.filters.portraits
+            && self
+                .chosen
+                .as_deref()
+                .is_some_and(|name| self.textures.kind(name) == Some(TextureKind::Portrait))
+        {
+            self.chosen = None;
+        }
     }
 }
 
@@ -758,9 +1069,9 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
     }
     let needle = mg_core::text::Needle::new(&state.filter);
     let textures = state.textures.clone();
-    // (The places of those shown, found once for the list, what is typed
-    // and the switch: 60,000 names were searched every frame.)
-    let shown_for = (state.filter.clone(), state.interface);
+    let filters = state.filters;
+    // Cache by both checkboxes and the search text.
+    let shown_for = (state.filter.clone(), filters);
     let shown = super::kept_for(ui.ctx(), id.with("shown"), &textures, &shown_for, || {
         // (The names are lowercase, folded as they are when ASCII: folded
         // again for each, 135,000 took 7 ms a letter typed.)
@@ -770,7 +1081,7 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
         };
         let wanted = |i: u32| {
             let i = i as usize;
-            (state.interface || !textures.interface[i]) && finds(&textures.names[i])
+            filters.shows(textures.kinds[i]) && finds(&textures.names[i])
         };
         let len = textures.names.len();
         if needle.is_empty() {
@@ -779,19 +1090,15 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
         // (A key typed looks among what the filter before it found, not
         // among every name: 6.4 ms a letter at 135,000 textures.)
         let narrowing_id = id.with("narrowing");
-        type Kept = (Arc<Textures>, bool, crate::narrowing::Narrowing);
+        type Kept = (Arc<Textures>, TextureFilters, crate::narrowing::Narrowing);
         let kept = ui.data(|d| d.get_temp::<Kept>(narrowing_id));
         let mut narrowing = match kept {
-            Some((of, interface, n))
-                if Arc::ptr_eq(&of, &textures) && interface == state.interface =>
-            {
-                n
-            }
+            Some((of, previous, n)) if Arc::ptr_eq(&of, &textures) && previous == filters => n,
             _ => Default::default(),
         };
         let shown = narrowing.find(needle.clone(), len, wanted);
         ui.data_mut(|d| {
-            d.insert_temp::<Kept>(narrowing_id, (textures.clone(), state.interface, narrowing))
+            d.insert_temp::<Kept>(narrowing_id, (textures.clone(), filters, narrowing))
         });
         shown
     });
@@ -826,20 +1133,24 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
                 .find_over()
                 .show(ui);
             crate::appearance_gallery::size_slider(f.app, ui);
-            let counted = match state.listing {
-                true => "Listing the textures…".to_owned(),
-                false => format!("{} of {} textures", shown.len(), textures.count(state.interface)),
+            let counted = if state.listing {
+                "Listing the textures…".to_owned()
+            } else {
+                format!("{} of {} textures", shown.len(), textures.count(filters))
             };
             ui.weak(counted).on_hover_text(
                 "The game's, the haks' and the module's DDS and TGA textures, not PLTs",
             );
-            let interface = ui.check_box(&mut state.interface, "Interface textures too");
-            if interface
-                .on_hover_text(
-                    "Also list icons, portraits, load screens and other interface pictures",
-                )
-                .changed()
-            {
+            let interface = ui.check_box(&mut state.filters.interface, "Interface textures too");
+            let interface_changed = interface
+                .on_hover_text("Also list icons, load screens and other interface pictures")
+                .changed();
+            let portraits_changed = ui
+                .check_box(&mut state.filters.portraits, "Include portrait textures")
+                .on_hover_text("Show huge, large, medium, small and tiny portraits")
+                .changed();
+            if interface_changed || portraits_changed {
+                state.clear_hidden_portrait();
                 state.placed = false;
                 ui.ctx().request_repaint();
             }
@@ -946,7 +1257,7 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
                 }
             });
         });
-        let any = state.chosen.is_some();
+        let any = state.chosen.is_some() && !state.listing;
         ((), crate::widgets::picker_footer(None, any))
     });
     let pressed = footed.map(|f| f.pressed).unwrap_or_default();
@@ -1241,6 +1552,34 @@ mod tests {
     }
 
     #[test]
+    fn portrait_textures_use_the_size_letter_and_full_canvas() {
+        for (letter, width) in [('H', 256u32), ('L', 128), ('M', 64), ('S', 32), ('T', 16)] {
+            let name = format!("custom{letter}");
+            let height = 2 * width;
+            let mut tga = [0; 18];
+            tga[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+            tga[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+            let mut standard = [0; 20];
+            standard[..4].copy_from_slice(b"DDS ");
+            standard[12..16].copy_from_slice(&height.to_le_bytes());
+            standard[16..20].copy_from_slice(&width.to_le_bytes());
+            let mut bioware = [0; 20];
+            bioware[0..4].copy_from_slice(&width.to_le_bytes());
+            bioware[4..8].copy_from_slice(&height.to_le_bytes());
+            for (ty, header) in
+                [(ResType::TGA, &tga[..]), (ResType::DDS, &standard), (ResType::DDS, &bioware)]
+            {
+                assert!(is_portrait(&name, |_| texture_canvas(ty, header)));
+                assert!(!is_portrait(&name, |_| texture_canvas(ty, &header[..3])));
+            }
+            assert!(is_portrait(&format!("PO_CHR_{letter}"), |_| panic!("reserved prefix")));
+            assert!(!is_portrait(&name, |_| Some((width, width))));
+            assert!(!is_portrait(&name, |_| Some((width * 2, height * 2))));
+        }
+        assert!(!is_portrait("stone01", |_| panic!("no size suffix")));
+    }
+
+    #[test]
     fn the_interface_s_pictures_are_told_by_their_names() {
         let icons = vec!["iwswls_".to_string(), "iit_bag_".to_string()];
         for name in [
@@ -1263,10 +1602,18 @@ mod tests {
             assert!(!is_interface(name, &icons), "{name}");
         }
         let t = Textures::of(
-            ["plc_chest1", "po_hezrou_h", "plc_chest1", "ttr01_bark01"].map(String::from).into(),
-            &icons,
+            ["plc_chest1", "po_hezrou_h", "plc_chest1", "ttr01_bark01", "is_fireball"]
+                .map(String::from)
+                .into(),
+            |name| TextureKind::of(name, &icons, |_| None),
         );
-        assert_eq!(t.names, ["plc_chest1", "po_hezrou_h", "ttr01_bark01"]);
-        assert_eq!((t.count(false), t.count(true)), (2, 3));
+        assert_eq!(t.names, ["is_fireball", "plc_chest1", "po_hezrou_h", "ttr01_bark01"]);
+        assert_eq!(t.count(TextureFilters::default()), 2);
+        for (interface, portraits) in [(true, false), (false, true), (true, true)] {
+            let filters = TextureFilters { interface, portraits };
+            assert_eq!(t.count(filters), 2 + usize::from(interface) + usize::from(portraits));
+            assert_eq!(filters.shows(t.kind("po_hezrou_h").unwrap()), portraits);
+            assert_eq!(filters.shows(t.kind("is_fireball").unwrap()), interface);
+        }
     }
 }

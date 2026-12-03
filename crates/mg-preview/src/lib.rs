@@ -31,6 +31,7 @@ mod look;
 mod object;
 pub mod play;
 pub mod replaceable;
+pub mod sinfar;
 #[cfg(feature = "render")]
 mod text_skin;
 #[cfg(feature = "usage")]
@@ -96,6 +97,8 @@ pub struct Part {
     pub scale: f32,
     /// Textures to use instead of the model's (lower case, from → to).
     pub textures: BTreeMap<String, String>,
+    /// Signed per-channel changes to diffuse texture pixels (Sinfar XDATA).
+    pub rgba_adjustment: [i8; 4],
     /// PLT colours by layer: skin, hair, metal 1 and 2, cloth 1 and 2,
     /// leather 1 and 2, tattoo 1 and 2.
     pub colors: Option<[u8; 10]>,
@@ -133,6 +136,7 @@ impl Part {
             attach: None,
             scale: 1.0,
             textures: BTreeMap::new(),
+            rgba_adjustment: [0; 4],
             colors: None,
             env_map: None,
             env_map_default: false,
@@ -498,6 +502,17 @@ fn finished(
     object: &Struct,
 ) -> Preview {
     let placeable = kind == mg_rules::ObjectKind::Placeable;
+    let mut preview = preview;
+    if placeable && let Ok(data) = sinfar::XData::from_object(object) {
+        preview.base.local = data.preview_matrix().or(preview.base.local);
+        preview.base.rgba_adjustment = data.preview_rgba();
+        let lookup = Lookup::of(game);
+        for (old, new) in data.textures {
+            if lookup.renames_to_a_picture(&new) {
+                preview.base.textures.insert(old, new);
+            }
+        }
+    }
     let p = replaced(game, preview, object);
     // (A static placeable is baked into the tiles as made: nothing set
     // on it shows in the client, The Domains of Dread's trial of
@@ -911,6 +926,37 @@ mod tests {
             news.iter().map(|n| p.base.textures.get(&format!("old_{n}")).cloned()).collect();
         let want = [Some("metal"), Some("skin"), Some("blue"), None, None];
         assert_eq!(got, want.map(|w| w.map(String::from)));
+    }
+
+    #[test]
+    fn sinfar_static_placeable_uses_xdata_on_load() {
+        let game = listed_game(&[("s_bird", ResType::DDS)]);
+        let mut plc = Struct::new(0);
+        plc.set("Static", Value::Byte(1));
+        let mut local = Struct::new(0);
+        local.set("Name", Value::String(b"XDATA".to_vec()));
+        local.set("Type", Value::Dword(3));
+        // Scale 2, position (1, -2, 0.5), 90° in the Z input, and RGBA (-32, 0, 64, -64).
+        local.set(
+            "Value",
+            Value::String(
+                b"BC1C000000400000803F000000C00000003FDB0FC93F0DE040C055521324005192C1081100"
+                    .to_vec(),
+            ),
+        );
+        plc.set("VarTable", Value::List(vec![local]));
+        let p = super::finished(
+            &game,
+            mg_rules::ObjectKind::Placeable,
+            Preview::model("plc_box"),
+            &plc,
+        );
+        assert_eq!(p.base.textures.get("st_bar").map(String::as_str), Some("s_bird"));
+        assert_eq!(p.base.rgba_adjustment, [-32, 0, 64, -64]);
+        let matrix = p.base.local.unwrap();
+        assert!(matrix.transform_point3(Vec3::ZERO).abs_diff_eq(Vec3::new(2.0, -4.0, 1.0), 1e-5));
+        assert!(matrix.transform_vector3(Vec3::Y).abs_diff_eq(2.0 * Vec3::Z, 1e-5));
+        assert!(plc.get("TextureReplace").is_none());
     }
 
     /// A game whose one hak lists these resources ([`Listed`]).

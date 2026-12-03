@@ -90,10 +90,10 @@ if [[ $1 == -S ]]; then printf 'signature' > SHA256SUMS.minisig; fi
     let log = std::fs::read_to_string(&log).unwrap();
     let comment = mg_update::verify::trusted_comment("v9.9.9");
     let expected = [
-        "gh release download v9.9.9 --repo jadzziaa/moonglow-toolset --dir".to_string(),
+        "gh release download v9.9.9 --repo AlastorStrixEfuartus/moonglow-toolset-sinfar --dir".to_string(),
         format!("minisign [-S] [-s] [{}] [-m] [SHA256SUMS] [-t] [{comment}]", key.display()),
         format!("minisign [-V] [-p] [{}] [-m] [SHA256SUMS]", public.display()),
-        "gh release upload v9.9.9 --repo jadzziaa/moonglow-toolset --clobber SHA256SUMS \
+        "gh release upload v9.9.9 --repo AlastorStrixEfuartus/moonglow-toolset-sinfar --clobber SHA256SUMS \
          SHA256SUMS.minisig"
             .to_string(),
     ];

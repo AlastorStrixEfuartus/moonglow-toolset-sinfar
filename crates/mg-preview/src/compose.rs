@@ -74,6 +74,7 @@ struct Placed {
     /// Its own visual transform within where it hangs (`Part::local`).
     local: Mat4,
     textures: Option<Arc<HashMap<String, String>>>,
+    rgba_adjustment: [i8; 4],
     colors: Option<[u8; 10]>,
     env_map: Option<String>,
     env_map_default: bool,
@@ -454,6 +455,7 @@ fn place_unguarded(
         textures: (!part.textures.is_empty())
             .then(|| Arc::new(part.textures.iter().map(|(a, b)| (a.clone(), b.clone())).collect())),
         colors: part.colors,
+        rgba_adjustment: part.rgba_adjustment,
         env_map: part.env_map.clone(),
         env_map_default: part.env_map_default,
         material_values: (!part.material_values.is_empty())
@@ -1232,6 +1234,7 @@ impl Composed {
             env_map_default: p.env_map_default,
             plt_colors: p.colors,
             textures: p.textures.clone(),
+            rgba_adjustment: p.rgba_adjustment,
             material_values: p.material_values.clone(),
             ..Instance::new(p.gpu.clone(), transform)
         };

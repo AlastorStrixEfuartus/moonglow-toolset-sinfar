@@ -1219,7 +1219,7 @@ mod tests {
     fn answer(tag: &str, pre: bool) -> String {
         serde_json::json!({
             "tag_name": tag,
-            "html_url": format!("https://github.com/jadzziaa/moonglow-toolset/releases/tag/{tag}"),
+            "html_url": format!("https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/tag/{tag}"),
             "draft": false,
             "prerelease": pre,
         })

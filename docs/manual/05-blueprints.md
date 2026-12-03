@@ -785,6 +785,19 @@ Shared parts:
   object's look, set from the start. Aurora has no fields for these. The
   game reads them when it loads the object, so no script is needed: a
   field set here works as the script call would.
+  - On a Sinfar placeable, select **Sinfar replacements (XDATA)** under
+    **Texture Replacements** and use **Select Texture…** or enter the names.
+    The toolset previews the substitution and stores it in the XDATA string
+    local. Placeables that already have that local open with this mode selected.
+    Expand **XDATA adjustments** to edit the uniform scale, XYZ position
+    offsets, XYZ orientation in degrees, and signed red, green, blue and
+    alpha adjustments (−128 to 127). The neutral scale is 1 and the other
+    controls are neutral at 0. The controls edit the placeable's XDATA string
+    on a blueprint or placed instance. Expand **XDATA string** to inspect
+    the encoded value. The model preview and the area view show the XDATA
+    transform and the RGBA adjustments on the model's diffuse textures.
+    **Reset** by a texture removes that mapping and preserves the other XDATA
+    appearance settings.
   - **Texture Replacements**: a texture of the object's model drawn with
     another. The page lists the textures its models use, each with its
     picture and what it is drawn as: its meshes' textures, the textures
@@ -795,10 +808,13 @@ Shared parts:
     textures, with **Find** to search them by name and their pictures
     made as they come into sight, each in its own shape; a click chooses one, **OK** or a
     double-click takes it. The interface's pictures, which no model is
-    drawn with (item, feat and spell icons, portraits, load screens, the
-    area map's tiles and the GUI's own: more than three quarters of the
-    game's textures), are left out unless **Interface textures too** is
-    checked. The textures sit in a well with its scroll bar, their names
+    drawn with (item, feat and spell icons, load screens, the area map's
+    tiles and the GUI's own), are left out unless **Interface textures too**
+    is checked. Portraits are hidden by default. Check **Include portrait
+    textures** to see them, with either setting of **Interface textures too**.
+    The picker recognizes
+    `po_` portrait names and custom names ending in H, L, M, S or T whose
+    canvas matches that size. The textures sit in a well with its scroll bar, their names
     in monospace; it opens at the texture chosen, or else at the one
     being replaced, ringed, which the preview at the right shows with
     its name. **OK** stays off until another is chosen; the arrow keys

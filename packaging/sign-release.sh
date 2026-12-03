@@ -9,20 +9,20 @@
 # Downloads the release's packages (Moonglow-*) with gh, writes their
 # SHA256SUMS (sha256sum's lines), signs it with minisign, the release's tag
 # in the signature's trusted comment ("Moonglow Toolset v3.3.0", which the
-# app checks), verifies the signature against packaging/minisign.pub, and
+# app checks), verifies the signature against packaging/sinfar-minisign.pub, and
 # uploads SHA256SUMS and SHA256SUMS.minisig to the release (replacing any
 # there). minisign asks for the key's password.
 #
-#   MOONGLOW_MINISIGN_KEY  the secret key (default ~/.minisign/moonglow.key)
-#   MOONGLOW_MINISIGN_PUB  the public key (default packaging/minisign.pub)
-#   MOONGLOW_REPO          the repository (default jadzziaa/moonglow-toolset)
+#   MOONGLOW_MINISIGN_KEY  the secret key (default ~/.minisign/moonglow-sinfar.key)
+#   MOONGLOW_MINISIGN_PUB  the public key (default packaging/sinfar-minisign.pub)
+#   MOONGLOW_REPO          the repository (default AlastorStrixEfuartus/moonglow-toolset-sinfar)
 set -euo pipefail
 
 tag=${1:?usage: packaging/sign-release.sh vX.Y.Z}
-repo=${MOONGLOW_REPO:-jadzziaa/moonglow-toolset}
-key=${MOONGLOW_MINISIGN_KEY:-$HOME/.minisign/moonglow.key}
+repo=${MOONGLOW_REPO:-AlastorStrixEfuartus/moonglow-toolset-sinfar}
+key=${MOONGLOW_MINISIGN_KEY:-$HOME/.minisign/moonglow-sinfar.key}
 here=$(cd "$(dirname "$0")" && pwd)
-pub=${MOONGLOW_MINISIGN_PUB:-$here/minisign.pub}
+pub=${MOONGLOW_MINISIGN_PUB:-$here/sinfar-minisign.pub}
 
 [[ $tag == v* ]] || { echo "the tag is v and the version: v3.3.0" >&2; exit 1; }
 [[ -f $pub ]] || { echo "no public key at $pub: make the key first (packaging/README.md)" >&2; exit 1; }

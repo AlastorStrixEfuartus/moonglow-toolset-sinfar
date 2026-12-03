@@ -1,0 +1,970 @@
+//! Sinfar's builder forms. Session cookies and form tokens live only in memory.
+use scraper::{Element, ElementRef, Html, Selector};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+use url::Url;
+
+const BASE: &str = "https://nwn.sinfar.net";
+type Result<T> = std::result::Result<T, String>;
+fn sel(css: &str) -> Selector {
+    Selector::parse(css).expect("constant selector")
+}
+fn text_of(e: ElementRef<'_>) -> String {
+    e.text().collect::<Vec<_>>().join(" ").trim().to_owned()
+}
+fn portal_url(base: &Url, href: &str) -> Result<Url> {
+    let u = base.join(href).map_err(|_| "Invalid portal link")?;
+    if u.origin() != base.origin() || !u.username().is_empty() || u.password().is_some() {
+        return Err("Unexpected portal origin".into());
+    }
+    Ok(u)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Erf {
+    pub id: u64,
+    pub prefixes: Vec<String>,
+    pub writable: bool,
+}
+
+struct Listed {
+    erf: Erf,
+    upload: Option<Upload>,
+}
+
+struct Upload {
+    action: Url,
+    fields: Vec<(String, String)>,
+    file: String,
+}
+
+fn signed_in(doc: &Html) -> bool {
+    doc.select(&sel("#btn_logout")).next().is_some()
+}
+
+fn list_page(html: &str, base: &Url, upload_id: Option<u64>) -> Result<(Vec<Listed>, Option<Url>)> {
+    let doc = Html::parse_document(html);
+    if !signed_in(&doc) {
+        return Err("Sinfar requires a new sign-in".into());
+    }
+    let mut uploads = Vec::new();
+    for table in doc.select(&sel("table.erf_table")) {
+        let upload_selector = sel("form[name=erf_upload]");
+        let mut forms = table.select(&upload_selector);
+        let form = forms.next();
+        let row = table
+            .select(&sel("tr"))
+            .find(|r| {
+                let headings: Vec<_> = r.select(&sel("th")).map(text_of).collect();
+                headings.windows(2).any(|h| {
+                    h[0].eq_ignore_ascii_case("ID")
+                        && matches!(h[1].to_ascii_lowercase().as_str(), "prefix" | "prefixes")
+                })
+            })
+            .and_then(|r| r.next_sibling_element())
+            .ok_or("Cannot read the ERF prefix row")?;
+        let cells: Vec<_> = row.select(&sel("td")).map(text_of).collect();
+        let id = cells.first().and_then(|s| s.parse::<u64>().ok()).ok_or("Invalid ERF ID")?;
+        let prefixes: Vec<_> = cells
+            .get(1)
+            .ok_or("Missing ERF prefix")?
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let erf = Erf { id, prefixes, writable: form.is_some() };
+        let upload = if upload_id == Some(id) {
+            if forms.next().is_some() {
+                return Err(
+                    "Sinfar shows multiple upload forms for this ERF. Upload skipped.".into()
+                );
+            }
+            form.map(|form| upload_form(base, form, id)).transpose()?
+        } else {
+            None
+        };
+        uploads.push(Listed { erf, upload });
+    }
+    let next = doc
+        .select(&sel(".sinfar_pager a[href]"))
+        .find(|a| text_of(*a).eq_ignore_ascii_case("Next"))
+        .map(|a| portal_url(base, a.attr("href").unwrap()))
+        .transpose()?;
+    Ok((uploads, next))
+}
+
+const NO_MERGE: &str = "Could not confirm the portal's Merge option. Upload skipped.";
+
+fn field_name(input: ElementRef<'_>) -> Result<&str> {
+    let name = input.attr("name").unwrap_or_default();
+    if name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("Unexpected field name on the Sinfar upload form. Upload skipped.".into());
+    }
+    Ok(name)
+}
+
+// Read the wire value from the live labeled radio. A checked Replace radio is
+// the browser's default and must never contribute a field to our request.
+fn merge_radio<'a>(form: ElementRef<'a>) -> Result<(&'a str, &'a str)> {
+    let mut merge = None;
+    let mut replace = None;
+    let label_selector = sel("label");
+    for radio in form
+        .select(&sel("input"))
+        .filter(|e| e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio")))
+    {
+        let mut labels = form
+            .select(&label_selector)
+            .filter(|label| match label.attr("for") {
+                Some(id) => radio.attr("id") == Some(id),
+                None => radio.ancestors().any(|a| a.id() == label.id()),
+            })
+            .map(text_of);
+        let label = labels.next().ok_or(NO_MERGE)?;
+        if labels.next().is_some() || radio.attr("form").is_some() {
+            return Err(NO_MERGE.into());
+        }
+        let name = field_name(radio)?;
+        // HTML radios submit "on" if value is absent. An explicit empty value
+        // is distinct, and valid when the Replace choice submits a different value.
+        let value = radio.attr("value").unwrap_or("on");
+        let choice = if label.eq_ignore_ascii_case("Merge") {
+            if radio.attr("disabled").is_some()
+                || radio
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|e| e.value().name() == "fieldset" && e.attr("disabled").is_some())
+                || value.trim().eq_ignore_ascii_case("replace")
+            {
+                return Err(NO_MERGE.into());
+            }
+            &mut merge
+        } else if label.eq_ignore_ascii_case("Replace") {
+            &mut replace
+        } else {
+            return Err(NO_MERGE.into());
+        };
+        if choice.replace((name, value)).is_some() {
+            return Err(NO_MERGE.into());
+        }
+    }
+    match (merge, replace) {
+        (Some((name, value)), Some((other_name, other_value)))
+            if name == other_name && !value.trim().eq_ignore_ascii_case(other_value.trim()) =>
+        {
+            Ok((name, value))
+        }
+        _ => Err(NO_MERGE.into()),
+    }
+}
+
+fn upload_form(base: &Url, form: ElementRef<'_>, id: u64) -> Result<Upload> {
+    let raw_id = form.attr("erf_id").ok_or("Upload form has no ERF ID")?;
+    if raw_id.parse::<u64>().ok() != Some(id) {
+        return Err("ERF row and upload form identify different ERFs".into());
+    }
+    let action = portal_url(base, form.attr("action").ok_or("Missing upload action")?)?;
+    let mut query = action.query_pairs();
+    if action.path() != "/erf_update.php"
+        || action.fragment().is_some()
+        || !query
+            .next()
+            .is_some_and(|(key, val)| key == "erf_id" && val.parse::<u64>().ok() == Some(id))
+        || query.next().is_some()
+        || !form.attr("method").is_some_and(|s| s.eq_ignore_ascii_case("post"))
+        || !form.attr("enctype").is_some_and(|s| s.eq_ignore_ascii_case("multipart/form-data"))
+    {
+        return Err("Unexpected Sinfar ERF upload target. Upload skipped.".into());
+    }
+    let (mode, merge) = merge_radio(form)?;
+    if matches!(mode, "erf" | "erf_id") {
+        return Err(NO_MERGE.into());
+    }
+    let mut fields = vec![(mode.to_owned(), merge.to_owned())];
+    let mut names = HashSet::from([mode]);
+    let mut file = None;
+    for input in form.select(&sel("input[name], select[name], textarea[name], button[name]")) {
+        let ty = input.attr("type").unwrap_or("text").to_ascii_lowercase();
+        if input.attr("disabled").is_some()
+            || matches!(ty.as_str(), "radio" | "submit" | "button" | "reset" | "image")
+            || input.value().name() == "button"
+        {
+            continue;
+        }
+        let name = field_name(input)?;
+        if !names.insert(name) || input.attr("form").is_some() {
+            return Err(NO_MERGE.into());
+        }
+        match (input.value().name(), ty.as_str()) {
+            ("input", "file") if name == "erf" => file = Some(name.to_owned()),
+            ("input", "hidden") if name == "erf_id" && input.attr("value") == Some(raw_id) => {
+                fields.push((name.to_owned(), raw_id.to_owned()));
+            }
+            ("input", "hidden") if matches!(name, "csrf_token" | "_token" | "csrf") => {
+                fields.push((name.to_owned(), input.attr("value").unwrap_or_default().to_owned()));
+            }
+            // The builder form's optional upload log starts empty on each save.
+            ("textarea", _)
+                if text_of(input).is_empty()
+                    && name
+                        .to_ascii_lowercase()
+                        .split(['_', '-'])
+                        .any(|s| matches!(s, "log" | "comment" | "message")) =>
+            {
+                fields.push((name.to_owned(), String::new()))
+            }
+            _ => return Err(NO_MERGE.into()),
+        }
+    }
+    Ok(Upload { action, fields, file: file.ok_or("Cannot find the ERF upload file field")? })
+}
+
+pub(super) struct Session {
+    agent: ureq::Agent,
+    origin: String,
+}
+
+fn body(mut res: ureq::http::Response<ureq::Body>) -> Result<String> {
+    res.body_mut().with_config().limit(32 << 20).read_to_string().map_err(|e| e.to_string())
+}
+
+impl Session {
+    pub(super) fn login(name: &str, password: &str) -> Result<Self> {
+        Self::login_at(BASE, name, password)
+    }
+    pub(super) fn login_at(origin: &str, name: &str, password: &str) -> Result<Self> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .https_only(origin.starts_with("https://"))
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(90)))
+            .build()
+            .into();
+        // The portal issues a guest session cookie when it serves its sign-in form.
+        agent
+            .get(format!("{origin}/loginform.php"))
+            .call()
+            .map_err(|e| format!("Sinfar login form: {e}"))?;
+        let res = agent
+            .post(format!("{origin}/login.php"))
+            .send_form([("player_name", name), ("password", password), ("format", "json")])
+            .map_err(|e| format!("Sinfar login: {e}"))?;
+        let reply: serde_json::Value =
+            serde_json::from_str(&body(res)?).map_err(|_| "Unexpected Sinfar login reply")?;
+        if !(reply["type"].as_i64() == Some(0) || reply["type"].as_str() == Some("0")) {
+            return Err("Sinfar declined the player name or password".into());
+        }
+        Ok(Self { agent, origin: origin.to_owned() })
+    }
+    pub(super) fn logout(&self) {
+        let _ = self.agent.post(format!("{}/logout.php", self.origin)).send_empty();
+    }
+    fn get(&self, url: &Url) -> Result<String> {
+        body(self.agent.get(url.as_str()).call().map_err(|e| e.to_string())?)
+    }
+    pub(super) fn erfs(&self) -> Result<Vec<Erf>> {
+        let mut next = Some(Url::parse(&format!("{}/erf/list", self.origin)).unwrap());
+        let mut seen = HashSet::new();
+        let mut erfs = BTreeMap::new();
+        while let Some(url) = next {
+            if url.path() != "/erf/list" || !seen.insert(url.clone()) || seen.len() > 512 {
+                return Err("Invalid ERF list pagination".into());
+            }
+            let (forms, more) = list_page(&self.get(&url)?, &url, None)?;
+            for form in forms {
+                erfs.insert(form.erf.id, form.erf);
+            }
+            next = more;
+        }
+        Ok(erfs.into_values().collect())
+    }
+
+    pub(super) fn publish(&self, erf: &Erf, area: &str, archive: &[u8]) -> Result<String> {
+        let url =
+            Url::parse(&format!("{}/erf/list?search_type=id&search_value={}", self.origin, erf.id))
+                .unwrap();
+        let (forms, _) = list_page(&self.get(&url)?, &url, Some(erf.id))?;
+        let form = forms
+            .into_iter()
+            .find(|f| f.erf.id == erf.id && matches_area(&f.erf, area))
+            .and_then(|f| f.upload)
+            .ok_or("The account no longer has write access to this prefix")?;
+        let prefix = area_prefix(area)?;
+        let boundary = format!("Moonglow{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..));
+        let mut data = Vec::new();
+        for (k, v) in &form.fields {
+            data.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        data.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{prefix}.erf\"\r\nContent-Type: application/octet-stream\r\n\r\n",form.file).as_bytes());
+        data.extend_from_slice(archive);
+        data.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let reply = body(
+            self.agent
+                .post(form.action.as_str())
+                .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                .send(data.as_slice())
+                .map_err(|e| format!("Upload request: {e}"))?,
+        )?;
+        let message = upload_result(&reply, erf.id)?;
+        let lower = message.to_ascii_lowercase();
+        if ["failed", "permission denied", "not allowed", "invalid file", "access denied"]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return Err(format!("Sinfar upload: {message}"));
+        }
+
+        // A 200 response is also used for rejected/partial imports. Verify the two saved
+        // resources before asking the live world to reload anything.
+        let instance_update = lower.contains("updating the instances");
+        let sound_changes =
+            self.verify_area(erf.id, area, archive, instance_update).map_err(|e| {
+                format!("Upload sent. {e} Reload was skipped. Portal report: {message}")
+            })?;
+        let upload = match sound_changes {
+            Some(fields) => format!(
+                "Uploaded {prefix}.erf in Merge mode. Sinfar changed placed sound settings during import ({fields})."
+            ),
+            None => format!("Upload verified ({prefix}.erf, Merge mode)."),
+        };
+        let resources =
+            Url::parse(&format!("{}/res_list.php?erf_id={}", self.origin, erf.id)).unwrap();
+        let html = self
+            .get(&resources)
+            .map_err(|e| format!("{upload} Could not read the reload control: {e}"))?;
+        let name = reload_name(&html, area).ok_or_else(|| {
+            format!("{upload} Sinfar offers no reload control for this area and account.")
+        })?;
+        let answer = body(
+            self.agent
+                .post(format!("{}/reload_area.php", self.origin))
+                .send_form([("name", name.as_str()), ("erfId", &erf.id.to_string())])
+                .map_err(|e| format!("{upload} Reload request: {e}"))?,
+        )?;
+        if !answer.trim().is_empty() {
+            if answer.contains('<') {
+                return Err(format!("{upload} Sinfar returned a page to the reload request."));
+            }
+            return Err(format!(
+                "{upload} Sinfar reload response: {}",
+                answer.trim().chars().take(400).collect::<String>()
+            ));
+        }
+        Ok(format!("{upload} Sinfar accepted the area reload request."))
+    }
+
+    fn verify_area(
+        &self,
+        id: u64,
+        area: &str,
+        archive: &[u8],
+        instance_update: bool,
+    ) -> Result<Option<String>> {
+        let erf = mg_erf::Erf::read(archive).map_err(|e| e.to_string())?;
+        let resref = mg_core::ResRef::from_str(area).map_err(|e| e.to_string())?;
+        let mut sound_changes = None;
+        let mut verify = |ty, ext, remote: &[u8]| -> Result<()> {
+            let local = erf
+                .get(&resref, ty)
+                .ok_or("Incomplete local area archive")?
+                .map_err(|e| e.to_string())?;
+            if let Some(fields) =
+                compare_resource(&local, remote, instance_update).map_err(|e| {
+                    format!("The portal copy of {area}.{ext} differs from the save: {e}")
+                })?
+            {
+                sound_changes = Some(fields);
+            }
+            Ok(())
+        };
+        for (ty, ext) in [(mg_core::ResType::ARE, "are"), (mg_core::ResType::GIT, "git")] {
+            let url = format!("{}/res_download.php?erf_id={id}&res_name={area}.{ext}", self.origin);
+            let limit = archive.len() as u64 + (16 << 20);
+            let remote = self
+                .agent
+                .get(url)
+                .call()
+                .map_err(|e| e.to_string())?
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_vec()
+                .map_err(|e| e.to_string())?;
+            let remote = area_download(&remote, limit)?;
+            let contained = |ty, ext| downloaded_resource(&remote, resref, ty, ext, limit);
+            let payload = contained(ty, ext)?
+                .ok_or_else(|| format!("The portal download contains no {area}.{ext}."))?;
+            verify(ty, ext, &payload)?;
+            if ty == mg_core::ResType::ARE
+                && let Some(git) = contained(mg_core::ResType::GIT, "git")?
+            {
+                verify(mg_core::ResType::GIT, "git", &git)?;
+                break;
+            }
+        }
+        Ok(sound_changes)
+    }
+}
+
+// The portal sends its upload report to the parent frame via ShowERFResult.
+fn upload_result(html: &str, expected: u64) -> Result<String> {
+    let bad = "Sinfar did not acknowledge this ERF upload. Check ERF history before retrying.";
+    let (_, call) = html.split_once("ShowERFResult(").ok_or(bad)?;
+    let (id, tail) = call.split_once(',').ok_or(bad)?;
+    let id = id.trim().trim_matches(['\'', '"']).parse::<u64>().map_err(|_| bad)?;
+    if id != expected {
+        return Err(bad.into());
+    }
+    let mut chars = tail.trim_start().chars();
+    let quote = chars.next().ok_or(bad)?;
+    if !matches!(quote, '\'' | '"') {
+        return Err(bad.into());
+    }
+    let mut msg = String::new();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            return Ok(msg.chars().take(1000).collect());
+        }
+        if c == '\\' {
+            let next = chars.next().ok_or(bad)?;
+            msg.push(match next {
+                'n' | 'r' => ' ',
+                c => c,
+            });
+        } else {
+            msg.push(c)
+        }
+    }
+    Err(bad.into())
+}
+
+// Sinfar's area download is a 7z containing one prefix-named ERF.
+fn area_download(bytes: &[u8], limit: u64) -> Result<Cow<'_, [u8]>> {
+    if !bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        if [b"ARE ".as_slice(), b"GIT ", b"ERF V1.0", b"PK\x03\x04"]
+            .iter()
+            .any(|magic| bytes.starts_with(magic))
+        {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let first = bytes.trim_ascii_start();
+        return Err(if first.starts_with(b"<") {
+            "Sinfar returned a web page instead of an area download. Check the portal sign-in."
+        } else {
+            "Sinfar returned an unrecognized area download format."
+        }
+        .into());
+    }
+    let error = |e| format!("Could not read the portal's 7z archive: {e}.");
+    let mut reader = sevenz_rust2::ArchiveReader::new(
+        std::io::Cursor::new(bytes),
+        sevenz_rust2::Password::empty(),
+    )
+    .map_err(error)?;
+    reader.set_thread_count(1);
+    let meta = reader.archive();
+    let unpacked = meta.blocks.iter().try_fold(0u64, |sum, b| sum.checked_add(b.get_unpack_size()));
+    if unpacked.is_none_or(|size| size > limit) {
+        return Err("The portal's unpacked 7z archive exceeds the download limit.".into());
+    }
+    let mut erfs = meta.files.iter().filter(|f| {
+        !f.is_directory()
+            && !f.is_anti_item()
+            && f.name().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("erf"))
+    });
+    let entry = erfs.next().ok_or("The portal's 7z archive contains no ERF.")?;
+    if erfs.next().is_some() {
+        return Err("The portal's 7z archive contains multiple ERFs.".into());
+    }
+    if entry.size() > limit {
+        return Err("The portal's unpacked ERF exceeds the download limit.".into());
+    }
+    let name = entry.name().to_owned();
+    let inner = reader.read_file(&name).map_err(error)?;
+    if !inner.starts_with(b"ERF V1.0") {
+        return Err("The file inside the portal's 7z archive is not a valid ERF.".into());
+    }
+    Ok(Cow::Owned(inner))
+}
+
+// The resource download can contain one GFF or the area pair in an archive.
+fn downloaded_resource<'a>(
+    bytes: &'a [u8],
+    name: mg_core::ResRef,
+    ty: mg_core::ResType,
+    ext: &str,
+    limit: u64,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    use std::{
+        borrow::Cow,
+        io::{Cursor, Read},
+    };
+    if bytes.starts_with(b"ERF V1.0") {
+        let erf = mg_erf::Erf::read(bytes).map_err(|e| e.to_string())?;
+        return erf.get(&name, ty).transpose().map_err(|e| e.to_string());
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        let filename = format!("{name}.{ext}");
+        let Some(index) = zip
+            .file_names()
+            .position(|f| f.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(&filename)))
+        else {
+            return Ok(None);
+        };
+        let file = zip.by_index(index).map_err(|e| e.to_string())?;
+        if file.size() > limit {
+            return Err("Downloaded resource exceeds the size limit".into());
+        }
+        let mut data = Vec::new();
+        file.take(limit + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > limit {
+            return Err("Downloaded resource exceeds the size limit".into());
+        }
+        return Ok(Some(Cow::Owned(data)));
+    }
+    let filetype = if ty == mg_core::ResType::ARE { b"ARE " } else { b"GIT " };
+    Ok(bytes.starts_with(filetype).then_some(Cow::Borrowed(bytes)))
+}
+
+fn compare_resource(local: &[u8], portal: &[u8], instance_update: bool) -> Result<Option<String>> {
+    fn sorted(s: &mut mg_gff::Struct) {
+        s.fields.sort_by(|x, y| x.label.as_bytes().cmp(y.label.as_bytes()));
+        for field in &mut s.fields {
+            match &mut field.value {
+                mg_gff::Value::Struct(s) => sorted(s),
+                mg_gff::Value::List(list) => list.iter_mut().for_each(sorted),
+                _ => {}
+            }
+        }
+    }
+    if local == portal {
+        return Ok(None);
+    }
+    let mut a = mg_gff::Gff::read(local).map_err(|e| format!("unreadable saved GFF ({e})"))?;
+    let mut b = mg_gff::Gff::read(portal).map_err(|e| format!("unreadable portal GFF ({e})"))?;
+    // The classic portal omits the root ARE version marker written by the toolset.
+    if a.file_type == *b"ARE "
+        && a.root.dword("Version") == Some(7)
+        && b.root.get("Version").is_none()
+    {
+        a.root.remove("Version");
+    }
+    sorted(&mut a.root);
+    sorted(&mut b.root);
+    if a == b {
+        return Ok(None);
+    }
+    let differences = mg_gff::diff(&a, &b, 7);
+    let mut fields: Vec<_> = differences
+        .iter()
+        .take(6)
+        .map(|difference| match difference.split_once(": ") {
+            Some((path, detail)) if !path.is_empty() && detail.contains(" != ") => path,
+            _ => difference.as_str(),
+        })
+        .collect();
+    if differences.len() > fields.len() {
+        fields.push("…");
+    }
+    let detail = fields.join(", ");
+    if instance_update && a.file_type == *b"GIT " && b.file_type == *b"GIT " {
+        // Sinfar reapplies blueprint sound properties on import. Compare the entire
+        // trees again so a later difference hidden by the display limit still counts.
+        if let (Some(saved), Some(remote)) =
+            (a.root.list_mut("SoundList"), b.root.list_mut("SoundList"))
+        {
+            for (left, right) in saved.iter_mut().zip(remote.iter_mut()) {
+                if left
+                    .resref("TemplateResRef")
+                    .is_some_and(|r| !r.is_empty() && Some(r) == right.resref("TemplateResRef"))
+                {
+                    for label in [
+                        "LocName",
+                        "Tag",
+                        "Positional",
+                        "Priority",
+                        "Sounds",
+                        "Volume",
+                        "Continuous",
+                        "Looping",
+                        "Interval",
+                        "IntervalVrtn",
+                        "VolumeVrtn",
+                    ] {
+                        if let (Some(x), Some(y)) = (left.get(label), right.get(label))
+                            && x.field_type() == y.field_type()
+                        {
+                            left.remove(label);
+                            right.remove(label);
+                        }
+                    }
+                }
+            }
+        }
+        if a == b {
+            return Ok(Some(detail));
+        }
+    }
+    Err(detail)
+}
+
+fn reload_name(html: &str, area: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    if !signed_in(&doc) {
+        return None;
+    }
+    doc.select(&sel("[onclick],a[href]")).find_map(|el| {
+        let script = el.attr("onclick").or_else(|| el.attr("href")?.strip_prefix("javascript:"))?;
+        let js = script.trim().trim_end_matches(';');
+        let (_, args) = js.strip_prefix("reloadArea(")?.strip_suffix(')')?.split_once(',')?;
+        let arg = args.trim().trim_matches(['\'', '"']);
+        let stem = arg.strip_suffix(".are").or_else(|| arg.strip_suffix(".git")).unwrap_or(arg);
+        stem.eq_ignore_ascii_case(area).then(|| arg.to_owned())
+    })
+}
+
+pub(super) fn area_prefix(area: &str) -> Result<&str> {
+    if !area.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err("Invalid area resref".into());
+    }
+    area.split_once('_')
+        .filter(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty())
+        .map(|(prefix, _)| prefix)
+        .ok_or_else(|| "The area needs a Sinfar prefix followed by an underscore.".into())
+}
+
+fn matches_area(erf: &Erf, area: &str) -> bool {
+    area_prefix(area)
+        .is_ok_and(|prefix| erf.prefixes.iter().any(|p| p.eq_ignore_ascii_case(prefix)))
+}
+
+pub(super) fn destination<'a>(erfs: &'a [Erf], area: &str) -> Result<&'a Erf> {
+    area_prefix(area)?;
+    let mut matched = erfs.iter().filter(|e| e.writable && matches_area(e, area));
+    let erf = matched.next().ok_or("No writable ERF matches the area prefix")?;
+    if matched.next().is_some() {
+        return Err("Multiple writable ERFs match the area prefix".into());
+    }
+    Ok(erf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    const PUBLIC: &str = r#"<table class="erf_table"><tr><th>ID</th><th>Prefix</th></tr><tr><td>45</td><td>public</td></tr><tr><td><form action="/erf_download.php"></form></td></tr></table>"#;
+    const WRITABLE: &str = r#"<table class="erf_table game_structure"><tr><th>General</th><th>ID</th><th>Prefix</th><th>Owner</th></tr>
+        <tr><td>1059</td><td>atcg</td><td>owner</td></tr>
+        <tr><td><form method="post" enctype="multipart/form-data" name="erf_upload" erf_id="1059" action="/erf_update.php?erf_id=1059">
+        <label><input type="radio" name="strategy" value="R" checked>Replace</label>
+        <label><input type="radio" name="strategy" value="M">Merge</label>
+        <input type="file" name="erf"><div>Log: <textarea name="log"></textarea></div><input type="submit" value="Upload"></form></td></tr></table>"#;
+    const AUTH: &str = "<input id='btn_logout'>";
+    const AREA: &str = "atcg_stellarnurs";
+
+    #[test]
+    fn only_a_unique_writable_prefix_is_a_destination() {
+        let base = Url::parse(&format!("{BASE}/erf/list")).unwrap();
+        let html = format!(
+            "{AUTH}{PUBLIC}{WRITABLE}<div class='sinfar_pager'><a href='?page=2'>Next</a></div>"
+        );
+        let (forms, next) = list_page(&html, &base, None).unwrap();
+        let erfs: Vec<_> = forms.into_iter().map(|f| f.erf).collect();
+        assert_eq!(next.unwrap().query(), Some("page=2"));
+        assert_eq!(destination(&erfs, AREA).unwrap().id, 1059);
+        assert!(destination(&erfs, "atcgx_room").is_err());
+        assert!(destination(&[erfs[1].clone(), erfs[1].clone()], AREA).is_err());
+        assert_eq!(erfs.len(), 2);
+        assert!(destination(&erfs, "public_area").is_err());
+        assert!(list_page(PUBLIC, &base, None).is_err());
+        assert!(
+            list_page(
+                &html.replace("/erf_update.php", "https://example.org/upload"),
+                &base,
+                Some(1059)
+            )
+            .is_err()
+        );
+        assert!(upload_result("parent.ShowERFResult(7,'ok')", 1059).is_err());
+    }
+
+    #[test]
+    fn sinfar_reads_the_merge_value_from_the_group_even_when_replace_is_checked() {
+        let base = Url::parse(BASE).unwrap();
+        let radio = r#"<label><input type="radio" name="strategy" value="M">Merge</label>"#;
+        for value in ["0", "1", "merge", ""] {
+            let form = WRITABLE.replace(r#"value="R""#, r#"value="other""#).replace(radio,
+                &format!(r#"<input id="choice" type="radio" name="strategy" value="{value}"><label for="choice"> Merge </label>"#));
+            let (mut rows, _) = list_page(&format!("{AUTH}{form}"), &base, Some(1059)).unwrap();
+            let upload = rows.pop().unwrap().upload.unwrap();
+            assert_eq!(
+                upload.fields,
+                [("strategy".to_owned(), value.to_owned()), ("log".to_owned(), String::new())]
+            );
+            assert_eq!(upload.action.path(), "/erf_update.php");
+            assert_eq!(upload.file, "erf");
+        }
+    }
+
+    #[test]
+    fn sinfar_refuses_missing_ambiguous_disabled_and_conflicting_merge_controls() {
+        let base = Url::parse(BASE).unwrap();
+        let radio = r#"<label><input type="radio" name="strategy" value="M">Merge</label>"#;
+        for markup in [
+            WRITABLE.replace(radio, ""),
+            WRITABLE.replace(radio, &format!("{radio}{radio}")),
+            WRITABLE.replace(radio, &format!("<fieldset disabled>{radio}</fieldset>")),
+            WRITABLE.replace(r#"value="M""#, r#"disabled value="M""#),
+            WRITABLE.replace(r#"value="M""#, r#"value="R""#),
+            WRITABLE.replace(r#"value="M""#, r#"value="replace""#),
+            WRITABLE.replace(radio, &radio.replace("strategy", "other")),
+            WRITABLE
+                .replace("</form>", r#"<input type="hidden" name="strategy" value="R"></form>"#),
+            WRITABLE
+                .replace("</form>", r#"<input type="hidden" name="replace_all" value="1"></form>"#),
+            WRITABLE.replace("?erf_id=1059", "?erf_id=1059&amp;strategy=R"),
+        ] {
+            let html = format!("{AUTH}{markup}");
+            // Listing a builder's ERFs is still available when an upload is unsafe.
+            assert!(list_page(&html, &base, None).unwrap().0[0].erf.writable);
+            assert!(list_page(&html, &base, Some(1059)).is_err(), "{markup}");
+        }
+    }
+
+    #[test]
+    fn sinfar_stops_before_post_when_the_live_form_only_offers_replace() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /erf/list?search_type=id&search_value=1059 "));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let html = format!("{AUTH}{}", WRITABLE.replace(">Merge</label>", ">Replace</label>"));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            )
+            .unwrap();
+        });
+        let s = Session { origin, agent: ureq::Agent::new_with_defaults() };
+        let erf = Erf { id: 1059, prefixes: vec!["atcg".into()], writable: true };
+        assert_eq!(s.publish(&erf, AREA, b"").unwrap_err(), NO_MERGE);
+        server.join().unwrap();
+    }
+
+    const BUNDLED_AREA: &[u8] = include_bytes!("../tests/fixtures/sinfar-area.7z");
+
+    #[test]
+    fn sinfar_distinguishes_unreadable_downloads_from_missing_resources() {
+        assert!(area_download(b"<html>Please Login</html>", 4096).unwrap_err().contains("sign-in"));
+        assert!(area_download(b"unknown", 4096).unwrap_err().contains("unrecognized"));
+        assert!(area_download(&BUNDLED_AREA[..20], 4096).unwrap_err().contains("7z"));
+        assert!(area_download(BUNDLED_AREA, 128).unwrap_err().contains("limit"));
+        let erf = area_download(BUNDLED_AREA, 4096).unwrap();
+        let other = mg_core::ResRef::from_str("atcg_other").unwrap();
+        assert!(
+            downloaded_resource(&erf, other, mg_core::ResType::ARE, "are", 4096).unwrap().is_none()
+        );
+    }
+
+    #[test]
+    fn sinfar_reports_gameplay_changes_after_area_version_normalization() {
+        let mut local = mg_gff::Gff::new(*b"ARE ");
+        local.root.set("Version", mg_gff::Value::Dword(7));
+        let mut remote = mg_gff::Gff::new(*b"ARE ");
+        let saved = local.to_bytes().unwrap();
+        compare_resource(&saved, &remote.to_bytes().unwrap(), true).unwrap();
+        remote.root.set("Width", mg_gff::Value::Int(2));
+        assert!(
+            compare_resource(&saved, &remote.to_bytes().unwrap(), true)
+                .unwrap_err()
+                .contains("Width")
+        );
+        remote.root.remove("Width");
+        remote.root.set("Version", mg_gff::Value::Dword(6));
+        assert!(
+            compare_resource(&saved, &remote.to_bytes().unwrap(), true)
+                .unwrap_err()
+                .contains("Version")
+        );
+    }
+
+    #[derive(PartialEq, Clone, Copy)]
+    enum PortalSound {
+        Empty,
+        Missing,
+        Updated,
+        Moved,
+    }
+
+    fn upload_fixture(sound_copy: PortalSound, bundled: bool) {
+        upload_fixture_with(sound_copy, bundled, |origin, archive| {
+            let client = Session::login_at(origin, "Builder", "A&B")?;
+            let erfs = client.erfs()?;
+            client.publish(destination(&erfs, AREA)?, AREA, archive)
+        });
+    }
+
+    fn upload_fixture_with(
+        sound_copy: PortalSound,
+        bundled: bool,
+        upload: impl FnOnce(&str, &[u8]) -> Result<String>,
+    ) {
+        let area = mg_core::ResRef::from_str(AREA).unwrap();
+        let are = mg_gff::Gff::new(*b"ARE ").to_bytes().unwrap();
+        let mut git = mg_gff::Gff::new(*b"GIT ");
+        if sound_copy != PortalSound::Empty {
+            let mut sound = mg_gff::Struct::new(0);
+            sound.set("TemplateResRef", mg_gff::Value::ResRef(b"atcg_jukebox".to_vec()));
+            sound.set("Volume", mg_gff::Value::Byte(71));
+            sound.set("XPosition", mg_gff::Value::Float(12.0));
+            git.root.set("SoundList", mg_gff::Value::List(vec![sound]));
+        }
+        let mut remote = git.clone();
+        if matches!(sound_copy, PortalSound::Updated | PortalSound::Moved) {
+            let sound = &mut remote.root.list_mut("SoundList").unwrap()[0];
+            sound.set("Volume", mg_gff::Value::Byte(127));
+            if sound_copy == PortalSound::Moved {
+                sound.set("XPosition", mg_gff::Value::Float(30.0));
+            }
+            assert!(
+                compare_resource(&git.to_bytes().unwrap(), &remote.to_bytes().unwrap(), false)
+                    .is_err()
+            );
+        } else if sound_copy == PortalSound::Missing {
+            remote.root.remove("SoundList");
+        }
+        let remote_git = remote.to_bytes().unwrap();
+        let git = git.to_bytes().unwrap();
+        let skip_reload = matches!(sound_copy, PortalSound::Missing | PortalSound::Moved);
+        let mut archive = mg_erf::ErfWriter::new(*b"ERF ");
+        archive.add(area, mg_core::ResType::ARE, are.clone()).unwrap();
+        archive.add(area, mg_core::ResType::GIT, git.clone()).unwrap();
+        let archive = archive.to_bytes().unwrap();
+        let copy = archive.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Ordered requests; a failed GIT check ends before the resource/reload page.
+            for step in
+                (-1..if skip_reload { 7 } else { 9 }).filter(|&step| !(bundled && step == 6))
+            {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let length = headers
+                    .lines()
+                    .filter_map(|s| s.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or_default();
+                let mut data = vec![0; length];
+                reader.read_exact(&mut data).unwrap();
+                if step > 0 {
+                    assert!(headers.contains("builder=test"), "{request} (cookie missing)");
+                }
+                if step == 0 {
+                    assert!(headers.contains("guest=1"));
+                }
+                let (path,body)=match step {
+                    -1=>("GET /loginform.php ",b"<form></form>".to_vec()),
+                    0=>{assert!(String::from_utf8_lossy(&data).contains("password=A%26B"));("POST /login.php ",br#"{"type":0}"#.to_vec())}
+                    1=>("GET /erf/list ",format!("{AUTH}{PUBLIC}<div class='sinfar_pager'><a href='?page=2'>Next</a></div>").into_bytes()),
+                    2=>("GET /erf/list?page=2 ",format!("{AUTH}{WRITABLE}").into_bytes()),
+                    3=>("GET /erf/list?search_type=id&search_value=1059 ",format!("{AUTH}{WRITABLE}").into_bytes()),
+                    4=>{
+                        assert!(data.windows(copy.len()).any(|w|w==copy));
+                        let form=String::from_utf8_lossy(&data);
+                        assert_eq!(form.matches("name=\"strategy\"").count(), 1);
+                        assert!(form.contains("name=\"strategy\"\r\n\r\nM\r\n"));
+                        assert!(!form.contains("\r\n\r\nR\r\n"));
+                        assert!(form.contains("name=\"erf\"; filename=\"atcg.erf\""));
+                        ("POST /erf_update.php?erf_id=1059 ",b"<script>parent.ShowERFResult(1059,'Updating the instances... Done! Compiling the scripts... Done!')</script>".to_vec())
+                    }
+                    5=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.are ",if bundled {BUNDLED_AREA.to_vec()} else {are.clone()}),
+                    6=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.git ",remote_git.clone()),
+                    7=>("GET /res_list.php?erf_id=1059 ",format!("{AUTH}<img onclick=\"reloadArea(this, 'atcg_stellarnurs.are')\">").into_bytes()),
+                    _=>{assert_eq!(data,b"name=atcg_stellarnurs.are&erfId=1059");("POST /reload_area.php ",vec![])}
+                };
+                assert!(request.starts_with(path), "{request}");
+                let cookie = match step {
+                    -1 => "Set-Cookie: guest=1; Path=/\r\n",
+                    0 => "Set-Cookie: builder=test; Path=/\r\n",
+                    _ => "",
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        let result = upload(&origin, &archive);
+        if skip_reload {
+            let error = result.unwrap_err();
+            assert!(error.contains("Reload was skipped") && error.contains("SoundList"), "{error}");
+        } else {
+            let ack = result.unwrap();
+            assert!(ack.contains("accepted") && ack.contains("atcg.erf"), "{ack}");
+            assert_eq!(ack.contains("SoundList[0]/Volume"), sound_copy == PortalSound::Updated);
+        }
+        server.join().unwrap();
+    }
+    #[test]
+    fn sinfar_first_save_signs_in_with_the_saved_login_before_uploading_and_reloading() {
+        upload_fixture_with(PortalSound::Empty, false, crate::sinfar::save_with_test_login);
+    }
+
+    #[test]
+    fn sinfar_upload_uses_the_login_cookie_and_reloads_after_both_resources_match() {
+        upload_fixture(PortalSound::Empty, false)
+    }
+    #[test]
+    fn sinfar_upload_verifies_a_7z_wrapped_erf_and_reloads_after_one_download() {
+        upload_fixture(PortalSound::Empty, true)
+    }
+    #[test]
+    fn sinfar_reloads_the_imported_sound_settings_after_the_prefix_erf_upload() {
+        upload_fixture(PortalSound::Updated, false)
+    }
+    #[test]
+    fn sinfar_rejects_moved_instances_even_if_sound_properties_also_changed() {
+        upload_fixture(PortalSound::Moved, false)
+    }
+    #[test]
+    fn sinfar_upload_with_a_stale_git_does_not_reload() {
+        upload_fixture(PortalSound::Missing, true)
+    }
+}

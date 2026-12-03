@@ -91,6 +91,7 @@ impl Dialogs for NativeDialogs {
     }
 }
 
+// Stable storage name used by eframe for existing profiles.
 const APP_NAME: &str = "Moonglow Toolset";
 
 /// The desktop entry's name (Linux: Wayland's app ID and X11's class, which
@@ -179,7 +180,7 @@ impl eframe::App for App {
         if let Some(said) = self.moonglow.renderer_check.device_lost.take() {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("Moonglow Toolset")
+                .set_title(mg_ui::APP_TITLE)
                 .set_description(said)
                 .show();
         }
@@ -662,7 +663,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_title("Moonglow Toolset")
+            .with_title(mg_ui::APP_TITLE)
             .with_app_id(APP_ID)
             .with_icon(window_icon()),
         wgpu_options: egui_wgpu::WgpuConfiguration {
@@ -778,7 +779,7 @@ fn main() -> eframe::Result<()> {
             moonglow.updates.http = Some(std::sync::Arc::new(mg_update::http::Client::new()));
             moonglow.updates.kind = mg_update::Kind::detect(&mg_update::Facts::here());
             moonglow.updates.key = update_key();
-            moonglow.updates.cache = mg_ui::recovery::cache_dir().map(|d| d.join("updates"));
+            moonglow.updates.cache = mg_ui::recovery::cache_dir().map(|d| d.join("sinfar-updates"));
             mg_ui::updates::startup(&mut moonglow);
             // The plugins installed in the data folder (`--no-plugins`
             // starts without them).
@@ -829,7 +830,7 @@ fn main() -> eframe::Result<()> {
 }
 
 /// The key the releases' checksums are signed with, built in from
-/// `packaging/minisign.pub` (`build.rs`); none until the owner commits it.
+/// `packaging/sinfar-minisign.pub` (`build.rs`); none until the owner commits it.
 fn update_key() -> Option<mg_update::PublicKey> {
     let key = option_env!("MOONGLOW_UPDATE_KEY")?;
     match mg_update::PublicKey::parse(key) {

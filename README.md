@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jadzziaa/moonglow-toolset/releases/latest"><img src="https://img.shields.io/github/v/release/jadzziaa/moonglow-toolset?label=release" alt="Latest release"></a>
+  <a href="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest"><img src="https://img.shields.io/github/v/release/jadzziaa/moonglow-toolset?label=release" alt="Latest release"></a>
   <a href="https://github.com/jadzziaa/moonglow-toolset/actions/workflows/ci.yml"><img src="https://github.com/jadzziaa/moonglow-toolset/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-555" alt="Linux, Windows, macOS">
 </p>
 
 <p align="center">
-  <a href="https://github.com/jadzziaa/moonglow-toolset/releases/latest"><strong>Download</strong></a> ·
+  <a href="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest"><strong>Download</strong></a> ·
   <a href="docs/manual/README.md"><strong>User manual</strong></a> ·
   <a href="docs/manual/14-coming-from-aurora.md"><strong>Coming from Aurora</strong></a>
 </p>
@@ -110,7 +110,7 @@ Moonglow's later work follows what builders have long asked of Aurora
 ## Download
 
 Packages for each system are on the
-[releases page](https://github.com/jadzziaa/moonglow-toolset/releases/latest):
+[releases page](https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest):
 
 | System | Package |
 | --- | --- |
@@ -129,7 +129,7 @@ With [Scoop](https://scoop.sh), this repository is the bucket; `scoop update
 moonglow` then follows the releases:
 
 ```powershell
-scoop bucket add moonglow https://github.com/jadzziaa/moonglow-toolset
+scoop bucket add moonglow https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar
 scoop install moonglow
 ```
 
