@@ -1,4 +1,5 @@
 //! Sinfar's builder forms. Session cookies and form tokens live only in memory.
+use mg_core::{ResRef, ResType};
 use scraper::{Element, ElementRef, Html, Selector};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -6,7 +7,38 @@ use std::time::Duration;
 use url::Url;
 
 const BASE: &str = "https://nwn.sinfar.net";
+pub(super) const SESSION_EXPIRED: &str = "Sinfar requires a new sign-in";
 type Result<T> = std::result::Result<T, String>;
+const AREA_FILES: [(ResType, &str); 2] = [(ResType::ARE, "are"), (ResType::GIT, "git")];
+
+#[derive(Default)]
+pub(super) struct AreaSnapshot {
+    pub(super) are: Option<Vec<u8>>,
+    pub(super) git: Option<Vec<u8>>,
+}
+
+impl AreaSnapshot {
+    fn resource(&self, ty: ResType) -> Option<&[u8]> {
+        self.get(ty).as_deref()
+    }
+
+    fn get(&self, ty: ResType) -> &Option<Vec<u8>> {
+        match ty {
+            ResType::ARE => &self.are,
+            ResType::GIT => &self.git,
+            _ => unreachable!("only ARE and GIT are snapshotted"),
+        }
+    }
+
+    fn put(&mut self, ty: ResType, bytes: Vec<u8>) {
+        match ty {
+            ResType::ARE => self.are = Some(bytes),
+            ResType::GIT => self.git = Some(bytes),
+            _ => unreachable!("only ARE and GIT are snapshotted"),
+        }
+    }
+}
+
 fn sel(css: &str) -> Selector {
     Selector::parse(css).expect("constant selector")
 }
@@ -46,7 +78,7 @@ fn signed_in(doc: &Html) -> bool {
 fn list_page(html: &str, base: &Url, upload_id: Option<u64>) -> Result<(Vec<Listed>, Option<Url>)> {
     let doc = Html::parse_document(html);
     if !signed_in(&doc) {
-        return Err("Sinfar requires a new sign-in".into());
+        return Err(SESSION_EXPIRED.into());
     }
     let mut uploads = Vec::new();
     for table in doc.select(&sel("table.erf_table")) {
@@ -286,7 +318,7 @@ impl Session {
         erf: &Erf,
         area: &str,
         archive: &[u8],
-        local_before: Option<&[u8]>,
+        local_before: &AreaSnapshot,
     ) -> Result<String> {
         let url =
             Url::parse(&format!("{}/erf/list?search_type=id&search_value={}", self.origin, erf.id))
@@ -299,15 +331,7 @@ impl Session {
             .ok_or("The account no longer has write access to this prefix")?;
         let prefix = area_prefix(area)?;
         let limit = archive.len() as u64 + (16 << 20);
-        let portal_before = local_before.and_then(|_| {
-            let name = mg_core::ResRef::from_str(area).ok()?;
-            let download = self.download_area(erf.id, area, "git", limit).ok()?;
-            let data = area_download(&download, limit).ok()?;
-            downloaded_resource(&data, name, mg_core::ResType::GIT, "git", limit)
-                .ok()
-                .flatten()
-                .map(Cow::into_owned)
-        });
+        let portal_before = self.snapshot_area(erf.id, area, limit, local_before);
         let boundary = format!("Moonglow{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..));
         let mut data = Vec::new();
         for (k, v) in &form.fields {
@@ -340,14 +364,14 @@ impl Session {
         // A 200 response is also used for rejected/partial imports. Verify the two saved
         // resources before asking the live world to reload anything.
         let instance_update = lower.contains("updating the instances... done!");
-        let before = ImportBaseline { local: local_before, portal: portal_before.as_deref() };
-        let retained =
-            self.verify_area(erf.id, area, archive, instance_update, before).map_err(|e| {
+        let retained = self
+            .verify_area(erf.id, area, archive, instance_update, local_before, &portal_before)
+            .map_err(|e| {
                 format!("Upload sent. {e} Reload was skipped. Portal report: {message}")
             })?;
         let upload = match retained {
             Some(fields) => format!(
-                "Uploaded {prefix}.erf in Merge mode. Sinfar kept portal blueprint settings ({fields})."
+                "Uploaded {prefix}.erf in Merge mode. Sinfar kept existing portal values ({fields})."
             ),
             None => format!("Upload verified ({prefix}.erf, Merge mode)."),
         };
@@ -390,32 +414,67 @@ impl Session {
             .map_err(|e| e.to_string())
     }
 
+    fn snapshot_area(
+        &self,
+        id: u64,
+        area: &str,
+        limit: u64,
+        needed: &AreaSnapshot,
+    ) -> AreaSnapshot {
+        let Ok(resref) = ResRef::from_str(area) else {
+            return AreaSnapshot::default();
+        };
+        let mut snapshot = AreaSnapshot::default();
+        for (requested, ext) in AREA_FILES {
+            if needed.resource(requested).is_none() || snapshot.resource(requested).is_some() {
+                continue;
+            }
+            // A missing baseline still permits an exact post-upload comparison.
+            let Ok(download) = self.download_area(id, area, ext, limit) else { continue };
+            let Ok(payload) = area_download(&download, limit) else { continue };
+            for (ty, ext) in AREA_FILES {
+                if needed.resource(ty).is_some()
+                    && snapshot.resource(ty).is_none()
+                    && let Ok(Some(bytes)) = downloaded_resource(&payload, resref, ty, ext, limit)
+                {
+                    snapshot.put(ty, bytes.into_owned());
+                }
+            }
+        }
+        snapshot
+    }
+
     fn verify_area(
         &self,
         id: u64,
         area: &str,
         archive: &[u8],
         instance_update: bool,
-        before: ImportBaseline<'_>,
+        local_before: &AreaSnapshot,
+        portal_before: &AreaSnapshot,
     ) -> Result<Option<String>> {
         let erf = mg_erf::Erf::read(archive).map_err(|e| e.to_string())?;
         let resref = mg_core::ResRef::from_str(area).map_err(|e| e.to_string())?;
-        let mut retained = None;
+        let mut retained = Vec::new();
         let mut verify = |ty, ext, remote: &[u8]| -> Result<()> {
             let local = erf
                 .get(&resref, ty)
                 .ok_or("Incomplete local area archive")?
                 .map_err(|e| e.to_string())?;
+            let before = ImportBaseline {
+                local: local_before.resource(ty),
+                portal: portal_before.resource(ty),
+            };
             if let Some(fields) = compare_resource(&local, remote, instance_update, before)
                 .map_err(|e| {
                     format!("The portal copy of {area}.{ext} differs from the save: {e}")
                 })?
             {
-                retained = Some(fields);
+                retained.push(format!(".{ext} {fields}"));
             }
             Ok(())
         };
-        for (ty, ext) in [(mg_core::ResType::ARE, "are"), (mg_core::ResType::GIT, "git")] {
+        for (ty, ext) in AREA_FILES {
             let limit = archive.len() as u64 + (16 << 20);
             let remote = self.download_area(id, area, ext, limit)?;
             let remote = area_download(&remote, limit)?;
@@ -430,7 +489,7 @@ impl Session {
                 break;
             }
         }
-        Ok(retained)
+        Ok((!retained.is_empty()).then(|| retained.join("; ")))
     }
 }
 
@@ -766,6 +825,27 @@ fn remove_retained_blueprint_values(
     retained
 }
 
+fn retained_area_tag(
+    local: &mg_gff::Struct,
+    portal: &mg_gff::Struct,
+    before: ImportBaseline<'_>,
+) -> bool {
+    fn tag(area: &mg_gff::Struct) -> Option<&[u8]> {
+        let mut fields = area.fields.iter().filter(|field| field.label.as_bytes() == b"Tag");
+        match (&fields.next()?.value, fields.next()) {
+            (mg_gff::Value::String(value), None) => Some(value),
+            _ => None,
+        }
+    }
+    let unchanged = |current: &mg_gff::Struct, prior: Option<&[u8]>| {
+        let Some(current_tag) = tag(current) else { return false };
+        prior
+            .and_then(|bytes| mg_gff::Gff::read(bytes).ok())
+            .is_some_and(|gff| gff.file_type == *b"ARE " && tag(&gff.root) == Some(current_tag))
+    };
+    unchanged(local, before.local) && unchanged(portal, before.portal)
+}
+
 fn compare_resource(
     local: &[u8],
     portal: &[u8],
@@ -789,6 +869,17 @@ fn compare_resource(
     normalize_order(&mut b.root);
     if a == b {
         return Ok(None);
+    }
+    if a.file_type == *b"ARE "
+        && b.file_type == *b"ARE "
+        && a.root.get("Tag") != b.root.get("Tag")
+        && retained_area_tag(&a.root, &b.root, before)
+    {
+        a.root.remove("Tag");
+        b.root.remove("Tag");
+        if a == b {
+            return Ok(Some("1 field /Tag".into()));
+        }
     }
     if instance_update && a.file_type == *b"GIT " && b.file_type == *b"GIT " {
         let retained = remove_retained_blueprint_values(&mut a, &mut b, before);
@@ -982,7 +1073,7 @@ mod tests {
         });
         let s = Session { origin, agent: ureq::Agent::new_with_defaults() };
         let erf = Erf { id: 1059, prefixes: vec!["atcg".into()], writable: true };
-        assert_eq!(s.publish(&erf, AREA, b"", None).unwrap_err(), NO_MERGE);
+        assert_eq!(s.publish(&erf, AREA, b"", &AreaSnapshot::default()).unwrap_err(), NO_MERGE);
         server.join().unwrap();
     }
 
@@ -1103,6 +1194,8 @@ mod tests {
     #[derive(PartialEq, Clone, Copy)]
     enum PortalSound {
         Empty,
+        SessionExpired,
+        SessionExpiredAgain,
         Missing,
         Updated,
         Moved,
@@ -1111,6 +1204,9 @@ mod tests {
         RetainedPlaceable,
         LostPlaceableEdit,
         LostXdataEdit,
+        RetainedAreaTag,
+        LostAreaTagEdit,
+        LostTileEdit,
     }
 
     fn upload_fixture(sound_copy: PortalSound, bundled: bool) {
@@ -1124,11 +1220,40 @@ mod tests {
     fn upload_fixture_with(
         sound_copy: PortalSound,
         bundled: bool,
-        upload: impl FnOnce(&str, &[u8], Option<&[u8]>) -> Result<String>,
+        upload: impl FnOnce(&str, &[u8], &AreaSnapshot) -> Result<String>,
     ) {
         let area = mg_core::ResRef::from_str(AREA).unwrap();
         let mut saved_area = mg_gff::Gff::new(*b"ARE ");
-        let are = saved_area.to_bytes().unwrap();
+        let area_case = matches!(
+            sound_copy,
+            PortalSound::RetainedAreaTag | PortalSound::LostAreaTagEdit | PortalSound::LostTileEdit
+        );
+        let mut prior_are = None;
+        let mut prior_portal_are = None;
+        let mut imported_area = saved_area.clone();
+        if area_case {
+            let resource = |tag: &[u8], tile_id| {
+                let mut area = mg_gff::Gff::new(*b"ARE ");
+                area.root.set("Tag", mg_gff::Value::String(tag.to_vec()));
+                let mut tile = mg_gff::Struct::new(1);
+                tile.set("Tile_ID", mg_gff::Value::Int(tile_id));
+                area.root.set("Tile_List", mg_gff::Value::List(vec![tile]));
+                area
+            };
+            let local_tag = b"a_atcg_stellarnurs";
+            let portal_tag = b"atcg_stellarnurs";
+            let previous_tag: &[u8] = if sound_copy == PortalSound::LostAreaTagEdit {
+                b"local_tag_before_rename"
+            } else {
+                local_tag
+            };
+            prior_are = Some(resource(previous_tag, 4).to_bytes().unwrap());
+            prior_portal_are = Some(resource(portal_tag, 4).to_bytes().unwrap());
+            saved_area = resource(local_tag, 21);
+            let tile_id = if sound_copy == PortalSound::LostTileEdit { 4 } else { 21 };
+            imported_area = resource(portal_tag, tile_id);
+        }
+        let are = imported_area.to_bytes().unwrap();
         saved_area.root.set("Version", mg_gff::Value::Dword(130));
         let mut git = mg_gff::Gff::new(*b"GIT ");
         let placeable = matches!(
@@ -1152,7 +1277,11 @@ mod tests {
             xdata.set("Value", mg_gff::Value::String(b"1234".to_vec()));
             row.set("VarTable", mg_gff::Value::List(vec![xdata]));
             git.root.set("Placeable List", mg_gff::Value::List(vec![row]));
-        } else if sound_copy != PortalSound::Empty {
+        } else if !matches!(
+            sound_copy,
+            PortalSound::Empty | PortalSound::SessionExpired | PortalSound::SessionExpiredAgain
+        ) && !area_case
+        {
             let mut sound = mg_gff::Struct::new(0);
             sound.set("TemplateResRef", mg_gff::Value::ResRef(b"atcg_jukebox".to_vec()));
             sound.set("Volume", mg_gff::Value::Byte(71));
@@ -1221,6 +1350,8 @@ mod tests {
                 | PortalSound::LostPlaceableEdit
                 | PortalSound::LostXdataEdit
         );
+        let skip_on_are =
+            matches!(sound_copy, PortalSound::LostAreaTagEdit | PortalSound::LostTileEdit);
         let mut archive = mg_erf::ErfWriter::new(*b"ERF ");
         archive.add(area, mg_core::ResType::ARE, saved_area.to_bytes().unwrap()).unwrap();
         archive.add(area, mg_core::ResType::GIT, git.clone()).unwrap();
@@ -1230,9 +1361,26 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             // Ordered requests; a failed GIT check ends before the resource/reload page.
-            let steps = (-1..4)
+            let expiry_steps: &[i32] = match sound_copy {
+                PortalSound::SessionExpired => &[12, -1, 0, 1, 2, 3],
+                PortalSound::SessionExpiredAgain => &[12, -1, 0, 1, 2, 12],
+                _ => &[3],
+            };
+            let steps = (-1..3)
+                .chain(expiry_steps.iter().copied())
+                .chain(area_case.then_some(11))
                 .chain((placeable || builder_moved_sound).then_some(10))
-                .chain(4..if skip_reload { 7 } else { 9 })
+                .chain(
+                    4..if sound_copy == PortalSound::SessionExpiredAgain {
+                        4
+                    } else if skip_on_are {
+                        6
+                    } else if skip_reload {
+                        7
+                    } else {
+                        9
+                    },
+                )
                 .filter(|&step| !(bundled && step == 6));
             for step in steps {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -1268,6 +1416,7 @@ mod tests {
                     1=>("GET /erf/list ",format!("{AUTH}{PUBLIC}<div class='sinfar_pager'><a href='?page=2'>Next</a></div>").into_bytes()),
                     2=>("GET /erf/list?page=2 ",format!("{AUTH}{WRITABLE}").into_bytes()),
                     3=>("GET /erf/list?search_type=id&search_value=1059 ",format!("{AUTH}{WRITABLE}").into_bytes()),
+                    12=>("GET /erf/list?search_type=id&search_value=1059 ",PUBLIC.as_bytes().to_vec()),
                     4=>{
                         assert!(data.windows(copy.len()).any(|w|w==copy));
                         let form=String::from_utf8_lossy(&data);
@@ -1280,6 +1429,7 @@ mod tests {
                     5=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.are ",if bundled {BUNDLED_AREA.to_vec()} else {are.clone()}),
                     6=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.git ",remote_git.clone()),
                     10=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.git ",prior_portal_git.clone()),
+                    11=>("GET /res_download.php?erf_id=1059&res_name=atcg_stellarnurs.are ",prior_portal_are.clone().unwrap()),
                     7=>("GET /res_list.php?erf_id=1059 ",format!("{AUTH}<img onclick=\"reloadArea(this, 'atcg_stellarnurs.are')\">").into_bytes()),
                     _=>{assert_eq!(data,b"name=atcg_stellarnurs.are&erfId=1059");("POST /reload_area.php ",vec![])}
                 };
@@ -1298,19 +1448,29 @@ mod tests {
                 socket.write_all(&body).unwrap();
             }
         });
-        let result = upload(&origin, &archive, prior_git.as_deref());
-        if skip_reload {
+        let result = upload(&origin, &archive, &AreaSnapshot { are: prior_are, git: prior_git });
+        if sound_copy == PortalSound::SessionExpiredAgain {
+            let error = result.unwrap_err();
+            assert!(error.contains(SESSION_EXPIRED) && error.contains("Options"), "{error}");
+        } else if skip_reload || skip_on_are {
             let error = result.unwrap_err();
             let path = match sound_copy {
                 PortalSound::LostPlaceableEdit => "/Placeable List[0]/Hardness",
                 PortalSound::LostXdataEdit => "/Placeable List[0]/VarTable[0]/Value",
                 PortalSound::BuilderMoveLost => "/SoundList[0]/XPosition",
+                PortalSound::LostAreaTagEdit => "/Tag",
+                PortalSound::LostTileEdit => "/Tile_List[0]/Tile_ID",
                 _ => "SoundList",
             };
             assert!(error.contains("Reload was skipped") && error.contains(path), "{error}");
         } else {
             let ack = result.unwrap();
             assert!(ack.contains("accepted") && ack.contains("atcg.erf"), "{ack}");
+            assert_eq!(ack.contains("Signed in again"), sound_copy == PortalSound::SessionExpired);
+            assert_eq!(
+                ack.contains(".are 1 field /Tag"),
+                sound_copy == PortalSound::RetainedAreaTag
+            );
             assert_eq!(
                 ack.contains("SoundList[0]/Volume"),
                 matches!(sound_copy, PortalSound::Updated | PortalSound::BuilderMovedSound)
@@ -1330,6 +1490,35 @@ mod tests {
         upload_fixture_with(PortalSound::Empty, false, |origin, archive, _| {
             crate::sinfar::save_with_test_login(origin, archive)
         });
+    }
+
+    #[test]
+    fn sinfar_renews_a_session_with_the_saved_login_and_uploads_the_same_save_once() {
+        upload_fixture_with(PortalSound::SessionExpired, false, |origin, archive, _| {
+            crate::sinfar::save_with_test_login(origin, archive)
+        });
+    }
+
+    #[test]
+    fn sinfar_stops_after_the_saved_login_retry_if_the_session_expires_again() {
+        upload_fixture_with(PortalSound::SessionExpiredAgain, false, |origin, archive, _| {
+            crate::sinfar::save_with_test_login(origin, archive)
+        });
+    }
+
+    #[test]
+    fn sinfar_reloads_tile_edits_when_the_existing_portal_tag_is_retained() {
+        upload_fixture(PortalSound::RetainedAreaTag, false);
+    }
+
+    #[test]
+    fn sinfar_blocks_reload_when_the_import_loses_an_area_tag_edit() {
+        upload_fixture(PortalSound::LostAreaTagEdit, false);
+    }
+
+    #[test]
+    fn sinfar_blocks_reload_when_the_import_loses_a_tile_edit_but_retains_the_portal_tag() {
+        upload_fixture(PortalSound::LostTileEdit, false);
     }
 
     #[test]

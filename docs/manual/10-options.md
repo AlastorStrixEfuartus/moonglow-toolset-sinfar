@@ -928,7 +928,10 @@ prefix's local ERF with just the active area's resources, including when you
 are signed out. Saving another `atcg_` area replaces the same file. Each queued
 upload uses the contents captured for its own save. **Export local ERF only**
 works while signed out and skips portal sign-in, upload and reload. The first upload-enabled
-save that needs a sign-in tries the saved login, if available. After signing
+save that needs a sign-in tries the saved login, if available. If Sinfar
+expires the session before an upload, Moonglow tries the saved login for the
+same account, refreshes the writable ERF list, and retries that save once.
+After signing
 in, it checks the account’s writable ERFs and continues with that same save.
 If the login fails, the module and ERF are already on disk. Sign in under
 **Options → Sinfar** before saving again to upload.
@@ -941,7 +944,9 @@ The log gives the export path, ERF ID and reload result. Moonglow checks both
 resources before requesting the reload. Sinfar may omit the ARE's save counter
 from the download, so an omitted DWORD `Version` on the ARE root is accepted.
 The verifier also accepts reordered localized text variants when their keys and
-text bytes match.
+text bytes match. Moonglow accepts a different area tag if it can verify that
+the tag stayed the same in both the project and portal across the save.
+A lost tag edit still blocks the reload.
 When Sinfar reports a completed instance update, Moonglow compares each
 eligible placeable or sound field with the saved project before this Ctrl+S
 and the portal copy before upload. The reload can go ahead if each difference

@@ -6942,12 +6942,17 @@ impl Moonglow {
                 self.log.warn(format!("{}: {e}", backup.display()));
             }
         }
-        let sinfar_before = export.and_then(|(area, mode)| {
-            (mode == SinfarSaveMode::UploadAndReload)
-                .then(|| ws.saved().get(&mg_resman::ResKey::new(area, mg_core::ResType::GIT)))
-                .flatten()
-                .map(<[u8]>::to_vec)
-        });
+        let sinfar_before = match export {
+            Some((area, SinfarSaveMode::UploadAndReload)) => {
+                let read =
+                    |ty| ws.saved().get(&mg_resman::ResKey::new(area, ty)).map(<[u8]>::to_vec);
+                sinfar_portal::AreaSnapshot {
+                    are: read(mg_core::ResType::ARE),
+                    git: read(mg_core::ResType::GIT),
+                }
+            }
+            _ => sinfar_portal::AreaSnapshot::default(),
+        };
         let result = match to {
             Some(loc) => ws.save_as(&loc).map_err(|e| e.to_string()),
             None => ws.save().map_err(|e| e.to_string()),

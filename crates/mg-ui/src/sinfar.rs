@@ -1,5 +1,5 @@
 //! Builder account and queued area saves. One worker preserves save order.
-use crate::sinfar_portal::{Erf, Session, area_prefix, destination};
+use crate::sinfar_portal::{AreaSnapshot, Erf, SESSION_EXPIRED, Session, area_prefix, destination};
 use crate::{Log, SinfarSaveMode, Tab};
 use mg_core::{ResRef, ResType};
 use mg_module::Module;
@@ -40,17 +40,43 @@ mod credentials {
 type Login = (String, Zeroizing<String>);
 type ReadSavedLogin = fn() -> std::io::Result<Option<Login>>;
 
+struct SavedLogin {
+    read: ReadSavedLogin,
+    tried_initial: bool,
+}
+
+impl SavedLogin {
+    fn new(read: ReadSavedLogin) -> Self {
+        Self { read, tried_initial: false }
+    }
+}
+
+fn read_login(read: ReadSavedLogin) -> Result<Login, String> {
+    read()
+        .map_err(|e| format!("Could not read the saved Sinfar login: {e}. {SIGN_IN}"))?
+        .ok_or_else(|| SIGN_IN.to_owned())
+}
+
 const SIGN_IN: &str = "Sign in under Options › Sinfar to upload.";
 
 enum Job {
-    Login { login: Login, remember: bool },
+    Login {
+        login: Login,
+        remember: bool,
+    },
     Refresh,
     Logout,
-    Save { area: String, archive: Vec<u8>, path: PathBuf, local_before: Option<Vec<u8>> },
+    Save {
+        area: String,
+        archive: Vec<u8>,
+        path: PathBuf,
+        local_before: AreaSnapshot,
+        saved_login: Option<ReadSavedLogin>,
+    },
 }
 enum Reply {
     Access { session: Result<(String, Vec<Erf>), String>, remembered: Option<std::io::Result<()>> },
-    Message(Result<String, String>),
+    Save { result: Result<String, String>, session: Option<(String, Vec<Erf>)> },
     Logout,
 }
 struct Worker {
@@ -61,6 +87,21 @@ struct SignedIn {
     name: String,
     client: Session,
     erfs: Vec<Erf>,
+}
+
+fn renew_session(
+    read: Option<ReadSavedLogin>,
+    account: &str,
+    authenticate: &impl Fn(&str, &str) -> Result<Session, String>,
+) -> Result<SignedIn, String> {
+    let (name, password) = read_login(read.ok_or(SIGN_IN)?)?;
+    if !name.eq_ignore_ascii_case(account) {
+        return Err(format!("The saved login belongs to a different Sinfar account. {SIGN_IN}"));
+    }
+    let client = authenticate(&name, &password)?;
+    drop(password);
+    let erfs = client.erfs()?;
+    Ok(SignedIn { name, client, erfs })
 }
 
 impl Worker {
@@ -110,24 +151,57 @@ impl Worker {
                         }
                         Reply::Logout
                     }
-                    Job::Save { area, archive, path, local_before } => Reply::Message((|| {
-                        let s = session
-                            .as_ref()
-                            .ok_or_else(|| format!("{area}: Upload skipped. {SIGN_IN}"))?;
-                        let erf = destination(&s.erfs, &area)
-                            .map_err(|e| format!("{area}: Upload skipped. {e}."))?;
-                        let label = format!("{area} (ERF {})", erf.id);
-                        // An unsuccessful portal save must not turn a lost edit
-                        // into an unchanged field on the next Ctrl+S.
-                        let key = (erf.id, path, area.clone());
-                        let original = unverified.entry(key.clone()).or_insert(local_before);
-                        let result = s.client.publish(erf, &area, &archive, original.as_deref());
-                        if result.is_ok() {
-                            unverified.remove(&key);
-                        }
-                        result.map(|m| format!("{label}: {m}")).map_err(|e| format!("{label}: {e}"))
-                    })(
-                    )),
+                    Job::Save { area, archive, path, local_before, saved_login } => {
+                        let result = (|| {
+                            let s = session
+                                .as_ref()
+                                .ok_or_else(|| format!("{area}: Upload skipped. {SIGN_IN}"))?;
+                            let erf = destination(&s.erfs, &area)
+                                .map_err(|e| format!("{area}: Upload skipped. {e}."))?;
+                            let id = erf.id;
+                            let label = format!("{area} (ERF {id})");
+                            // Keep the original local baseline across retries.
+                            let key = (id, path, area.clone());
+                            let original = unverified.entry(key.clone()).or_insert(local_before);
+                            let mut result = s.client.publish(erf, &area, &archive, original);
+                            // This exact error comes from the authenticated ERF list
+                            // before the upload POST, so the save can be retried once.
+                            if result.as_ref().is_err_and(|error| error == SESSION_EXPIRED) {
+                                let account = s.name.clone();
+                                session = None;
+                                let signed_in = renew_session(saved_login, &account, &authenticate)
+                                    .map_err(|e| format!("{label}: {SESSION_EXPIRED}. {e}"))?;
+                                session = Some(signed_in);
+                                let s = session.as_ref().unwrap();
+                                let erf = destination(&s.erfs, &area).map_err(|e| {
+                                    format!("{label}: Upload skipped after sign-in. {e}.")
+                                })?;
+                                if erf.id != id {
+                                    return Err(format!(
+                                        "{label}: Upload skipped after sign-in. The matching ERF changed."
+                                    ));
+                                }
+                                result = s.client.publish(erf, &area, &archive, original);
+                                if result.as_ref().is_err_and(|error| error == SESSION_EXPIRED) {
+                                    session = None;
+                                    result = Err(format!("{SESSION_EXPIRED}. {SIGN_IN}"));
+                                }
+                                result = result.map(|message| {
+                                    format!(
+                                        "Signed in again with the saved Sinfar login. {message}"
+                                    )
+                                });
+                            }
+                            if result.is_ok() {
+                                unverified.remove(&key);
+                            }
+                            result
+                                .map(|m| format!("{label}: {m}"))
+                                .map_err(|e| format!("{label}: {e}"))
+                        })();
+                        let session = session.as_ref().map(|s| (s.name.clone(), s.erfs.clone()));
+                        Reply::Save { result, session }
+                    }
                 };
                 if tx.send(reply).is_err() {
                     break;
@@ -142,8 +216,8 @@ pub(super) struct Portal {
     worker: Option<Worker>,
     pending: usize,
     signing_in: bool,
-    /// Consumed by the first save that needs it, or by an explicit sign-out.
-    saved_login_on_save: Option<ReadSavedLogin>,
+    /// Allows the initial save and expired sessions to use the saved login until sign-out.
+    saved_login_on_save: Option<SavedLogin>,
     account: Option<String>,
     name: String,
     password: Zeroizing<String>,
@@ -155,7 +229,7 @@ pub(super) struct Portal {
 }
 impl Portal {
     pub(super) fn use_saved_login_on_save(&mut self) {
-        self.saved_login_on_save = Some(|| credentials::SINFAR.read());
+        self.saved_login_on_save = Some(SavedLogin::new(|| credentials::SINFAR.read()));
     }
 
     fn queue(&mut self, job: Job) -> Result<(), String> {
@@ -232,7 +306,15 @@ impl Portal {
                     self.erfs.clear();
                     Ok("Signed out of Sinfar".into())
                 }
-                Reply::Message(result) => result,
+                Reply::Save { result, session } => {
+                    let (account, erfs) = session.map_or_else(
+                        || (None, Vec::new()),
+                        |(account, erfs)| (Some(account), erfs),
+                    );
+                    self.account = account;
+                    self.erfs = erfs;
+                    result
+                }
             };
             match result {
                 Ok(s) => {
@@ -367,7 +449,7 @@ impl Portal {
         module: &Module,
         area: ResRef,
         mode: SinfarSaveMode,
-        local_before: Option<Vec<u8>>,
+        local_before: AreaSnapshot,
     ) -> Result<String, String> {
         let name = area.to_lowercase().to_string();
         if mode == SinfarSaveMode::Off {
@@ -388,7 +470,8 @@ impl Portal {
         let automatic = self.sign_in_for_save().map_err(|e| format!("{saved} {e}"))?;
         // The worker routes the saved bytes using the account active after
         // earlier jobs, including any sign-in still in progress.
-        self.queue(Job::Save { area: name, archive, path, local_before })
+        let saved_login = self.saved_login_on_save.as_ref().map(|saved| saved.read);
+        self.queue(Job::Save { area: name, archive, path, local_before, saved_login })
             .map_err(|e| format!("{saved} {e}"))?;
         let next = if automatic {
             "Signing in with the saved Sinfar login, then uploading if the prefix is writable."
@@ -402,10 +485,12 @@ impl Portal {
         if self.account.is_some() || self.signing_in {
             return Ok(false);
         }
-        let read = self.saved_login_on_save.take().ok_or_else(|| SIGN_IN.to_owned())?;
-        let login = read()
-            .map_err(|e| format!("Could not read the saved Sinfar login: {e}. {SIGN_IN}"))?
-            .ok_or_else(|| SIGN_IN.to_owned())?;
+        let saved = self.saved_login_on_save.as_mut().ok_or(SIGN_IN)?;
+        if saved.tried_initial {
+            return Err(SIGN_IN.to_owned());
+        }
+        saved.tried_initial = true;
+        let login = read_login(saved.read)?;
         self.queue(Job::Login { login, remember: false })?;
         Ok(true)
     }
@@ -451,13 +536,14 @@ pub(super) fn save_with_test_login(origin: &str, archive: &[u8]) -> Result<Strin
     }
     let origin = origin.to_owned();
     let mut portal = Portal {
-        saved_login_on_save: Some(dummy_saved_login),
+        saved_login_on_save: Some(SavedLogin::new(dummy_saved_login)),
         worker: Some(Worker::with_login(move |user, password| {
             Session::login_at(&origin, user, password)
         })),
         ..Portal::default()
     };
-    let queued = portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None)?;
+    let queued =
+        portal.saved(&module, area, SinfarSaveMode::UploadAndReload, AreaSnapshot::default())?;
     assert!(queued.contains("Signing in with the saved Sinfar login"));
     assert_eq!(
         std::fs::read(path.with_added_extension("sinfar").join("atcg.erf")).unwrap(),
@@ -471,8 +557,15 @@ pub(super) fn save_with_test_login(origin: &str, archive: &[u8]) -> Result<Strin
     let (name, erfs) = session?;
     assert_eq!(name, "Builder");
     assert_eq!(destination(&erfs, "atcg_stellarnurs").unwrap().id, 1059);
-    let Reply::Message(report) = receive() else { panic!("expected the original save to upload") };
-    report
+    let Reply::Save { result, session } = receive() else {
+        panic!("expected the original save to upload")
+    };
+    if result.is_ok() {
+        assert_eq!(session.map(|(name, _)| name).as_deref(), Some("Builder"));
+    } else {
+        assert!(session.is_none());
+    }
+    result
 }
 
 #[cfg(test)]
@@ -480,10 +573,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sinfar_renewal_never_authenticates_with_another_accounts_saved_login() {
+        let no_login = |_: &str, _: &str| panic!("must not authenticate");
+        assert!(
+            renew_session(Some(dummy_saved_login), "Different", &no_login)
+                .err()
+                .unwrap()
+                .contains("different Sinfar account")
+        );
+        assert_eq!(renew_session(None, "Builder", &no_login).err().as_deref(), Some(SIGN_IN));
+    }
+
+    #[test]
     fn sinfar_saved_login_is_queued_once_and_sign_out_disables_it() {
         let (jobs, queued) = mpsc::channel();
         let mut portal = Portal {
-            saved_login_on_save: Some(dummy_saved_login),
+            saved_login_on_save: Some(SavedLogin::new(dummy_saved_login)),
             worker: Some(Worker { jobs, replies: mpsc::channel().1 }),
             ..Portal::default()
         };
@@ -495,7 +600,7 @@ mod tests {
         assert_eq!(portal.sign_in_for_save().unwrap_err(), SIGN_IN);
         assert!(queued.try_recv().is_err());
 
-        portal.saved_login_on_save = Some(dummy_saved_login);
+        portal.saved_login_on_save = Some(SavedLogin::new(dummy_saved_login));
         portal.account = Some("Builder".into());
         portal.queue(Job::Logout).unwrap();
         assert!(matches!(queued.try_recv(), Ok(Job::Logout)));
@@ -525,8 +630,9 @@ mod tests {
                 module.set(ResKey::new(area, ty), gff.to_bytes().unwrap());
             }
             if revision == 0 {
-                let message =
-                    portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None).unwrap_err();
+                let message = portal
+                    .saved(&module, area, SinfarSaveMode::UploadAndReload, AreaSnapshot::default())
+                    .unwrap_err();
                 assert!(
                     message.contains("Sign in")
                         && message.contains(path.display().to_string().as_str())
@@ -538,7 +644,9 @@ mod tests {
                 if portal.worker.is_none() {
                     portal.worker = Some(Worker { jobs: jobs.clone(), replies: mpsc::channel().1 });
                 }
-                portal.saved(&module, area, SinfarSaveMode::UploadAndReload, None).unwrap();
+                portal
+                    .saved(&module, area, SinfarSaveMode::UploadAndReload, AreaSnapshot::default())
+                    .unwrap();
                 expected.push((name, area_erf(&module, area).unwrap()));
             }
             let bytes = std::fs::read(&path).unwrap();
@@ -563,7 +671,9 @@ mod tests {
         let path = module_path.with_added_extension("sinfar").join("atcg.erf");
         let area = ResRef::from_str("atcg_stellarnurs").unwrap();
         let mut portal = Portal {
-            saved_login_on_save: Some(|| panic!("local export must not read saved credentials")),
+            saved_login_on_save: Some(SavedLogin::new(|| {
+                panic!("local export must not read saved credentials")
+            })),
             ..Portal::default()
         };
         for tag in [b"first".as_slice(), b"second".as_slice()] {
@@ -572,7 +682,9 @@ mod tests {
                 gff.root.set("Tag", mg_gff::Value::String(tag.to_vec()));
                 module.set(ResKey::new(area, ty), gff.to_bytes().unwrap());
             }
-            let message = portal.saved(&module, area, SinfarSaveMode::LocalErf, None).unwrap();
+            let message = portal
+                .saved(&module, area, SinfarSaveMode::LocalErf, AreaSnapshot::default())
+                .unwrap();
             assert!(message.contains("Ready for manual upload"));
             assert_eq!(std::fs::read(&path).unwrap(), area_erf(&module, area).unwrap());
         }

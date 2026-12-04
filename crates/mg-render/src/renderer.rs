@@ -537,10 +537,10 @@ fn split_adjustment(name: &str) -> (&str, Option<[i8; 4]>) {
     (name, None)
 }
 
-/// Apply Sinfar's signed offsets to the encoded color channels, with
-/// saturation. Each stored mip is adjusted before sampling and lighting.
+/// Each signed Sinfar XDATA step changes the texture channel by two levels,
+/// as in NeverBlender. Adjust each mip before sampling and lighting.
 fn adjust_picture(t: &mut mg_image::Texture, offsets: [i8; 4]) {
-    let shifts = offsets.map(i16::from);
+    let shifts = offsets.map(|value| i16::from(value) * 2);
     for level in 0..t.mips.len() {
         let (width, height) = t.level_dims(level);
         let mip = &mut t.mips[level];
@@ -5941,9 +5941,22 @@ mod tests {
         adjust_picture(&mut picture, rgba);
         assert!(picture.has_alpha);
         assert_eq!(picture.alpha_mean, None);
-        let expected = [0, 255, 85, 191];
+        let expected = [0, 255, 90, 127];
         assert_eq!(picture.mips, [expected.repeat(4), expected.to_vec()]);
         assert_eq!(original.mips, [color.repeat(4), color.to_vec()]);
+
+        let mut square = mg_image::Texture {
+            width: 1,
+            height: 1,
+            format: mg_image::Format::Rgba8,
+            mips: vec![vec![96, 116, 144, 255]],
+            has_alpha: false,
+            alpha_mean: Some(1.0),
+        };
+        adjust_picture(&mut square, [-50, -50, -50, 0]);
+        assert_eq!(square.mips, [vec![0, 16, 44, 255]]);
+        assert!(!square.has_alpha);
+        assert_eq!(square.alpha_mean, Some(1.0));
     }
 
     #[test]

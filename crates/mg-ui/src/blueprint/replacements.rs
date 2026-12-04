@@ -369,10 +369,45 @@ fn xdata_command(
     Ok((!edits.is_empty()).then(|| mg_edit::Command::new(what, edits)))
 }
 
-fn xdata_adjustments(f: &mut Form<'_>, ui: &mut Ui, data: &mg_preview::sinfar::XData) {
+fn xdata_wheel(
+    ui: &Ui,
+    response: &egui::Response,
+    current: f64,
+    field: mg_preview::sinfar::Adjustment,
+    step: f64,
+) -> Option<f64> {
+    if response.dragged() {
+        return None;
+    }
+    let direction = crate::widgets::wheel_direction(ui, response)?;
+    let range = field.range();
+    let value = (current + direction * step).clamp(*range.start(), *range.end());
+    (value != current).then_some(value)
+}
+
+fn xdata_number(
+    ui: &mut Ui,
+    label: &str,
+    field: mg_preview::sinfar::Adjustment,
+    current: f64,
+    step: f64,
+    decimals: usize,
+) -> Option<f64> {
+    let label = ui.label(label);
+    let (typed, _, response) = crate::widgets::drag_number_shown(ui, current, |d| {
+        d.range(field.range()).speed(step).max_decimals(decimals)
+    });
+    let response = response.labelled_by(label.id).union(label);
+    xdata_wheel(ui, &response, typed.unwrap_or(current), field, step).or(typed)
+}
+
+fn xdata_controls(
+    ui: &mut Ui,
+    data: &mg_preview::sinfar::XData,
+) -> Vec<(mg_preview::sinfar::Adjustment, f64)> {
     use mg_preview::sinfar::Adjustment::{self, *};
     type Section<'a> = (&'a str, &'a [(&'a str, Adjustment)], f64, usize);
-    let sections: [Section<'_>; 4] = [
+    let sections: [Section<'_>; 3] = [
         ("Scaling", &[("Scale factor", Scale)], 0.01, 3),
         (
             "Position offset",
@@ -390,12 +425,6 @@ fn xdata_adjustments(f: &mut Form<'_>, ui: &mut Ui, data: &mg_preview::sinfar::X
             0.5,
             3,
         ),
-        (
-            "RGBA adjustment",
-            &[("Red", Red), ("Green", Green), ("Blue", Blue), ("Alpha", Alpha)],
-            1.0,
-            0,
-        ),
     ];
     let mut edits = Vec::new();
     for (heading, fields, speed, decimals) in sections {
@@ -403,19 +432,61 @@ fn xdata_adjustments(f: &mut Form<'_>, ui: &mut Ui, data: &mg_preview::sinfar::X
         ui.horizontal_wrapped(|ui| {
             for &(label, field) in fields {
                 ui.push_id(label, |ui| {
-                    let label = ui.label(label);
-                    let (value, _, response) =
-                        crate::widgets::drag_number_shown(ui, data.adjustment(field), |d| {
-                            d.range(field.range()).speed(speed).max_decimals(decimals)
-                        });
-                    response.labelled_by(label.id);
-                    if let Some(value) = value {
+                    if let Some(value) =
+                        xdata_number(ui, label, field, data.adjustment(field), speed, decimals)
+                    {
                         edits.push((field, value));
                     }
                 });
             }
         });
     }
+    ui.strong("RGBA adjustment");
+    for (name, field) in [("Red", Red), ("Green", Green), ("Blue", Blue)] {
+        ui.push_id(field as usize, |ui| {
+            ui.horizontal(|ui| {
+                let label =
+                    ui.add_sized([40.0, ui.spacing().interact_size.y], egui::Label::new(name));
+                let number = 48.0 + ui.spacing().item_spacing.x;
+                ui.spacing_mut().slider_width =
+                    ui.spacing().slider_width.min(ui.available_width() - number).max(32.0);
+                let current = data.adjustment(field) as i32;
+                let range = field.range();
+                let held = ui.next_auto_id().with("xdata-slider-held");
+                let mut value = ui.data(|d| d.get_temp(held)).unwrap_or(current);
+                let response = mg_uikit::slider(
+                    ui,
+                    egui::Slider::new(&mut value, *range.start() as i32..=*range.end() as i32),
+                )
+                .labelled_by(label.id)
+                .union(label);
+                if response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(held, value));
+                } else {
+                    ui.data_mut(|d| d.remove::<i32>(held));
+                }
+                let typed = (response.drag_stopped()
+                    || (response.changed() && !response.dragged()))
+                .then_some(f64::from(value));
+                let value =
+                    xdata_wheel(ui, &response, typed.unwrap_or(f64::from(current)), field, 1.0)
+                        .or(typed);
+                if let Some(value) = value.filter(|v| *v != f64::from(current)) {
+                    edits.push((field, value));
+                }
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        if let Some(value) = xdata_number(ui, "Alpha", Alpha, data.adjustment(Alpha), 1.0, 0) {
+            edits.push((Alpha, value));
+        }
+    });
+    edits
+}
+
+fn xdata_adjustments(f: &mut Form<'_>, ui: &mut Ui, data: &mg_preview::sinfar::XData) {
+    let edits = xdata_controls(ui, data);
     if edits.is_empty() {
         return;
     }
@@ -1615,5 +1686,70 @@ mod tests {
             assert_eq!(filters.shows(t.kind("po_hezrou_h").unwrap()), portraits);
             assert_eq!(filters.shows(t.kind("is_fireball").unwrap()), interface);
         }
+    }
+}
+
+#[cfg(test)]
+mod xdata_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use mg_preview::sinfar::{Adjustment::*, XData};
+
+    #[test]
+    fn sinfar_xdata_rgb_sliders_and_hovered_wheel_steps() {
+        let mut h = Harness::builder().with_size(egui::vec2(500.0, 480.0)).build_ui_state(
+            |ui, data: &mut XData| {
+                for (field, value) in xdata_controls(ui, data) {
+                    data.set_adjustment(field, value).unwrap();
+                }
+                ui.label("Outside controls");
+            },
+            XData::default(),
+        );
+        let sliders = h.query_all_by_role(egui::accesskit::Role::Slider).count();
+        assert_eq!(sliders, 3);
+
+        for (name, field, step) in [
+            ("Red", Red, 1.0),
+            ("Green", Green, 1.0),
+            ("Blue", Blue, 1.0),
+            ("Alpha", Alpha, 1.0),
+            ("Scale factor", Scale, 0.01),
+            ("X offset", PositionX, 0.05),
+            ("Y offset", PositionY, 0.05),
+            ("Z offset", PositionZ, 0.05),
+            ("X rotation", OrientationX, 0.5),
+            ("Y rotation", OrientationY, 0.5),
+            ("Z rotation", OrientationZ, 0.5),
+        ] {
+            let at = h.query_all_by_label(name).next().unwrap().rect().center();
+            h.hover_at(at);
+            h.run();
+            let start = h.state().adjustment(field);
+            for (direction, expected) in [(1.0, start + step), (-1.0, start)] {
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, direction),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run();
+                assert!((h.state().adjustment(field) - expected).abs() < 1e-5, "{name}");
+            }
+        }
+        let outside = h.get_by_label("Outside controls").rect().center();
+        h.hover_at(outside);
+        h.run();
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.ctx.input(|i| i.smooth_scroll_delta.y) > 0.0, "outside wheel stays available");
+        assert_eq!(h.state().adjustment(Alpha), 0.0);
     }
 }

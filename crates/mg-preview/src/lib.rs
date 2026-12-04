@@ -97,7 +97,7 @@ pub struct Part {
     pub scale: f32,
     /// Textures to use instead of the model's (lower case, from → to).
     pub textures: BTreeMap<String, String>,
-    /// Signed per-channel changes to diffuse texture pixels (Sinfar XDATA).
+    /// Signed per-channel Sinfar XDATA steps applied to diffuse textures.
     pub rgba_adjustment: [i8; 4],
     /// PLT colours by layer: skin, hair, metal 1 and 2, cloth 1 and 2,
     /// leather 1 and 2, tattoo 1 and 2.

@@ -203,7 +203,7 @@ impl XData {
         (matrix != Mat4::IDENTITY).then_some(matrix)
     }
 
-    /// The signed R, G, B and alpha offsets, in texture byte units.
+    /// The four signed XDATA components. Rendering applies two texture levels per step.
     pub(crate) fn preview_rgba(&self) -> [i8; 4] {
         let rgba = self.rgba.unwrap_or_default();
         std::array::from_fn(|i| rgba[i].unwrap_or(0) as i8)
@@ -366,6 +366,15 @@ mod tests {
         data.set_adjustment(Adjustment::Red, -2.0).unwrap();
         data.set_adjustment(Adjustment::PositionZ, 0.25).unwrap();
         assert_eq!(data.encode().unwrap().as_deref(), Some("A1080734120000803E8101FE2C"));
+    }
+
+    #[test]
+    fn sinfar_square_keeps_rgb_steps_and_its_replacement_texture() {
+        let wire = "801807CECECEBCCFA413D22417249B419B0F0B244418918E021D00";
+        let data = XData::decode(wire.as_bytes()).unwrap();
+        assert_eq!(data.preview_rgba(), [-50, -50, -50, 0]);
+        assert_eq!(data.textures.get("p_tls_xd_1by1").map(String::as_str), Some("plc_eyerock3"));
+        assert_eq!(data.encode().unwrap().as_deref(), Some(wire));
     }
 
     #[test]

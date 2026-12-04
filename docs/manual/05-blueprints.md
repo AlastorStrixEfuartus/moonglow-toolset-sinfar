@@ -791,8 +791,10 @@ Shared parts:
     local. Placeables that already have that local open with this mode selected.
     Expand **XDATA adjustments** to edit the uniform scale, XYZ position
     offsets, XYZ orientation in degrees, and signed red, green, blue and
-    alpha adjustments (−128 to 127). The neutral scale is 1 and the other
-    controls are neutral at 0. The controls edit the placeable's XDATA string
+    alpha adjustments (−128 to 127). Red, green and blue have sliders and
+    editable numbers. Scroll over an adjustment to raise or lower its value.
+    The neutral scale is 1 and the other controls are neutral at 0.
+    The controls edit the placeable's XDATA string
     on a blueprint or placed instance. Expand **XDATA string** to inspect
     the encoded value. The model preview and the area view show the XDATA
     transform and the RGBA adjustments on the model's diffuse textures.

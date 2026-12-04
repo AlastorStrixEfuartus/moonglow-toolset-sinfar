@@ -5626,12 +5626,9 @@ fn closed_as_cancel_id(layer: egui::LayerId) -> egui::Id {
     egui::Id::unique(("mg-dialog-closed-as-cancel", layer))
 }
 
-/// The mouse wheel over a closed choice list `r` (a body or armor part's):
-/// down chooses the row after `current` among `rows`, up the one before,
-/// without opening it; the wheel is the list's then, not the page's (which
-/// does not scroll under it). The row chosen so.
-pub(crate) fn wheel_pick(ui: &Ui, r: &egui::Response, rows: &[i64], current: i64) -> Option<i64> {
-    if !r.hovered() || rows.is_empty() || egui::Popup::is_id_open(ui.ctx(), r.id.with("popup")) {
+/// Take the vertical wheel over a control. Positive means one step up.
+pub(crate) fn wheel_direction(ui: &Ui, r: &egui::Response) -> Option<f64> {
+    if !r.hovered() {
         return None;
     }
     // (The wheel's turn this frame, as its events have it: a notch a step.)
@@ -5648,9 +5645,20 @@ pub(crate) fn wheel_pick(ui: &Ui, r: &egui::Response, rows: &[i64], current: i64
     }
     // (Taken: the page under the list doesn't scroll.)
     ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    Some(f64::from(scroll.signum()))
+}
+
+/// The mouse wheel over a closed choice list `r` (a body or armor part's):
+/// down chooses the row after `current` among `rows`, up the one before,
+/// without opening it; the wheel is the list's then, not the page's (which
+/// does not scroll under it). The row chosen so.
+pub(crate) fn wheel_pick(ui: &Ui, r: &egui::Response, rows: &[i64], current: i64) -> Option<i64> {
+    if !r.hovered() || rows.is_empty() || egui::Popup::is_id_open(ui.ctx(), r.id.with("popup")) {
+        return None;
+    }
+    let by = if wheel_direction(ui, r)? > 0.0 { -1 } else { 1 };
     let last = rows.len() as i64 - 1;
     let at = rows.iter().position(|&row| row == current).map(|a| a as i64);
-    let by = if scroll < 0.0 { 1 } else { -1 };
     let to = at.map_or(0, |a| (a + by).clamp(0, last));
     Some(rows[to as usize])
 }

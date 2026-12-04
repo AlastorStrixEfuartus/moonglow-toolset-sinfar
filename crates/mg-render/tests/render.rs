@@ -12141,7 +12141,7 @@ fn sinfar_rgba_is_rendered_after_replacement_and_kept_per_instance() {
     let mut assets = TestAssets::default();
     assets.solid("original", [240, 16, 16, 255]);
     assets.solid("replacement", [64, 96, 128, 255]);
-    assets.solid("expected", [112, 64, 144, 191]);
+    assets.solid("expected", [160, 32, 160, 127]);
     let camera = Camera {
         eye: Vec3::new(0.0, -6.0, 1.0),
         target: Vec3::Z,
