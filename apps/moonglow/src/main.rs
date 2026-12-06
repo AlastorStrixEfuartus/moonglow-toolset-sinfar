@@ -344,7 +344,7 @@ fn crash_reports() {
         };
         let report = format!(
             "Moonglow Toolset {} {what}.\n\n{info}\n\nPlugins enabled: {plugins}\n\nBacktrace:\n{}\n",
-            env!("CARGO_PKG_VERSION"),
+            mg_core::release::version(),
             std::backtrace::Backtrace::force_capture()
         );
         let name = match (checking, carried_on) {

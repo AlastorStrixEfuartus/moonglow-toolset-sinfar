@@ -10,8 +10,8 @@ exclude = ["vendor/winit", "vendor/egui_dock"]
 # the one line a release changes (packaging/README.md). The libraries
 # keep "0.0.0", so that a release rebuilds the programs alone; what they
 # say of the release they read from the program (mg_core::release).
-# Sinfar release sequence; based on upstream 5.19.0 plus later develop changes.
-version = "5.12.24"
+# Cargo requires SemVer; +s1 is displayed and published as .s1.
+version = "5.19.0+s1"
 edition = "2024"
 rust-version = "1.98"
 license = "GPL-3.0-only"

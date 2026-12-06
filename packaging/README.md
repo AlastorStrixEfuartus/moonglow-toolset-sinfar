@@ -70,6 +70,19 @@ until the project has a public home. The missing homepage in the
 AppStream metadata is also provisional (`appstreamcli validate` warns
 about it).
 
+## Sinfar version numbers
+
+Sinfar releases use the official Moonglow version with a numeric suffix:
+`5.19.0.s1`, then `5.19.0.s2`. Start again at `.s1` when the official
+base version changes. GitHub tags use `v5.19.0.s1`, and package names use
+the same version. Cargo requires SemVer, so its corresponding workspace
+version is `5.19.0+s1`; the app displays this as `5.19.0.s1`.
+
+Versions before this change cannot recognize `.sN` release tags. Migrate
+those installations manually to a version with the updated parser before
+expecting the updater to find `.sN` releases. Signed automatic installation
+also requires this fork's minisign public key as described below.
+
 ## Signing a release
 
 Moonglow installs an update only if all of these are true:

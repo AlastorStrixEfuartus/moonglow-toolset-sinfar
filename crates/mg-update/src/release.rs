@@ -211,6 +211,20 @@ mod tests {
     }
 
     #[test]
+    fn sinfar_tags_are_stable_and_select_the_latest_revision() {
+        let api = Api::default();
+        let latest =
+            parse_latest(&answer("v5.19.0.s2", false, false).to_string(), &api).unwrap().unwrap();
+        assert_eq!(latest.version.to_string(), "5.19.0.s2");
+        let list = Value::Array(vec![
+            answer("v5.19.0.s9", false, false),
+            answer("v5.19.0.s10", false, false),
+        ])
+        .to_string();
+        assert_eq!(parse_list(&list, &api).unwrap().unwrap().tag, "v5.19.0.s10");
+    }
+
+    #[test]
     fn the_list_gives_the_newest_pre_release_or_release_but_no_draft() {
         let api = Api::default();
         let list = |items: Vec<Value>| Value::Array(items).to_string();

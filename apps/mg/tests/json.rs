@@ -201,7 +201,7 @@ fn editing_and_plugin_commands_answer_in_json() {
     assert!(ok(&["haks", c])["haks"].as_array().unwrap().is_empty());
     let exported = ok(&["export", c, "pawn_w.utc", "-o", &at("pawn.erf")]);
     assert!(exported["resources"].as_array().unwrap().iter().any(|r| r == "pawn_w.utc"));
-    assert_eq!(exported["stamp"]["moonglow"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(exported["stamp"]["moonglow"], env!("CARGO_PKG_VERSION").replace("+s", ".s"));
     assert_eq!(exported["stamp"]["module"], "Neverwinter Chess");
     let compiled = ok(&["compile", c, "--uncompiled"]);
     assert_eq!(compiled["failed"], 0);

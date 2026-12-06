@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-static RELEASE: OnceLock<&'static str> = OnceLock::new();
+static RELEASE: OnceLock<String> = OnceLock::new();
 
 /// The libraries' own version, which a release does not change: the
 /// release where no program set one (a library's tests, Moonglow
@@ -19,16 +19,38 @@ pub const LIBRARIES: &str = env!("CARGO_PKG_VERSION");
 /// Sets the release, as a program starts: its own version,
 /// `env!("CARGO_PKG_VERSION")`. Only the first call counts.
 pub fn set(version: &'static str) {
-    let _ = RELEASE.set(version);
+    let _ = RELEASE.set(display_version(version));
+}
+
+/// Cargo uses build metadata for the Sinfar revision; users see it as `.sN`.
+fn display_version(version: &str) -> String {
+    match version.rsplit_once('+') {
+        Some((base, suffix))
+            if suffix
+                .strip_prefix('s')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            format!("{base}.{suffix}")
+        }
+        _ => version.to_owned(),
+    }
 }
 
 /// The release the program set, else [`LIBRARIES`].
 pub fn version() -> &'static str {
-    RELEASE.get().copied().unwrap_or(LIBRARIES)
+    RELEASE.get().map(String::as_str).unwrap_or(LIBRARIES)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sinfar_cargo_metadata_is_displayed_as_a_release_suffix() {
+        assert_eq!(super::display_version("5.19.0+s1"), "5.19.0.s1");
+        assert_eq!(super::display_version("5.19.0+s10"), "5.19.0.s10");
+        assert_eq!(super::display_version("5.19.0+build"), "5.19.0+build");
+        assert_eq!(super::display_version("5.19.0"), "5.19.0");
+    }
+
     #[test]
     fn the_first_release_set_is_the_one() {
         super::set("2.8.0");

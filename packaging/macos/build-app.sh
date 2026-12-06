@@ -10,6 +10,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+NUMERIC_VERSION=${VERSION%%+*}
+VERSION=$(printf "%s" "$VERSION" | sed 's/+s\([0-9][0-9]*\)$/\.s\1/')
 OUT=target/dist
 APP="$OUT/Moonglow Toolset.app"
 export MACOSX_DEPLOYMENT_TARGET=11.0
@@ -23,7 +25,7 @@ for b in moonglow mg; do
     lipo -create -output "$APP/Contents/MacOS/$b" \
         target/aarch64-apple-darwin/dist/$b target/x86_64-apple-darwin/dist/$b
 done
-sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+sed "s/@VERSION@/$NUMERIC_VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 cp packaging/icons/moonglow.icns "$APP/Contents/Resources/"
 cp LICENSE "$APP/Contents/Resources/"
 python3 packaging/third_party_licenses.py --target aarch64-apple-darwin \

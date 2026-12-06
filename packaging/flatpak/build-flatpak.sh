@@ -10,6 +10,7 @@ cd "$(dirname "$0")/../.."
 ID=io.github.moonglow_toolset.Moonglow
 ARCH=$(flatpak --default-arch)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+VERSION=$(printf "%s" "$VERSION" | sed 's/+s\([0-9][0-9]*\)$/\.s\1/')
 OUT=target/dist
 
 python3 packaging/flatpak/cargo_sources.py --extra-sources target/flatpak-crates \

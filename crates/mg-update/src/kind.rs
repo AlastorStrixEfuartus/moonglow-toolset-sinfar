@@ -309,6 +309,8 @@ mod tests {
         let zip = Kind::detect(&f);
         assert!(matches!(zip, Kind::WindowsZip { .. }));
         assert_eq!(zip.package(&v).unwrap(), "Moonglow-3.3.0-windows-x64.zip");
+        let sinfar = Version::parse("5.19.0.s2").unwrap();
+        assert_eq!(zip.package(&sinfar).unwrap(), "Moonglow-5.19.0.s2-windows-x64.zip");
         // Scoop installs the zip, and updates it.
         let scoop = facts("windows", r"C:\Users\me\scoop\apps\moonglow\current\moonglow.exe");
         assert_eq!(Kind::detect(&scoop), Kind::Managed(Installer::Scoop));

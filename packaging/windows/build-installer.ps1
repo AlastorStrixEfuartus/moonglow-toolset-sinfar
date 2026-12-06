@@ -8,6 +8,8 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..\..")
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$version = $version -replace '\+s([0-9]+)$', '.s$1'
+$numericVersion = $version -replace '\.s([0-9]+)$', '.$1'
 
 cargo build --profile dist --locked -p moonglow -p mg
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -30,5 +32,5 @@ Remove-Item -Recurse -Force $portable
 
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
 if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-& $iscc "/DVersion=$version" "/DSource=..\..\target\dist" packaging\windows\moonglow.iss
+& $iscc "/DVersion=$version" "/DNumericVersion=$numericVersion" "/DSource=..\..\target\dist" packaging\windows\moonglow.iss
 exit $LASTEXITCODE

@@ -349,7 +349,7 @@ impl Server {
                         "documentSymbolProvider": true,
                         "completionProvider": { "triggerCharacters": [] },
                     },
-                    "serverInfo": { "name": "mg lsp", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "mg lsp", "version": mg_core::release::version() },
                 })
             }
             "shutdown" => Value::Null,

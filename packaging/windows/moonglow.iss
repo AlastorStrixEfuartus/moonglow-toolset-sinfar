@@ -11,6 +11,9 @@
 #ifndef Version
   #define Version "0.0.0"
 #endif
+#ifndef NumericVersion
+  #define NumericVersion Version
+#endif
 #ifndef Source
   #define Source "..\..\target\dist"
 #endif
@@ -19,6 +22,7 @@
 AppId={{6C1F3A52-8E0B-4E59-9B7A-4D2C7E1A9F03}
 AppName=Moonglow Toolset
 AppVersion={#Version}
+VersionInfoVersion={#NumericVersion}
 AppVerName=Moonglow Toolset {#Version}
 AppPublisher=The Moonglow Toolset contributors
 DefaultDirName={autopf}\Moonglow Toolset
