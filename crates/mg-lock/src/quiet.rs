@@ -36,11 +36,15 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a run waits by default (`MOONGLOW_LOCK_WAIT` sets it).
-pub const WAIT: Duration = Duration::from_secs(30 * 60);
-/// How often a waiting run repeats that it waits.
-pub const SAY_EVERY: Duration = Duration::from_secs(5 * 60);
+pub use crate::common::{SAY_EVERY, WAIT, wait_limit};
+use crate::common::{holder_line, minutes, say, wait_for};
+use crate::file::FileLock;
+use crate::order::held_by_ancestors;
 const POLL: Duration = Duration::from_millis(100);
+/// How long an ordinary run past the gate waits for the lock: a quiet run
+/// just ending can have given back the gate and not yet the lock (the
+/// script's `flock -s -w 5`).
+const GRACE: Duration = Duration::from_secs(5);
 
 /// The folder of the machine's quiet lock, beside the GPU slots':
 /// `$XDG_STATE_HOME/moonglow/locks`, else `~/.local/state/moonglow/locks`
@@ -50,26 +54,16 @@ pub fn folder() -> Option<PathBuf> {
     crate::slots::folder().and_then(|gpu| gpu.parent().map(Path::to_path_buf))
 }
 
-/// How long to wait: `MOONGLOW_LOCK_WAIT` seconds (0 refuses at once), else
-/// [`WAIT`].
-pub fn wait_limit() -> Duration {
-    std::env::var("MOONGLOW_LOCK_WAIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(WAIT, Duration::from_secs)
-}
-
 /// Whether `MOONGLOW_LOCKS_HELD` (a comma list) names `quiet`: an ancestor
 /// of this process holds the quiet lock, shared or alone.
 pub fn held_by_ancestor() -> bool {
-    std::env::var("MOONGLOW_LOCKS_HELD").is_ok_and(|v| v.split(',').any(|l| l.trim() == "quiet"))
+    held_by_ancestors().iter().any(|l| l == "quiet")
 }
 
 /// Whether an ancestor holds the quiet lock alone: `MOONGLOW_LOCKS_HELD`
 /// names `quiet-alone` too.
 fn held_alone_by_ancestor() -> bool {
-    std::env::var("MOONGLOW_LOCKS_HELD")
-        .is_ok_and(|v| v.split(',').any(|l| l.trim() == "quiet-alone"))
+    held_by_ancestors().iter().any(|l| l == "quiet-alone")
 }
 
 /// What [`hold`] and `tools/locks.sh hold quiet` say, refusing, where an
@@ -81,9 +75,7 @@ pub const NOT_ALONE: &str = "an ancestor shares the quiet lock (MOONGLOW_LOCKS_H
 /// process or its ancestor): `MOONGLOW_LOCKS_HELD`'s with `quiet`, and with
 /// `quiet-alone` where this process holds it alone ([`hold`]).
 pub fn held_list() -> Vec<String> {
-    let mut held: Vec<String> = std::env::var("MOONGLOW_LOCKS_HELD")
-        .map(|v| v.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
-        .unwrap_or_default();
+    let mut held = held_by_ancestors();
     let alone = matches!(
         HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref(),
         Some(Held::Alone(_))
@@ -100,14 +92,6 @@ pub fn held_list() -> Vec<String> {
 /// ([`held_list`]).
 pub fn held_by_us(command: &mut Command) -> &mut Command {
     command.env("MOONGLOW_LOCKS_HELD", held_list().join(","))
-}
-
-fn minutes(d: Duration) -> String {
-    if d.is_zero() || d >= Duration::from_secs(60) {
-        format!("{} min", d.as_secs() / 60)
-    } else {
-        format!("{} s", d.as_secs())
-    }
 }
 
 /// The refusal an ordinary run gives when a quiet run keeps the machine
@@ -132,39 +116,12 @@ fn open(path: &Path) -> Result<File, String> {
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
-/// The quiet holder's line in `quiet.lock`, or "someone".
+/// Who keeps the machine quiet: the quiet holder's line in `quiet.lock`
+/// while that run holds the gate still, else the gate's holders' PIDs (a
+/// quiet run waiting for the lock has not written its line yet), or
+/// "someone".
 fn holder(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("quiet.lock"))
-        .ok()
-        .and_then(|t| t.lines().next().map(String::from))
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| "someone".into())
-}
-
-/// Tries `lock` until it takes or `wait` has passed since `start`; while it
-/// waits, `say` is given `line()` at once and every `every`.
-fn wait_for(
-    start: Instant,
-    wait: Duration,
-    every: Duration,
-    next: &mut Duration,
-    say: &mut dyn FnMut(&str),
-    line: &dyn Fn() -> String,
-    lock: &mut dyn FnMut() -> Result<bool, String>,
-) -> Result<bool, String> {
-    loop {
-        if lock()? {
-            return Ok(true);
-        }
-        if start.elapsed() >= wait {
-            return Ok(false);
-        }
-        if start.elapsed() >= *next {
-            *next = start.elapsed() + every;
-            say(&line());
-        }
-        std::thread::sleep(POLL);
-    }
+    crate::common::holder(&dir.join("quiet.lock"), &dir.join("quiet.gate"), "someone")
 }
 
 fn tried(r: Result<(), TryLockError>, path: &Path) -> Result<bool, String> {
@@ -177,14 +134,16 @@ fn tried(r: Result<(), TryLockError>, path: &Path) -> Result<bool, String> {
 
 /// Shares the quiet lock in `dir`, waiting up to `wait` while a quiet run
 /// holds or waits for it; while it waits, `say` is given the line that says
-/// so, at once and every `every`. The file is the share: kept open, it
-/// lasts. `Err` is the refusal, or why the files can't be used.
+/// so, at once and every `every`. The share lasts until it is dropped
+/// (unlocked then, not only closed: a child forked on another thread keeps
+/// a copy of the descriptor until its exec). `Err` is the refusal, or why
+/// the files can't be used.
 pub fn share_in(
     dir: &Path,
     wait: Duration,
     every: Duration,
     say: &mut dyn FnMut(&str),
-) -> Result<File, String> {
+) -> Result<FileLock, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     let (gate_path, lock_path) = (dir.join("quiet.gate"), dir.join("quiet.lock"));
     let (gate, lock) = (open(&gate_path)?, open(&lock_path)?);
@@ -199,14 +158,21 @@ pub fn share_in(
         if !tried(gate.try_lock_shared(), &gate_path)? {
             return Ok(false);
         }
-        // (Past the gate, no quiet run holds the lock: one would hold the
-        // gate too. Shared at once, then the gate given back.)
-        let took = tried(lock.try_lock_shared(), &lock_path);
+        // (Past the gate, a quiet run holds the lock only while it ends: it
+        // has given back the gate and not yet the lock. Shared within
+        // [`GRACE`], then the gate given back.)
+        let past = Instant::now();
+        let took = loop {
+            match tried(lock.try_lock_shared(), &lock_path) {
+                Ok(false) if past.elapsed() < GRACE => std::thread::sleep(POLL),
+                took => break took,
+            }
+        };
         let _ = gate.unlock();
         took
     };
-    match wait_for(start, wait, every, &mut next, say, &line, &mut both)? {
-        true => Ok(lock),
+    match wait_for(start, wait, POLL, every, &mut next, say, &line, &mut both)? {
+        true => Ok(FileLock::taken(lock)),
         false => Err(refusal_shared(wait)),
     }
 }
@@ -217,6 +183,14 @@ pub fn share_in(
 pub struct Quiet {
     gate: File,
     lock: File,
+}
+
+impl Quiet {
+    /// The gate's and the lock's open files (to keep them across an exec,
+    /// as `tools/locks.sh hold quiet` keeps its descriptors).
+    pub fn files(&self) -> [&File; 2] {
+        [&self.gate, &self.lock]
+    }
 }
 
 impl Drop for Quiet {
@@ -248,7 +222,7 @@ pub fn hold_in(
     let other = || {
         format!("waiting for a quiet run to end: held by {}; up to {}", holder(dir), minutes(wait))
     };
-    let took = wait_for(start, wait, every, &mut next, say, &other, &mut || {
+    let took = wait_for(start, wait, POLL, every, &mut next, say, &other, &mut || {
         tried(gate.try_lock(), &gate_path)
     })?;
     if !took {
@@ -266,7 +240,7 @@ pub fn hold_in(
         };
         format!("waiting for the machine to be quiet ({runs}); up to {}", minutes(wait))
     };
-    let took = wait_for(start, wait, every, &mut next, say, &busy, &mut || {
+    let took = wait_for(start, wait, POLL, every, &mut next, say, &busy, &mut || {
         tried(lock.try_lock(), &lock_path)
     })?;
     if !took {
@@ -279,31 +253,11 @@ pub fn hold_in(
     Ok(Quiet { gate, lock })
 }
 
-/// The holder's line: `PID 1234, started 09:12:05, <command>, in <cwd>`.
-fn holder_line() -> String {
-    let command: Vec<String> = std::env::args().collect();
-    let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-    let started = Command::new("date")
-        .arg("+%T")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-                % 86_400;
-            format!("{:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
-        });
-    format!("PID {}, started {started}, {}, in {cwd}", std::process::id(), command.join(" "))
-}
-
 /// What this process holds of the quiet lock, kept to its end.
 enum Held {
     /// Taken by an ancestor, or not to be had (no folder): nothing.
     Nothing,
-    Shared(#[allow(dead_code)] File),
+    Shared(#[allow(dead_code)] FileLock),
     Alone(#[allow(dead_code)] Quiet),
     /// Refused once: the later calls give the same refusal at once, not a
     /// wait each.
@@ -311,10 +265,6 @@ enum Held {
 }
 
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
-
-fn say(line: &str) {
-    let _ = io::stderr().write_all(format!("{line}\n").as_bytes());
-}
 
 /// Shares the quiet lock for the rest of this process (an ordinary heavy
 /// run), waiting up to `MOONGLOW_LOCK_WAIT` seconds (default 30 minutes)
@@ -336,9 +286,21 @@ pub fn share() {
     if held.is_some() {
         return;
     }
-    *held = Some(if held_by_ancestor() {
-        Held::Nothing
-    } else if let Some(dir) = folder() {
+    // (Held to the order of the machine's locks: not shared under an
+    // ancestor's later lock, a display or a GPU slot it took without it.)
+    match crate::order::check("quiet", 10, false, &crate::order::held_by_ancestors()) {
+        Err(why) => {
+            *held = Some(Held::Refused(why.clone()));
+            drop(held);
+            panic!("{why}");
+        }
+        Ok(crate::order::Taking::Held) => {
+            *held = Some(Held::Nothing);
+            return;
+        }
+        Ok(crate::order::Taking::Take) => {}
+    }
+    *held = Some(if let Some(dir) = folder() {
         match share_in(&dir, wait_limit(), SAY_EVERY, &mut |l| say(l)) {
             Ok(file) => Held::Shared(file),
             Err(why) if why.starts_with("the machine is") => {
@@ -388,6 +350,10 @@ pub fn hold() {
         *held = Some(Held::Nothing);
         return;
     }
+    if let Err(why) = crate::order::check("quiet", 10, true, &crate::order::held_by_ancestors()) {
+        drop(held);
+        panic!("{why}");
+    }
     let Some(dir) = folder() else {
         drop(held);
         panic!("no home folder for the quiet lock (XDG_STATE_HOME, HOME)");
@@ -410,6 +376,53 @@ mod tests {
     use super::{hold_in, refusal_alone, refusal_shared, share_in};
 
     const CHILD: &str = "MG_QUIET_TEST_CHILD";
+    const ORDER_CHILD: &str = "MG_QUIET_TEST_ORDER_CHILD";
+
+    /// The child's side of [`share_and_hold_keep_to_the_order`]: says
+    /// what `share` (or `hold`, as the variable says) came to.
+    #[test]
+    fn the_child_takes_quiet() {
+        let Some(how) = std::env::var_os(ORDER_CHILD) else { return };
+        let got =
+            std::panic::catch_unwind(|| if how == "hold" { super::hold() } else { super::share() });
+        let said = match got {
+            Ok(()) => "ok".to_string(),
+            Err(why) => (why.downcast_ref::<String>().cloned())
+                .or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        println!("QUIET {said}");
+    }
+
+    /// `share` (as `nwn_root` and the GPU hold call it) and `hold` keep to
+    /// the order: under an ancestor's display taken without the quiet lock
+    /// they refuse, naming the rule, and take nothing; under a test's child
+    /// told `quiet,gpu` (mg-testkit-gpu's `Hold::tell`) the share takes
+    /// nothing and goes on.
+    #[test]
+    fn share_and_hold_keep_to_the_order() {
+        let dir = scratch("order");
+        let took = |how: &str, held: &str| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "quiet::tests::the_child_takes_quiet", "--nocapture"])
+                .env(ORDER_CHILD, how)
+                .env("MOONGLOW_LOCKS_HELD", held)
+                .env("XDG_STATE_HOME", &dir)
+                .env("MOONGLOW_LOCK_WAIT", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines().find_map(|l| l.strip_prefix("QUIET ").map(String::from)).unwrap_or(text)
+        };
+        for how in ["share", "hold"] {
+            let said = took(how, "display");
+            assert!(said.starts_with("quiet comes before display"), "{how}: {said}");
+        }
+        assert!(!dir.join("moonglow").exists(), "nothing taken");
+        assert_eq!(took("share", "quiet,gpu"), "ok");
+        assert_eq!(took("share", ""), "ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mg-quiet-{name}-{}", std::process::id()));
@@ -431,7 +444,7 @@ mod tests {
         let (wait, every) = quick();
         let refused = hold_in(&dir, wait, every, &mut |l| said.push(l.to_string()));
         assert_eq!(refused.unwrap_err(), refusal_alone(wait));
-        assert!(said.len() >= 2, "said at first and again: {said:?}");
+        assert!(!said.is_empty(), "said at first: {said:?}");
         assert!(said[0].starts_with("waiting for the machine to be quiet ("), "{said:?}");
         #[cfg(target_os = "linux")]
         assert!(said[0].contains(&format!("PID {}", std::process::id())), "{said:?}");
@@ -445,8 +458,21 @@ mod tests {
         });
         assert_eq!(refused.unwrap_err(), "the machine is still busy after 0 min: nothing was run");
         assert!(said.is_empty(), "{said:?}");
+        // A waiting quiet run says it again while it waits (the shares given
+        // back once it has, not after a fixed time), and takes it then.
+        let (tell, told) = std::sync::mpsc::channel();
+        let waiter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                hold_in(&dir, Duration::from_secs(60), Duration::from_millis(100), &mut |l| {
+                    drop(tell.send(l.to_string()))
+                })
+            })
+        };
+        let said = crate::slots::tests::said_twice(&told);
+        assert!(said[1].starts_with("waiting for the machine to be quiet ("), "{said:?}");
         drop((a, b));
-        let q = hold_in(&dir, Duration::ZERO, Duration::from_secs(1), &mut |_| {}).unwrap();
+        let q = waiter.join().unwrap().expect("the quiet run, once the shares ended");
         // (On Windows a lock is mandatory: the line can't be read while held.)
         #[cfg(unix)]
         {
@@ -459,6 +485,26 @@ mod tests {
 
     /// A quiet run excludes ordinary runs and another quiet run, each told
     /// whose it is, and they take it once it ends.
+    /// Past the gate, an ordinary run waits up to [`super::GRACE`] for a
+    /// quiet run that has given back the gate and not yet the lock, even
+    /// with no wait of its own (as the script's `flock -s -w 5` does).
+    #[test]
+    fn past_the_gate_a_share_waits_for_a_quiet_run_ending() {
+        let dir = scratch("grace");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("quiet.lock")).unwrap();
+        lock.lock().unwrap();
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(lock);
+        });
+        let start = std::time::Instant::now();
+        let shared = share_in(&dir, Duration::ZERO, Duration::from_secs(1), &mut |_| {});
+        assert!(shared.is_ok(), "{shared:?}");
+        assert!(start.elapsed() >= Duration::from_millis(400), "{:?}", start.elapsed());
+        ending.join().unwrap();
+    }
+
     #[test]
     fn a_quiet_run_keeps_the_others_waiting() {
         let dir = scratch("alone");
@@ -603,6 +649,27 @@ mod tests {
             assert!(text.contains(super::NOT_ALONE), "{shared}: {text}");
         }
         drop(q);
+    }
+
+    /// A share given back while a child holds a copy of its descriptor (as
+    /// a child of another thread does between its fork and its exec) is
+    /// given back at once: a quiet run can take the machine. (Closed but
+    /// not unlocked, it stayed held while that child lived: CI's macOS
+    /// runner refused the quiet run after
+    /// `ordinary_runs_share_and_a_quiet_run_waits_for_them` dropped its
+    /// shares.)
+    #[cfg(unix)]
+    #[test]
+    fn a_share_is_given_back_while_a_child_holds_a_copy() {
+        let dir = scratch("copy");
+        let share = share_in(&dir, Duration::ZERO, Duration::from_secs(1), &mut |_| {}).unwrap();
+        let copy = share.file().try_clone().unwrap();
+        let mut child = Command::new("sleep").arg("30").stdin(copy).spawn().unwrap();
+        drop(share);
+        let q = hold_in(&dir, Duration::ZERO, Duration::from_secs(1), &mut |_| {});
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(q.is_ok(), "{q:?}");
     }
 
     #[test]

@@ -706,21 +706,10 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui, pane: egui::Rect) {
     let mut entered = false;
     if keys_are(ui.ctx(), Keys::Browser) && !ui.ctx().egui_wants_keyboard_input() && count > 0 {
         use egui::Key;
-        let steps = [
-            (Key::ArrowDown, 1),
-            (Key::ArrowUp, -1),
-            (Key::PageDown, 10),
-            (Key::PageUp, -10),
-            (Key::End, isize::MAX / 2),
-            (Key::Home, isize::MIN / 2),
-        ];
-        let pressed = ui.input_mut(|i| {
-            steps.into_iter().find(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k))
-        });
-        if let Some((_, by)) = pressed {
-            let last = count as isize - 1;
-            let at = browser.cursor.map_or(0, |at| (at as isize).saturating_add(by));
-            browser.cursor = Some(at.clamp(0, last) as usize);
+        // (A page: the rows in sight below the bar.)
+        let page = crate::list_keys::page_rows(ui.available_height(), mg_uikit::row_metrics(ui).1);
+        if let Some(by) = crate::list_keys::take_move(ui) {
+            browser.cursor = crate::list_keys::step(browser.cursor, count, by, page);
             browser.reveal = true;
         }
         entered = browser.cursor.is_some()
@@ -1463,7 +1452,7 @@ impl LongText {
                     let band = egui::Rangef::new(rect.top(), rect.top() + height);
                     if f.marked == Some(at) {
                         let whole = egui::Rect::from_x_y_ranges(sight, band);
-                        shapes.push(egui::Shape::rect_filled(whole, 0.0, tokens.current_line));
+                        shapes.push(egui::Shape::rect_filled(whole, 0.0, tokens.inset));
                         for edge in crate::script_view::hairlines(band, ctx.pixels_per_point()) {
                             let edge = egui::Rect::from_x_y_ranges(sight, edge);
                             shapes.push(egui::Shape::rect_filled(
@@ -1959,7 +1948,9 @@ fn find_keys(
     let ours = find.field_had || ctx.memory(|m| m.has_focus(field));
     // (Nor while a list drawn before the editor area has the keys: the
     // module tree's Ctrl+F is its Filter's.)
-    let free = !ctx.egui_wants_keyboard_input() && !crate::palette_view::a_list_has_the_keys(ctx);
+    let free = !ctx.egui_wants_keyboard_input()
+        && !crate::palette_view::a_list_has_the_keys(ctx)
+        && !crate::problems::takes_find(ctx);
     if !(ours || (here && free)) {
         return;
     }
@@ -2511,7 +2502,8 @@ pub(crate) fn resource_ui(app: &mut Moonglow, ui: &mut Ui, key: ResKey, layer: O
     }
     match &viewed.content {
         Content::Gff(g) => {
-            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[] };
+            let fields = app.ws.as_ref().map(|ws| &*ws.module.project_file.fields);
+            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[], fields };
             crate::ro_gff::ui(ui, g, names, ("resource", key, layer));
         }
         Content::Error(e) => {
@@ -2773,7 +2765,7 @@ pub(crate) fn two_da(
     use crate::table_view::{GridOf, TableDoc, grid_in, keys_in, view_header};
     let name = key.resref.to_string();
     let kinds = crate::table_view::kinds(app, &name);
-    let Moonglow { browser, .. } = app;
+    let Moonglow { browser, table_bookmarks, .. } = app;
     let t = l.table();
     let layered = l.copies.len() > 1;
     ui.horizontal(|ui| {
@@ -2819,7 +2811,11 @@ pub(crate) fn two_da(
         browser.evict_lru_table_view();
         browser.made_views += 1;
         let id = u32::MAX - browser.made_views;
-        let doc = TableDoc::read_only(id, key, t.clone());
+        let mut doc = TableDoc::read_only(id, key, t.clone());
+        // (Its bookmarks kept for the session by the view's copy, apart
+        // from an editor's of the table.)
+        let marks = format!("view:{key}|{}", layer.unwrap_or_default());
+        crate::table_view::take_bookmarks(table_bookmarks, &mut doc, marks);
         browser
             .table_views
             .insert(at.clone(), TableView { of, rows_from: None, doc, tab: None, last_used: used });
@@ -2836,15 +2832,16 @@ pub(crate) fn two_da(
     view.tab = Some(tab.clone());
     let id = view.doc.id;
     let has = crate::table_view::grid_has_keys(app, ui.ctx(), id, tab);
-    let Moonglow { browser, game, settings, talk, talk_view, .. } = app;
+    let Moonglow { browser, game, settings, talk, talk_view, keymap, table_bookmarks, .. } = app;
     let view = browser.table_views.get_mut(&at).expect("made above");
     let doc = &mut view.doc;
     doc.strref_text = strrefs;
     view_header(ui, doc);
-    keys_in(doc, ui, true, has);
+    keys_in(doc, ui, true, has, keymap);
     let talk = talk.as_ref().filter(|_| !talk_view.outside);
     let of = GridOf { settings, table_name: &name, talk, game: game.as_deref(), has_keys: has };
     grid_in(ui, doc, of, &kinds, &[], Some(l));
+    crate::table_view::keep_bookmarks(table_bookmarks, doc);
     crate::table_view::focus_asked(app, ui.ctx(), id, tab);
 }
 

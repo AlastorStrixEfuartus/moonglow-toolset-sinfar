@@ -321,6 +321,9 @@ pub struct Object {
     pub spawn_points: Vec<(Vec3, f32)>,
     /// Locked in the area editor ([`LOCKED`]).
     pub locked: bool,
+    /// Its small height above the floor set by hand
+    /// ([`mg_rules::placement::LIFTED`]).
+    pub lifted: bool,
     /// Its outline's own color, red, green and blue (an encounter's:
     /// [`mg_rules::placement::OUTLINE_COLOR`]); `None`, its kind's.
     pub outline_color: Option<[u8; 3]>,
@@ -331,6 +334,34 @@ pub struct Object {
     /// object id), which what plays for it at run time follows
     /// ([`crate::Live`]). `None` as read from a file.
     pub key: Option<crate::ObjectKey>,
+    /// A door's or placeable's trap (`TrapFlag` 1); `None`, no trap.
+    pub trap: Option<Trap>,
+}
+
+/// A door's or placeable's trap, as its GIT struct has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trap {
+    /// `TrapType`: its row of traps.2da.
+    pub kind: u8,
+    /// `TrapDetectDC`.
+    pub detect_dc: u8,
+    /// `TrapDisarmDC`.
+    pub disarm_dc: u8,
+}
+
+impl Trap {
+    /// The trap of door or placeable `s` (`TrapFlag` not 0), else `None`
+    /// (and for every other kind).
+    pub fn read(kind: ObjectKind, s: &Struct) -> Option<Trap> {
+        let byte = |l: &str| s.integer(l).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+        (matches!(kind, ObjectKind::Door | ObjectKind::Placeable) && byte("TrapFlag") != 0).then(
+            || Trap {
+                kind: byte("TrapType"),
+                detect_dc: byte("TrapDetectDC"),
+                disarm_dc: byte("TrapDisarmDC"),
+            },
+        )
+    }
 }
 
 impl Object {
@@ -353,9 +384,11 @@ impl Object {
             conversation: None,
             spawn_points: Vec::new(),
             locked: false,
+            lifted: false,
             outline_color: None,
             state: 0,
             key: None,
+            trap: None,
         }
     }
 
@@ -426,9 +459,11 @@ impl Object {
             conversation: s.resref("Conversation").filter(|r| !r.is_empty()),
             spawn_points: points,
             locked: s.integer(LOCKED).is_some_and(|v| v != 0),
+            lifted: s.integer(mg_rules::placement::LIFTED).is_some_and(|v| v != 0),
             outline_color: mg_rules::placement::outline_color(s),
             state: mg_preview::saved_state(kind, s),
             key: None,
+            trap: Trap::read(kind, s),
         }
     }
 }

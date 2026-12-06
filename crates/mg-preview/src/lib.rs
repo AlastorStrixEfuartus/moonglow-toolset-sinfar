@@ -99,6 +99,10 @@ pub struct Part {
     pub textures: BTreeMap<String, String>,
     /// Signed per-channel Sinfar XDATA steps applied to diffuse textures.
     pub rgba_adjustment: [i8; 4],
+    /// The object's texture replacements (lower case, old → new:
+    /// [`replaced`]), drawn as the game draws them
+    /// (`mg_render::Instance::replaced`).
+    pub replaced: BTreeMap<String, String>,
     /// PLT colours by layer: skin, hair, metal 1 and 2, cloth 1 and 2,
     /// leather 1 and 2, tattoo 1 and 2.
     pub colors: Option<[u8; 10]>,
@@ -137,6 +141,7 @@ impl Part {
             scale: 1.0,
             textures: BTreeMap::new(),
             rgba_adjustment: [0; 4],
+            replaced: BTreeMap::new(),
             colors: None,
             env_map: None,
             env_map_default: false,
@@ -301,7 +306,10 @@ pub(crate) fn replaced_name<'a>(replace: &'a [(String, String)], asked: &'a str)
 /// `ReplaceObjectTexture` and `ReplaceObjectAnimation`, saved as
 /// `TextureReplace` and `AnimationReplace`) applied to its preview: each
 /// model's texture of an old name drawn with the new one, a PLT's too
-/// (drawn plainly, as the client draws a creature's head replaced), and
+/// (drawn plainly, as the client draws a creature's head replaced), as the
+/// game draws a replacement on a mesh with a material
+/// ([`Part::replaced`], `mg_render::Instance::replaced`: GitHub issue 59),
+/// and
 /// the idle animation replaced (the whole list kept in
 /// [`Preview::animation_replace`] for whatever else it plays). A
 /// creature's reach its body, not what it wears or holds ([`Part::item`]: in the client neither the field nor
@@ -334,9 +342,10 @@ pub fn replaced(game: &GameData, mut p: Preview, object: &Struct) -> Preview {
         .collect();
     for part in std::iter::once(&mut p.base).chain(p.parts.iter_mut().filter(|p| !p.item)) {
         for (old, new) in &textures {
-            // An empty new name restores the original.
-            if !new.is_empty() {
-                part.textures.entry(old.clone()).or_insert_with(|| new.clone());
+            // An empty new name restores the original. (A name the part
+            // already draws another way, as its own PLT, kept so.)
+            if !new.is_empty() && !part.textures.contains_key(old) {
+                part.replaced.entry(old.clone()).or_insert_with(|| new.clone());
             }
         }
     }
@@ -484,7 +493,7 @@ pub(crate) fn of_object_with(
             Shown::Alone { female } => item_on(game, object, female),
             Shown::Placed => item_placed(game, object),
         },
-        K::Placeable => placeable(game, object),
+        K::Placeable => object::placeable_with(game, object, remembered),
         K::Waypoint => waypoint(game, object),
         K::Store => store(game),
         K::Sound => sound(game, object),
@@ -611,6 +620,8 @@ pub struct Remembered {
     helmets: std::cell::RefCell<std::collections::HashMap<String, BTreeMap<String, String>>>,
     /// [`Lookup::bitmaps`]' answers.
     bitmaps: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>>,
+    /// [`placeable_light`]'s answer: the same for every lit placeable.
+    placeable_light: std::cell::OnceCell<PreviewLight>,
 }
 
 /// Resources the builders look up.
@@ -841,7 +852,7 @@ mod tests {
         // A PLT's fallback stays.
         p.base.textures.insert("restored".into(), "fallback".into());
         let p = replaced(&listed_game(&[("mg_new", ResType::TGA)]), p, &o);
-        assert_eq!(p.base.textures.get("plc_chest1").map(String::as_str), Some("mg_new"));
+        assert_eq!(p.base.replaced.get("plc_chest1").map(String::as_str), Some("mg_new"));
         assert_eq!(p.base.textures.get("restored").map(String::as_str), Some("fallback"));
         assert_eq!(p.idle.as_deref(), Some("mg_idle"));
         // The whole list kept, for what else it plays: the first of a name
@@ -893,7 +904,7 @@ mod tests {
         p.parts.push(Part::new("pmh0_head001"));
         p.parts.push(Part { item: true, ..Part::new("helm_001") });
         let p = replaced(&listed_game(&[("mgred", ResType::TGA)]), p, &o);
-        let new = |part: &Part, old: &str| part.textures.get(old).cloned();
+        let new = |part: &Part, old: &str| part.replaced.get(old).cloned();
         assert_eq!(new(&p.parts[0], "pmh0_head001").as_deref(), Some("mgred"), "the head");
         assert_eq!(new(&p.parts[1], "helm_001"), None, "the helmet");
     }
@@ -923,14 +934,14 @@ mod tests {
         o.set("TextureReplace", Value::Struct(t));
         let p = replaced(&game, Preview::model("plc_box"), &o);
         let got: Vec<_> =
-            news.iter().map(|n| p.base.textures.get(&format!("old_{n}")).cloned()).collect();
+            news.iter().map(|n| p.base.replaced.get(&format!("old_{n}")).cloned()).collect();
         let want = [Some("metal"), Some("skin"), Some("blue"), None, None];
         assert_eq!(got, want.map(|w| w.map(String::from)));
     }
 
     #[test]
     fn sinfar_static_placeable_uses_xdata_on_load() {
-        let game = listed_game(&[("s_bird", ResType::DDS)]);
+        let game = listed_game(&[("s_bird", ResType::DDS), ("other", ResType::DDS)]);
         let mut plc = Struct::new(0);
         plc.set("Static", Value::Byte(1));
         let mut local = Struct::new(0);
@@ -957,6 +968,28 @@ mod tests {
         assert!(matrix.transform_point3(Vec3::ZERO).abs_diff_eq(Vec3::new(2.0, -4.0, 1.0), 1e-5));
         assert!(matrix.transform_vector3(Vec3::Y).abs_diff_eq(2.0 * Vec3::Z, 1e-5));
         assert!(plc.get("TextureReplace").is_none());
+
+        // The two systems coexist: Sinfar takes precedence for the same
+        // bitmap while an unrelated EE replacement remains available.
+        let mut ee = Struct::new(0);
+        ee.set(
+            "TextureReplaceLi",
+            Value::List(vec![
+                pair("st_bar", "other", ("OldTexture", "NewTexture")),
+                pair("another", "other", ("OldTexture", "NewTexture")),
+            ]),
+        );
+        plc.set("TextureReplace", Value::Struct(ee));
+        let both = super::finished(
+            &game,
+            mg_rules::ObjectKind::Placeable,
+            Preview::model("plc_box"),
+            &plc,
+        );
+        assert_eq!(both.base.textures.get("st_bar").map(String::as_str), Some("s_bird"));
+        assert!(!both.base.replaced.contains_key("st_bar"));
+        assert_eq!(both.base.replaced.get("another").map(String::as_str), Some("other"));
+        assert_eq!(both.base.rgba_adjustment, [-32, 0, 64, -64]);
     }
 
     /// A game whose one hak lists these resources ([`Listed`]).

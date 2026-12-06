@@ -31,7 +31,7 @@ use mg_core::ResType;
 use mg_resman::ResKey;
 use mg_uikit::header::{EditorHeader, Item, Joined};
 use mg_uikit::popover::{PopAction, PopCheck, Popover};
-use mg_uikit::{Controls as _, Icon, KitButton, metrics};
+use mg_uikit::{Icon, KitButton, metrics};
 
 use super::{AreaView, Fade, copy_selection, held_menu, share_shown};
 use crate::{Action, Moonglow};
@@ -96,40 +96,77 @@ fn name_combo(ui: &Ui, response: &egui::Response, name: &str) {
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
 }
 
-/// The Snap grid's choices, by what they show.
-const GRIDS: [Option<u16>; 6] = [None, Some(25), Some(50), Some(100), Some(250), Some(500)];
-/// The Turn angle's choices.
-const ANGLES: [Option<u16>; 5] = [None, Some(5), Some(15), Some(45), Some(90)];
+/// The Snap grid's choices (centimeters), by what they show.
+const GRIDS: [u16; 6] = [25, 50, 100, 200, 250, 500];
+/// The Turn angle's choices (degrees), with Other.
+const ANGLES: [u16; 4] = [5, 15, 45, 90];
 
-fn grid_text(v: Option<u16>) -> String {
-    v.map_or("off".to_string(), |cm| format!("{} m", f32::from(cm) / 100.0))
+fn grid_text(cm: u16) -> String {
+    format!("{} m", f32::from(cm) / 100.0)
 }
 
-fn angle_text(v: Option<u16>) -> String {
-    v.map_or("free".to_string(), |a| format!("{a}°"))
+/// The Snap grids (centimeters) whose steps reach every line of the
+/// drawn grid with `squares` across a tile: those that divide its
+/// square's side (snapping rounds to multiples of the step from the
+/// area's corner, where the tiles' lines are multiples of 10 m).
+fn grids_on_lines(squares: u8) -> Vec<u16> {
+    let side = 1000 / u16::from(squares.max(1));
+    GRIDS.into_iter().filter(|g| side % g == 0).collect()
 }
 
-/// The Snap combo box (`value`: the grid, `text` whether it shows it).
-fn snap_combo(ui: &mut Ui, value: &Cell<Option<u16>>, width: f32, text: bool) {
-    let mut v = value.get();
+/// Snap grid's tooltip: what it is, and, with the grid subdivided
+/// (`squares` across a tile), which of its steps reach every line of it.
+fn snap_grid_tip(squares: u8) -> String {
+    if squares <= 1 {
+        return "Choose the grid that objects snap to".into();
+    }
+    let on: Vec<String> = grids_on_lines(squares).into_iter().map(grid_text).collect();
+    let list = match on.as_slice() {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    let side = squares_text(squares);
+    format!("Choose the grid that objects snap to: {list} reach every line of the {side} grid")
+}
+
+fn angle_text(degrees: u16) -> String {
+    format!("{degrees}°")
+}
+
+/// A snap's on and off button, `icon`, named `name` for tests and a
+/// screen reader, which also hears whether it is on.
+fn snap_toggle(ui: &mut Ui, on: &mut bool, icon: Icon, name: &str, tip: &str) {
+    let r = mg_uikit::icons::icon_toggle(ui, on, icon, tip);
+    ui.ctx().accesskit_node_builder(r.id, |node| node.set_label(name));
+}
+
+/// The Snap button and its combo box (`value`: the grid and whether it
+/// snaps, `text` whether the box shows the grid).
+fn snap_combo(ui: &mut Ui, value: &Cell<(u16, bool)>, width: f32, text: bool, squares: u8) {
+    let (mut v, mut on) = value.get();
     let shown = if text { grid_text(v) } else { String::new() };
     combo_row(ui);
-    lead_icon(ui, crate::icons::SNAP, "Snap");
+    let tip = "Snap moved and placed objects to the grid";
+    snap_toggle(ui, &mut on, crate::icons::SNAP, "Snap", tip);
     let r = crate::widgets::dropdown("snap-grid")
         .selected_text(shown)
         .width(width)
         .show(ui, &mut v, &GRIDS, |g| grid_text(*g))
-        .on_hover_text("Snap: moved and placed objects snap to this grid");
-    name_combo(ui, &r, "Snap");
-    value.set(v);
+        .on_hover_text(snap_grid_tip(squares));
+    name_combo(ui, &r, "Snap grid");
+    value.set((v, on));
 }
 
-/// The Turn combo box, with any other angle in whole degrees.
-fn turn_combo(ui: &mut Ui, value: &Cell<Option<u16>>, width: f32, text: bool) {
-    let mut v = value.get();
+/// The Turn button and its combo box, with any other angle in whole
+/// degrees.
+fn turn_combo(ui: &mut Ui, value: &Cell<(u16, bool)>, width: f32, text: bool) {
+    let (mut v, mut on) = value.get();
     let shown = if text { angle_text(v) } else { String::new() };
     combo_row(ui);
-    lead_icon(ui, crate::icons::TURN, "Turn");
+    let tip = "Snap turned objects to the angle";
+    snap_toggle(ui, &mut on, crate::icons::TURN, "Turn", tip);
     let r = crate::widgets::dropdown("snap-angle")
         .selected_text(shown)
         .width(width)
@@ -137,26 +174,24 @@ fn turn_combo(ui: &mut Ui, value: &Cell<Option<u16>>, width: f32, text: bool) {
             ui,
             &mut v,
             || ANGLES.to_vec(),
-            |ui, snap| {
+            |ui, angle| {
                 for a in ANGLES {
-                    ui.selectable_value(snap, a, angle_text(a));
+                    ui.selectable_value(angle, a, angle_text(a));
                 }
                 // Any other angle, in whole degrees.
                 ui.horizontal(|ui| {
                     ui.label("Other");
-                    let mut degrees = snap.unwrap_or(30);
+                    let mut degrees = *angle;
                     let field = egui::DragValue::new(&mut degrees).range(1..=180).suffix("°");
                     if ui.add(field).changed() {
-                        *snap = Some(degrees);
+                        *angle = degrees;
                     }
                 });
             },
         )
-        .on_hover_text(
-            "Turn: the angle turned objects snap to, and Q and E turn by (15° when free)",
-        );
-    name_combo(ui, &r, "Turn");
-    value.set(v);
+        .on_hover_text("Choose the angle that objects snap to and Q and E turn by");
+    name_combo(ui, &r, "Turn angle");
+    value.set((v, on));
 }
 
 /// The Fade Geometry combo box.
@@ -221,15 +256,28 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     let mut animated = !app.settings.still_objects;
     let mut grass = !app.settings.no_grass;
     let mut tile_border = app.settings.tile_border;
+    let mut sky = !app.settings.no_sky;
+    // (An area with no skybox: Sky changes nothing, and its tip says so.)
+    let has_sky = (view.model.as_ref().zip(app.game.as_deref()))
+        .is_some_and(|(m, g)| m.lighting.sky_model(g, view.night).is_some());
+    let sky_tip = if has_sky { SKY_TIP } else { NO_SKY_TIP };
     let shaders_were = app.game_shaders();
     let mut shaders = shaders_were;
     let mut overlays = !view.hide_overlays;
     let overlays_were = overlays;
-    let mut grid = view.grid;
+    let grid_was = view.grid;
+    let mut grid = grid_was;
+    let unfolded_grid = Cell::new(grid_was);
+    let squares = Cell::new(view.grid_squares);
+    let squares_now = view.grid_squares;
     let mut minimap = view.minimap;
+    let mut align_guides = view.align_guides;
+    let mut traps = view.traps;
     let walks_were = (view.walkmesh, view.object_walkmesh);
     let (mut ground_walk, mut object_walk) = walks_were;
     let unfolded_walks = Cell::new(walks_were);
+    let walk_choice_was = app.settings.walkmesh_choice.unwrap_or(GROUND_ALONE);
+    let walk_choice = Cell::new(walk_choice_was);
     // (A right click on the wide row's Shadows or Walkmesh opens its own
     // menu, not the header's.)
     let own_menu = Cell::new(false);
@@ -237,8 +285,9 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     let mut placed = !app.settings.no_placed_sounds;
     let mut ambient = app.settings.ambient_sound;
     let mut music = app.settings.ambient_music;
-    let snap = Cell::new(app.settings.snap_grid);
-    let turn = Cell::new(app.settings.snap_angle);
+    let snapping = app.settings.snapping;
+    let snap = Cell::new((snapping.grid, snapping.grid_on));
+    let turn = Cell::new((snapping.angle, snapping.angle_on));
     let mut together = app.settings.turn_together;
     let mut onto = app.settings.place_onto_objects;
     // (Paint's options take the left group while it is the tool in hand:
@@ -258,10 +307,10 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     // measures its own (the kit's text).
     // (As wide as what they show, the Main board's: measured in the frame
     // they are drawn in, so a value always gives the same row.)
-    let snap_width = combo_width(ui, &[grid_text(snap.get())]);
-    let turn_width = combo_width(ui, &[angle_text(turn.get())]);
+    let snap_width = combo_width(ui, &[grid_text(snap.get().0)]);
+    let turn_width = combo_width(ui, &[angle_text(turn.get().0)]);
     let compact_combo = combo_width(ui, &[String::new()]);
-    let lead = metrics::ICON + LEAD_GAP;
+    let lead = metrics::ICON_BUTTON + LEAD_GAP;
     let fade_width = combo_width(ui, &[fade.get().name().to_string()]);
     let day_night = [("Day", "Show the area by day"), ("Night", "Show the area at night")];
     let day_night_width = day_night
@@ -348,7 +397,7 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
         let (show_snap, show_turn) = (shown("Snap"), shown("Turn"));
         let placing = move |ui: &mut Ui| {
             if show_snap {
-                snap_combo(ui, snap, snap_width, true);
+                snap_combo(ui, snap, snap_width, true, squares_now);
                 ui.add_space(LEAD_GAP);
             }
             if show_turn {
@@ -369,22 +418,23 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     if shown("Snap") && !painting && !tiling {
         let value = &snap;
         let full = lead + snap_width;
-        let mut item =
-            Item::custom("Snap", full, move |ui| snap_combo(ui, value, snap_width, true))
-                .compact(lead + compact_combo, move |ui| {
-                    snap_combo(ui, value, compact_combo, false)
-                })
-                .more(full, move |ui| {
-                    ui.horizontal(|ui| snap_combo(ui, value, snap_width, true));
-                });
+        let mut item = Item::custom("Snap", full, move |ui| {
+            snap_combo(ui, value, snap_width, true, squares_now)
+        })
+        .compact(lead + compact_combo, move |ui| {
+            snap_combo(ui, value, compact_combo, false, squares_now)
+        })
+        .more(full, move |ui| {
+            ui.horizontal(|ui| snap_combo(ui, value, snap_width, true, squares_now));
+        });
         if !yields.value_text {
             // (Under 550 the value text goes whatever the room: its compact
             // form at its full width's step and the next.)
             item = Item::custom("Snap", lead + compact_combo, move |ui| {
-                snap_combo(ui, value, compact_combo, false)
+                snap_combo(ui, value, compact_combo, false, squares_now)
             })
             .more(full, move |ui| {
-                ui.horizontal(|ui| snap_combo(ui, value, snap_width, true));
+                ui.horizontal(|ui| snap_combo(ui, value, snap_width, true, squares_now));
             });
         }
         h = h.left(item);
@@ -521,6 +571,7 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
             &mut tile_border,
             TILE_BORDER_TIP,
         ),
+        ("Sky", "Sky", crate::icons::SKY, &mut sky, sky_tip),
         ("Shaders", "Shaders", crate::icons::SHADERS, &mut shaders, SHADERS_TIP),
     ];
     let mut first = true;
@@ -546,9 +597,16 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
         .switch(&mut overlays, SHOW_OVERLAYS);
     let mut overlay_rows = 0;
     if shown("Grid") {
-        let row =
-            PopCheck::new(&mut grid, "Grid").unfolded_icon(crate::icons::GRID).unfolded_words(true);
-        overlays_pop = overlays_pop.check(row.tip("Display grid"));
+        let grid_button =
+            KitButton::new(Some(crate::icons::GRID), "Grid").toggle(true).opens(false);
+        let grid_width = grid_button.width(ui);
+        let (unfolded, sq, own) = (&unfolded_grid, &squares, &own_menu);
+        overlays_pop = overlays_pop
+            .check(PopCheck::new(&mut grid, "Grid").tip("Display grid"))
+            .folded_only()
+            .custom(move |ui| subdivide_row(ui, sq, grid_was))
+            .folded_only()
+            .unfolded_only("Grid", grid_width, move |ui| grid_toggle(ui, unfolded, sq, own));
         overlay_rows += 1;
     }
     if shown("Minimap") {
@@ -556,11 +614,22 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
         overlays_pop = overlays_pop.check(row.unfolded_words(true).tip(MINIMAP_TIP));
         overlay_rows += 1;
     }
+    if shown("Alignment Guides") {
+        let row = PopCheck::new(&mut align_guides, "Alignment guides")
+            .unfolded_icon(crate::icons::ALIGN_GUIDES);
+        overlays_pop = overlays_pop.check(row.unfolded_words(true).tip(GUIDES_TIP));
+        overlay_rows += 1;
+    }
+    if shown("Traps") {
+        let row = PopCheck::new(&mut traps, "Traps").unfolded_icon(crate::icons::TRAPS);
+        overlays_pop = overlays_pop.check(row.unfolded_words(true).tip(TRAPS_TIP));
+        overlay_rows += 1;
+    }
     if shown("Walkmesh…") {
         let walk_button =
             KitButton::new(Some(crate::icons::WALKMESH), "Walkmesh").toggle(true).opens(false);
         let walk_width = walk_button.width(ui);
-        let (unfolded, own) = (&unfolded_walks, &own_menu);
+        let (unfolded, own, choice) = (&unfolded_walks, &own_menu, &walk_choice);
         overlays_pop = overlays_pop
             .separator()
             .folded_only()
@@ -569,7 +638,7 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
             .check(PopCheck::new(&mut object_walk, "Object walkmeshes").tip(OBJECTS_TIP))
             .folded_only()
             .unfolded_only("Walkmesh", walk_width, move |ui| {
-                walkmesh_toggle(ui, unfolded, own);
+                walkmesh_toggle(ui, unfolded, choice, own);
             });
         overlay_rows += 1;
     }
@@ -583,7 +652,7 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     // (While the switch is off, the item stays whatever its rows hidden:
     // it is the one way to turn the overlays back on.)
     if overlay_rows > 0 || !overlays_were {
-        let tip = "Grid, minimap, walkmeshes and sound ranges";
+        let tip = "Grid, minimap, alignment guides, walkmeshes and sound ranges";
         h = h.right(pop_item(form, Icon::Overlays, overlays_pop, tip));
     } else {
         drop(overlays_pop);
@@ -681,7 +750,13 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     let kinds = if kinds != kinds_were { kinds } else { unfolded_kinds.get() };
     (view.shadows, view.creature_shadows, view.light_shadows) =
         (kinds.sun, kinds.creatures, kinds.lights);
-    view.shadows_before = shadows_before.get();
+    // (Each kept setting written only where this view changed it: two
+    // views open with different choices would otherwise write theirs in
+    // turn every frame.)
+    if view.shadows_before != shadows_before.get() {
+        view.shadows_before = shadows_before.get();
+        app.settings.shadows_before = view.shadows_before;
+    }
     let s = &mut app.settings;
     if (kinds.sun, kinds.creatures, kinds.lights)
         != (!s.no_shadows, !s.no_creature_shadows, !s.no_light_shadows)
@@ -690,7 +765,10 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
             (!kinds.sun, !kinds.creatures, !kinds.lights);
     }
     s.shadow_quality = quality.get();
-    view.fog = fog;
+    if view.fog != fog {
+        view.fog = fog;
+        app.settings.area_fog = fog;
+    }
     app.settings.player_light = player_light;
     if view.fade != fade.get() {
         view.fade = fade.get();
@@ -700,6 +778,7 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     s.still_objects = !animated;
     s.no_grass = !grass;
     s.tile_border = tile_border;
+    s.no_sky = !sky;
     if shaders != shaders_were {
         app.set_game_shaders(shaders);
     }
@@ -707,16 +786,44 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
         view.hide_overlays = !overlays;
         app.settings.hide_overlays = !overlays;
     }
-    view.grid = grid;
+    let grid = if grid != grid_was { grid } else { unfolded_grid.get() };
+    if view.grid != grid {
+        view.grid = grid;
+        app.settings.no_area_grid = !grid;
+    }
+    if view.grid_squares != squares.get() {
+        view.grid_squares = squares.get();
+        app.settings.grid_squares = (view.grid_squares > 1).then_some(view.grid_squares);
+    }
     if view.minimap != minimap {
         view.minimap = minimap;
         app.settings.area_minimap = minimap;
+    }
+    if view.align_guides != align_guides {
+        view.align_guides = align_guides;
+        app.settings.no_alignment_guides = !align_guides;
+    }
+    if view.traps != traps {
+        view.traps = traps;
+        app.settings.area_traps = traps;
     }
     (view.walkmesh, view.object_walkmesh) = if (ground_walk, object_walk) != walks_were {
         (ground_walk, object_walk)
     } else {
         unfolded_walks.get()
     };
+    let walks = (view.walkmesh, view.object_walkmesh);
+    if walks != walks_were {
+        (app.settings.area_ground_walkmesh, app.settings.area_object_walkmesh) = walks;
+    }
+    // (Whatever the checks left on is what the toggle brings back; its own
+    // click, hiding all, kept what was shown.)
+    if walks != walks_were && walks != (false, false) {
+        walk_choice.set([walks.0, walks.1]);
+    }
+    if walk_choice.get() != walk_choice_was {
+        app.settings.walkmesh_choice = Some(walk_choice.get());
+    }
     if view.sound_ranges != sound_ranges {
         view.sound_ranges = sound_ranges;
         app.settings.sound_ranges = sound_ranges;
@@ -725,8 +832,8 @@ pub(super) fn header(app: &mut Moonglow, ui: &mut Ui, view: &mut AreaView) {
     s.no_placed_sounds = !placed;
     s.ambient_sound = ambient;
     s.ambient_music = music;
-    s.snap_grid = snap.get();
-    s.snap_angle = turn.get();
+    ((s.snapping.grid, s.snapping.grid_on), (s.snapping.angle, s.snapping.angle_on)) =
+        (snap.get(), turn.get());
     s.turn_together = together;
     s.place_onto_objects = onto;
     if painting {
@@ -942,7 +1049,7 @@ fn tiles_asked(
     }
 }
 
-const START_TIP: &str = "Show the start location's marker, a blue ring with a red arrow";
+pub(crate) const START_TIP: &str = "Show the start location's marker, a blue ring with a red arrow";
 const SUN_TIP: &str =
     "The sun's by day and the moon's at night, cast by tiles and static placeables";
 const CREATURES_TIP: &str =
@@ -958,12 +1065,17 @@ const ANIMATIONS_TIP: &str =
 const GRASS_TIP: &str = "Draw the tileset's and the area's own grass, in every area view";
 const TILE_BORDER_TIP: &str =
     "Draw the tileset's edge tiles past the area's edge, as the game does";
+const SKY_TIP: &str = "Draw the area's skybox around the view, as the game does";
+const NO_SKY_TIP: &str = "This area has no skybox, so Sky changes nothing here";
 const SHADERS_TIP: &str =
     "Draw with the game's own shaders. Off, with Moonglow's own (every 3D view).";
 const MINIMAP_TIP: &str = "Show the area's map in a corner: click or drag on it to look there";
 const GROUND_TIP: &str = "The ground's walkmesh, walkable faces green (Aurora's Render AABB Nodes)";
 const OBJECTS_TIP: &str =
     "Where placeables and doors keep creatures out: placeables orange, doors blue";
+const TRAPS_TIP: &str =
+    "Outline trapped doors and placeables in red, as the game shows a found trap";
+const GUIDES_TIP: &str = "Show where a placeable or door you move lines up with others";
 const RANGES_TIP: &str = "Show each placed sound's circles: full volume inside, silent outside";
 
 /// A popover's item: its icon and chevron in the compact header, its
@@ -1111,45 +1223,132 @@ fn shadows_toggle(
         }
         [k.sun, k.creatures, k.lights] = if on { [false; 3] } else { again };
     }
+    let width = r.rect.width();
     menu.style(mg_uikit::menu_style).show(|ui| {
-        ui.check_box(&mut k.sun, "Sun and moon shadows").on_hover_text(SUN_TIP);
-        ui.check_box(&mut k.creatures, "Creature shadows").on_hover_text(CREATURES_TIP);
+        ui.set_min_width(width);
+        mg_uikit::menu_check(ui, &mut k.sun, "Sun and moon shadows").on_hover_text(SUN_TIP);
+        mg_uikit::menu_check(ui, &mut k.creatures, "Creature shadows").on_hover_text(CREATURES_TIP);
         // (Grayed out without Creature Shadows, its tick kept: the lights'
         // shadows are the creatures', as in the game.)
         let creatures = k.creatures;
-        ui.add_enabled(creatures, mg_uikit::Checkbox::new(&mut k.lights, "Light shadows"))
-            .on_hover_text(LIGHTS_TIP)
-            .on_disabled_hover_text(LIGHTS_OFF_TIP);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Quality");
-            let mut q = quality.get();
-            crate::options::shadow_quality_choice(ui, &mut q);
-            quality.set(q);
+        ui.add_enabled_ui(creatures, |ui| {
+            mg_uikit::menu_check(ui, &mut k.lights, "Light shadows")
+                .on_hover_text(LIGHTS_TIP)
+                .on_disabled_hover_text(LIGHTS_OFF_TIP);
+        });
+        mg_uikit::menu_separator(ui);
+        // (A form's row: 10 px in, as a heading.)
+        mg_uikit::menu_form(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Quality");
+                let mut q = quality.get();
+                crate::options::shadow_quality_choice(ui, &mut q);
+                quality.set(q);
+            })
         });
     });
     kinds.set(k);
 }
 
-/// The unfolded row's Walkmesh toggle (WideArea): a click shows or hides
-/// the ground's (or hides whichever are shown); held, or right-clicked,
-/// the two to choose from, the ground's and the objects'.
-fn walkmesh_toggle(ui: &mut Ui, walks: &Cell<(bool, bool)>, own_menu: &Cell<bool>) {
+/// Overlays › Subdivide's tooltip.
+const SUBDIVIDE_TIP: &str = "Divide each tile of the grid into smaller squares";
+const SUBDIVIDE_OFF_TIP: &str = "Check Grid first: Subdivide divides its tiles";
+
+/// A Subdivide choice's words: the side of its squares.
+fn squares_text(squares: u8) -> String {
+    format!("{} m", super::grid_square_side(squares))
+}
+
+/// The Overlays popover's Subdivide row: the grid's squares (disabled
+/// while the grid is off, the choice kept).
+fn subdivide_row(ui: &mut Ui, squares: &Cell<u8>, grid: bool) {
+    ui.label("Subdivide");
+    let texts: Vec<String> = super::GRID_SQUARES.iter().map(|n| squares_text(*n)).collect();
+    let width = combo_width(ui, &texts);
+    ui.add_space((ui.available_width() - width).max(0.0));
+    let mut v = squares.get();
+    ui.add_enabled_ui(grid, |ui| {
+        crate::widgets::dropdown("grid-subdivide")
+            .name("Subdivide grid")
+            .selected_text(squares_text(v))
+            .width(width)
+            .show(ui, &mut v, &super::GRID_SQUARES, |n| squares_text(*n))
+            .on_hover_text(SUBDIVIDE_TIP)
+            .on_disabled_hover_text(SUBDIVIDE_OFF_TIP);
+    });
+    squares.set(v);
+}
+
+/// The unfolded row's Grid toggle (WideArea): a click shows or hides the
+/// grid; held, or right-clicked, the grid and its squares to choose from.
+fn grid_toggle(ui: &mut Ui, grid: &Cell<bool>, squares: &Cell<u8>, own_menu: &Cell<bool>) {
+    let mut on = grid.get();
+    let button = KitButton::new(Some(crate::icons::GRID), "Grid")
+        .toggle(on)
+        .opens(false)
+        .tip("Display grid. Hold or right-click to divide its tiles into smaller squares.");
+    let r = ui.add(button);
+    own_menu.set(own_menu.get() || r.secondary_clicked());
+    let (clicked, menu) = held_menu(ui, &r);
+    if clicked {
+        on = !on;
+    }
+    let mut v = squares.get();
+    let width = r.rect.width();
+    menu.style(mg_uikit::menu_style).show(|ui| {
+        ui.set_min_width(width);
+        mg_uikit::menu_check(ui, &mut on, "Grid").on_hover_text("Display grid");
+        mg_uikit::menu_separator(ui);
+        mg_uikit::menu_heading(ui, "Subdivide");
+        ui.add_enabled_ui(on, |ui| {
+            for n in super::GRID_SQUARES {
+                mg_uikit::menu_radio_choice(ui, &mut v, n, squares_text(n))
+                    .on_hover_text(SUBDIVIDE_TIP)
+                    .on_disabled_hover_text(SUBDIVIDE_OFF_TIP);
+            }
+        });
+    });
+    grid.set(on);
+    squares.set(v);
+}
+
+/// The walkmeshes the Walkmesh toggle shows until another choice is made:
+/// the ground's alone.
+const GROUND_ALONE: [bool; 2] = [true, false];
+
+/// The unfolded row's Walkmesh toggle (WideArea): a click hides whichever
+/// walkmeshes are shown, or shows those chosen last (the ground's at
+/// first); held, or right-clicked, the two to choose from, the ground's
+/// and the objects'.
+fn walkmesh_toggle(
+    ui: &mut Ui,
+    walks: &Cell<(bool, bool)>,
+    choice: &Cell<[bool; 2]>,
+    own_menu: &Cell<bool>,
+) {
     let (mut ground, mut objects) = walks.get();
     let on = ground || objects;
     let button = KitButton::new(Some(crate::icons::WALKMESH), "Walkmesh")
         .toggle(on)
         .opens(false)
-        .tip("Show the ground's walkmesh. Hold or right-click to choose which walkmeshes.");
+        .tip("Show the walkmeshes chosen last. Hold or right-click to choose which walkmeshes.");
     let r = ui.add(button);
     own_menu.set(own_menu.get() || r.secondary_clicked());
     let (clicked, menu) = held_menu(ui, &r);
     if clicked {
-        (ground, objects) = (!on, false);
+        if on {
+            choice.set([ground, objects]);
+            (ground, objects) = (false, false);
+        } else {
+            let [g, o] = choice.get();
+            (ground, objects) = (g, o);
+        }
     }
+    let width = r.rect.width();
     menu.style(mg_uikit::menu_style).show(|ui| {
-        ui.check_box(&mut ground, "Ground walkmesh").on_hover_text(GROUND_TIP);
-        ui.check_box(&mut objects, "Object walkmeshes").on_hover_text(OBJECTS_TIP);
+        ui.set_min_width(width);
+        mg_uikit::menu_check(ui, &mut ground, "Ground walkmesh").on_hover_text(GROUND_TIP);
+        mg_uikit::menu_check(ui, &mut objects, "Object walkmeshes").on_hover_text(OBJECTS_TIP);
     });
     walks.set((ground, objects));
 }
@@ -1157,6 +1356,37 @@ fn walkmesh_toggle(ui: &mut Ui, walks: &Cell<(bool, bool)>, own_menu: &Cell<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Snap's steps that reach every line of each Subdivide's grid: those
+    /// that divide its square's side, worked out by hand.
+    #[test]
+    fn snap_grids_that_reach_every_drawn_line() {
+        assert_eq!(GRIDS, [25, 50, 100, 200, 250, 500], "2 m among them");
+        assert_eq!(grids_on_lines(1), GRIDS.to_vec(), "10 m: every one");
+        assert_eq!(grids_on_lines(2), [25, 50, 100, 250, 500], "5 m");
+        assert_eq!(grids_on_lines(4), [25, 50, 250], "2.5 m");
+        assert_eq!(grids_on_lines(5), [25, 50, 100, 200], "2 m");
+        assert_eq!(grids_on_lines(10), [25, 50, 100], "1 m");
+        // (Each step lands on a line every so many steps: the side over it.)
+        for n in super::super::GRID_SQUARES {
+            let side = super::super::grid_square_side(n);
+            for g in grids_on_lines(n) {
+                let steps = side / (f32::from(g) / 100.0);
+                assert_eq!(steps, steps.round(), "{g} cm on {side} m squares");
+            }
+        }
+        assert_eq!(
+            snap_grid_tip(4),
+            "Choose the grid that objects snap to: 0.25 m, 0.5 m, and 2.5 m reach every line \
+             of the 2.5 m grid"
+        );
+        assert_eq!(snap_grid_tip(1), "Choose the grid that objects snap to", "as before");
+        assert_eq!(GRIDS.map(grid_text)[3], "2 m");
+        assert_eq!(
+            super::super::GRID_SQUARES.map(squares_text),
+            ["10 m", "5 m", "2.5 m", "2 m", "1 m"]
+        );
+    }
 
     /// Rotate Tile's tip says which key turns clockwise (not both), and
     /// Delete's names the Eraser only where a key is bound to it.

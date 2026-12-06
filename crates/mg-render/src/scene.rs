@@ -34,10 +34,19 @@ pub struct Instance {
     /// 1 and 2, leather 1 and 2, tattoo 1 and 2); `None`: colour 0.
     pub plt_colors: Option<[u8; 10]>,
     /// Texture names to use instead of the model's (lower case); under the
-    /// empty name, the texture of meshes that name none.
+    /// empty name, the texture of meshes that name none. Moonglow's own
+    /// renames (a part's own PLT, a tile's replacement), each slot by
+    /// name; the object's own replacements are [`Instance::replaced`].
     pub textures: Option<Arc<std::collections::HashMap<String, String>>>,
     /// Signed changes to the diffuse texture's RGBA bytes, after replacement.
     pub rgba_adjustment: [i8; 4],
+    /// The object's texture replacements (EE's `ReplaceObjectTexture`,
+    /// saved as `TextureReplace`; lower case, old → new), applied as the
+    /// game applies them (GitHub issue 59): to the mesh's own bitmap
+    /// alone, the new name taken as a material first, a material named
+    /// like the bitmap winning over a picture put in its place, and a
+    /// `materialname` material lost. Applied before [`Instance::textures`].
+    pub replaced: Option<Arc<std::collections::HashMap<String, String>>>,
     /// How opaque the whole instance is (each mesh's alpha times this):
     /// below 1, see-through, as a blueprint about to be placed.
     pub opacity: f32,
@@ -74,9 +83,9 @@ pub struct Instance {
     /// placeable or a door, of which only the
     /// [`crate::MAX_CAPPED_LIGHT_SHADOWS`] nearest each casting light cast
     /// its shadow with the stencil volumes (the owner's ruling of
-    /// 2026-11-28, "high cost for placeables: cap"; the client casts every
-    /// one, as Fast does). A creature is not, unless the renderer caps
-    /// them too, a budget of their own
+    /// 2026-11-28, "high cost for placeables: cap"; Fast casts every one;
+    /// whether the client does is not settled). A creature is not, unless
+    /// the renderer caps them too, a budget of their own
     /// ([`crate::Renderer::cap_creature_light_shadows`], Moonglow
     /// Client's).
     pub light_shadow_capped: bool,
@@ -111,6 +120,7 @@ impl Instance {
             plt_colors: None,
             textures: None,
             rgba_adjustment: [0; 4],
+            replaced: None,
             opacity: 1.0,
             unlit: false,
             tile: false,
@@ -222,10 +232,10 @@ pub fn fan_distance(v: glam::Vec2) -> f32 {
 
 /// How many placeables and doors ([`Instance::light_shadow_capped`]) cast
 /// each casting light's shadow at High, the nearest it: the owner's
-/// ruling of 2026-11-28, "high cost for placeables: cap" (the client casts
-/// every one in reach; Fast here too). Six from frame_perf's `lamps`
-/// (three lamps chosen by night, 100 armoires by each, 3440×1440, 4×
-/// MSAA, close up): their shadows 0.7 to 1.1 ms at High, 1.25 to 1.6
+/// ruling of 2026-11-28, "high cost for placeables: cap" (Fast casts
+/// every one in reach; whether the client does is not settled). Six from
+/// frame_perf's `lamps` (three lamps chosen by night, 100 armoires by
+/// each, 3440×1440, 4× MSAA, close up): their shadows 0.7 to 1.1 ms at High, 1.25 to 1.6
 /// with eight, 11 uncapped. As many creatures besides, where the renderer
 /// caps them ([`crate::Renderer::cap_creature_light_shadows`]).
 pub const MAX_CAPPED_LIGHT_SHADOWS: usize = 6;

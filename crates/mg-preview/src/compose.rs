@@ -75,6 +75,7 @@ struct Placed {
     local: Mat4,
     textures: Option<Arc<HashMap<String, String>>>,
     rgba_adjustment: [i8; 4],
+    replaced: Option<Arc<HashMap<String, String>>>,
     colors: Option<[u8; 10]>,
     env_map: Option<String>,
     env_map_default: bool,
@@ -454,6 +455,8 @@ fn place_unguarded(
         local: part.local.unwrap_or(Mat4::IDENTITY),
         textures: (!part.textures.is_empty())
             .then(|| Arc::new(part.textures.iter().map(|(a, b)| (a.clone(), b.clone())).collect())),
+        replaced: (!part.replaced.is_empty())
+            .then(|| Arc::new(part.replaced.iter().map(|(a, b)| (a.clone(), b.clone())).collect())),
         colors: part.colors,
         rgba_adjustment: part.rgba_adjustment,
         env_map: part.env_map.clone(),
@@ -518,7 +521,7 @@ fn without_skins(model: Arc<Model>, body_part: Option<&Model>) -> Arc<Model> {
             mg_mdl::MeshExtra::Skin(s) => {
                 // (Text: no bind pose is stored.)
                 let text = s.bones.is_empty() && s.inverse_bind.is_empty();
-                let bound = body_part.is_some_and(|base| bound_to_skeleton(s, &model, base));
+                let bound = body_part.is_some_and(|base| bound_to_skeleton(s, base));
                 // (A held item's weighted to nodes of its own: a bow's
                 // string, a whip's lash.)
                 let own = body_part.is_none() && own_nodes(s, &model);
@@ -562,7 +565,7 @@ fn own_nodes(skin: &mg_mdl::Skin, model: &Model) -> bool {
 /// the client, so out of place: its bones' numbers taken for the
 /// skeleton's nodes' (`pmh0`'s 0 the creature's root at its feet, 1
 /// `rootdummy`), with the part's own bind poses (`batch10_own_part_skin`).
-fn bound_to_skeleton(skin: &mg_mdl::Skin, _part: &Model, skeleton: &Model) -> bool {
+fn bound_to_skeleton(skin: &mg_mdl::Skin, skeleton: &Model) -> bool {
     let nodes = skeleton.nodes.len();
     !skin.bones.is_empty() && skin.bones.iter().all(|&b| b < nodes && b < skin.inverse_bind.len())
 }
@@ -583,7 +586,7 @@ struct Skeleton {
 fn on_skeleton(model: &Model, skeleton: &Model) -> Option<(Arc<Model>, Skeleton)> {
     let bound = |n: &mg_mdl::Node| {
         n.mesh().is_some_and(|m| match &m.extra {
-            mg_mdl::MeshExtra::Skin(s) => m.render && bound_to_skeleton(s, model, skeleton),
+            mg_mdl::MeshExtra::Skin(s) => m.render && bound_to_skeleton(s, skeleton),
             _ => false,
         })
     };
@@ -947,11 +950,12 @@ impl Composed {
     /// `pose` (what [`Composed::instances_swung`] draws next), in a wind
     /// of `wind` (m/s², in the model's space): each dangly mesh's
     /// vertices lag behind where its node carries them in the model, and
-    /// swing back ([`mg_render::dangly`]). As in the client, the object's
-    /// moving through the world swings nothing: only what moves the
-    /// nodes in the model (its animations) does. A swing of another look
-    /// starts anew, on its meshes. A look with no dangly mesh leaves it as
-    /// it is.
+    /// swing back ([`mg_render::dangly`]). The object's moving through
+    /// the world swings nothing, as the test strips showed in the client,
+    /// where none could be told: only what moves the nodes in the model
+    /// (its animations) does. A
+    /// swing of another look starts anew, on its meshes. A look with no
+    /// dangly mesh leaves it as it is.
     pub fn swing(&self, swing: &mut Swing, pose: &Pose, dt: f32, wind: Vec3) {
         if !self.swings() {
             return;
@@ -1235,6 +1239,7 @@ impl Composed {
             plt_colors: p.colors,
             textures: p.textures.clone(),
             rgba_adjustment: p.rgba_adjustment,
+            replaced: p.replaced.clone(),
             material_values: p.material_values.clone(),
             ..Instance::new(p.gpu.clone(), transform)
         };
@@ -1345,8 +1350,7 @@ impl Composed {
         let mut sum = 0.0;
         self.each_mesh_in(&self.stance(None, 0.0), &mut |mesh, places| {
             let corner = |i: u32| places.get(i as usize).copied();
-            let faces = mesh.faces.iter().map(|f| f.vertices);
-            for [a, b, c] in faces.chain(mesh.drawn.iter().copied()) {
+            for [a, b, c] in mesh.triangles() {
                 if let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) {
                     sum += ((b - a).cross(c - a).dot(towards) * 0.5).max(0.0);
                 }
@@ -1540,8 +1544,7 @@ impl Composed {
                 let Some(mesh) = gm.model.nodes.get(m.node).and_then(|n| n.mesh()) else {
                     continue;
                 };
-                let faces = mesh.faces.iter().map(|f| f.vertices);
-                let triangles = faces.chain(mesh.drawn.iter().copied());
+                let triangles = mesh.triangles();
                 if let Some(places) = skinned_places(gm, m, nodes, to) {
                     let corner = |i: u32| places.get(i as usize).copied();
                     for tri @ [a, b, c] in triangles {
@@ -2676,6 +2679,46 @@ mod pose_tests {
         gpu
     }
 
+    /// A flat square (two faces) facing up; with `seam`, an index list
+    /// of the same two triangles with the first's corners in another
+    /// order, as a seam split leaves one.
+    fn square(gpu: &Gpu, seam: bool) -> Composed {
+        let text = "newmodel sq\nsetsupermodel sq NULL\nclassification character\n\
+            beginmodelgeom sq\nnode dummy sq\n  parent NULL\nendnode\n\
+            node trimesh plane\n  parent sq\n  bitmap NULL\n  verts 4\n    0 0 0\n    1 0 0\n    1 1 0\n    0 1 0\n\
+            faces 2\n    0 1 2 1 0 0 0 0\n    0 2 3 1 0 0 0 0\nendnode\n\
+            endmodelgeom sq\ndonemodel sq\n";
+        let mut model = Model::read(text.as_bytes()).unwrap();
+        if seam {
+            for node in &mut model.nodes {
+                if let mg_mdl::NodeKind::Mesh(m) = &mut node.kind {
+                    m.drawn = vec![[1, 2, 0], [0, 2, 3]];
+                }
+            }
+        }
+        let model = Arc::new(model);
+        let load = |name: &str| (name == "sq").then(|| model.clone());
+        Composed::new(gpu, &Preview::model("sq"), &load).unwrap()
+    }
+
+    /// A mesh with an index list is drawn by the list alone: a ray
+    /// crosses each of its surfaces once, and it shows as much as the
+    /// same mesh without one.
+    #[test]
+    fn faces_with_an_index_list_are_counted_once() {
+        let Some(gpu) = gpu() else { return };
+        let (plain, seam) = (square(&gpu, false), square(&gpu, true));
+        let up = Vec3::new(0.25, 0.75, 1.0);
+        for c in [&plain, &seam] {
+            let stance = c.stance(None, 0.0);
+            let crossings = c.ray_crossings_in(&stance, up, Vec3::NEG_Z);
+            assert_eq!(crossings.len(), 1, "{crossings:?}");
+        }
+        let area = |c: &Composed| c.seen_area(Vec3::Z);
+        assert!((area(&plain) - 1.0).abs() < 1e-5, "{}", area(&plain));
+        assert_eq!(area(&seam), area(&plain));
+    }
+
     /// What an instance draws: its place, its nodes, and whether its
     /// meshes' state is played.
     fn drawn(instances: &[Instance]) -> Vec<(Mat4, Option<Vec<Mat4>>, bool)> {
@@ -2733,8 +2776,8 @@ mod pose_tests {
     }
 
     /// A cape's dangly mesh swings as its wearer's animation moves the
-    /// node it hangs from, not as the wearer moves through the world (the
-    /// client's rule): its foot (constraint 128) lags behind and swings
+    /// node it hangs from, not as the wearer moves through the world (as
+    /// the test strips showed, where none could be told): its foot (constraint 128) lags behind and swings
     /// back, within its reach, its top (0) fixed; at rest it is drawn as
     /// the pose has it, as a look without one always is; a swing of
     /// another look draws nothing of its own.

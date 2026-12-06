@@ -433,7 +433,7 @@ impl Moonglow {
                 None => continue,
             };
             let selection = on_selection.then(|| self.plugin_selection());
-            let (should_start, sel_snapshot) = {
+            let should_start = {
                 let state = self.plugins.panels.entry(key.clone()).or_default();
                 // Its render's result, when it has come.
                 if let Some((rx, _)) = &state.running {
@@ -476,7 +476,7 @@ impl Moonglow {
                     state.stale = true;
                 }
                 if !state.stale || state.running.is_some() || self.job.is_some() {
-                    (false, None)
+                    false
                 } else {
                     state.stale = false;
                     state.drawn += 1;
@@ -485,10 +485,10 @@ impl Moonglow {
                     state.seen = revision;
                     state.selection = selection.unwrap_or_default();
                     state.began = Some(Instant::now());
-                    (true, Some(()))
+                    true
                 }
             };
-            if should_start && sel_snapshot.is_some() {
+            if should_start {
                 let Some(plugin) =
                     self.enabled_plugins().into_iter().find(|p| p.manifest.id == key.0).cloned()
                 else {
@@ -522,6 +522,7 @@ impl Moonglow {
         let input = Input {
             selection,
             settings: Some(self.plugin_settings(&plugin)),
+            haks: self.plugin_haks(self.plugin_nwsync().as_ref()),
             nwsync: self.plugin_nwsync(),
             ..Input::new(module, self.game.clone())
         };

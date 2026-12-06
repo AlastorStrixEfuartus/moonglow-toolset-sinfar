@@ -3,7 +3,7 @@ type: Finding
 title: Findings
 description: What Moonglow's authors learned about NWN:EE that is undocumented or documented wrongly - item costs, creatures, areas and tiles, talk tables and 2DAs, haks, GFF fields, what Aurora writes - each saying how it was checked, where Moonglow implements it and what nwn.wiki says.
 tags: [findings, engine, aurora, gff, 2da, nwn-wiki]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-02T10:21:37Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-05T07:25:00Z }
 sources:
   - id: engine
     resource: The game itself (NWN:EE 89.8193.37) - a private nwserver, and the game client read back by screenshot; tests engine_* and client_* in crates/mg-corpus-tests/tests
@@ -1425,7 +1425,7 @@ bind pose, as one compiled against the skeleton is
 skeleton's count), and a text one is not drawn
 (`mg_preview::compose::without_skins`). And since 2026-11-28 the last:
 a held item's skin weighted to its own nodes (the game's bows' strings,
-`wbwln_m_*` and `wbwsh_m_*`, text and compiled; the whip's lash,
+`wbwln_m_*`, text and compiled, and by inference `wbwsh_m_*`; the whip's lash,
 `wwhip_m_011`; a heavy crossbow's string, `wbwxh_t_011`; a sling's
 cords, `wbwsl_011`), which Moonglow had left undrawn as a skin of no
 skeleton, is drawn posed by the item (`own_nodes`), and a held item is
@@ -1433,9 +1433,10 @@ posed by its own animation of the name the creature plays, else its
 `default` (`Composed::held_pose`: a sling's cords gathered in the hand,
 where at rest they hang to the knee).
 
-Held so in the client too: a bow (baseitems.2da `WeaponWield` 5), worn
-in the right hand's slot, in the creature's **left** hand (`lhand`); a
-crossbow (6) in the right hand, the arm raised by the skeleton's `xbowr`
+Held so in the client too: a longbow (baseitems.2da `WeaponWield` 5, the
+shortbow's too, not pictured), worn in the right hand's slot, in the
+creature's **left** hand (`lhand`); a heavy crossbow (6, the light
+one's too, not pictured) in the right hand, the arm raised by the skeleton's `xbowr`
 over the creature's own animation, as a torch raises the left; a sling in
 the right, its arm as it is. Moonglow had held a bow in the right hand
 and a crossbow hanging; as the client since 2026-11-28
@@ -1464,7 +1465,8 @@ and a crossbow hanging; as the client since 2026-11-28
   to-bone one at about the waist with its bone's turn undone, the text
   ones nowhere; Moonglow's picture alike since
   (`a_body_part_s_skin_of_its_own_nodes_is_posed_by_the_skeleton_s_nodes_of_their_numbers`).
-  The held items' own skins (2026-11-28, `batch10_held_skin`: four human
+  The held items' own skins (2026-11-28, one pose, `pause1`, on human men
+  alone, `batch10_held_skin`: four human
   men holding the game's longbows 11, text, and 12, compiled, its whip
   11, text, and a copy compiled by Moonglow; with
   `MG_B10_HELD_SET=ranged` a longbow, a heavy crossbow and a sling, from
@@ -1475,7 +1477,10 @@ and a crossbow hanging; as the client since 2026-11-28
   `a_held_item_plays_its_own_animation_or_its_default`,
   `a_bow_is_held_in_the_left_hand_and_a_crossbow_raised`). A held item in
   an attack (a bow's `bowshot`, a whip's `1hslashl`) was not read: the
-  area view shows creatures idle.
+  area view shows creatures idle. **Inferred, not pictured:** shortbows,
+  light crossbows and every other model, body and pose; the rule is
+  taken from the longbows 11 and 12, the whip, one sling and one heavy
+  crossbow.
 
 ### A builder's FFXIV body
 
@@ -1724,6 +1729,68 @@ another texture, is drawn the other way: without its material, its PLT
   the renderer's `image_of` draws without its MTR.
 - **Wiki:** missing.
 
+### A texture replacement on a mesh with a material
+
+A replacement (`ReplaceObjectTexture`, or the `TextureReplace` field)
+reaches only a mesh's own bitmap: never its material's `texture0`, nor
+the material's name. Its new name is asked for as a material first; if
+there is an MTR of that name, it becomes the mesh's material and its
+texture is drawn. Otherwise the new picture becomes the mesh's own
+bitmap, but a material named like the old bitmap is still the mesh's,
+and its `texture0` wins over the new picture: the replacement shows
+nothing. A material named by `materialname` is lost after any
+replacement on the object, even one of a name the mesh does not have;
+the mesh is then drawn in its own bitmap (or in the new picture, where
+the bitmap was replaced).
+
+The table has the colors of GitHub issue 59's seventeen cards (a flat
+square, `selfillumcolor 1 1 1`, a red bitmap of its own name; green,
+blue, and yellow test textures). "Same" is an MTR named like the
+bitmap, "separate" an MTR named by `materialname`, "yellow MTR" one
+whose `texture0` is yellow with no TGA of its own name.
+
+| Card | Material | Replacement | Game |
+| --- | --- | --- | --- |
+| a | none | none | red |
+| b | same, `texture0` the bitmap | none | red |
+| c | same, `texture0` blue | none | blue |
+| d | separate, `texture0` blue | none | blue |
+| e | none | bitmap to green | green |
+| f | same, `texture0` the bitmap | bitmap to green | red |
+| g | same, `texture0` blue | bitmap to green | blue |
+| h | same, `texture0` blue | `texture0` to green | blue |
+| i | separate, `texture0` blue | bitmap to green | green |
+| j | separate, `texture0` blue | `texture0` to green | red |
+| k | separate, `texture0` blue | material name to green | red |
+| l | none | bitmap to the yellow MTR | yellow |
+| m | same, `texture0` the bitmap | bitmap to the yellow MTR | yellow |
+| n | separate, `texture0` blue | material name to the yellow MTR | red |
+| o | separate, `texture0` blue | bitmap to the yellow MTR | yellow |
+| p | separate, `texture0` blue | a name nothing uses to green | red |
+| q | same, `texture0` blue | a name nothing uses to green | blue |
+
+- **Checked:** by the reporter of GitHub issue 59, in the unmodified
+  Linux client (2026-12), with ASCII and compiled models, by the field
+  and by the script call alike. Not run by Moonglow's own client tests.
+  The rule for same-name materials and for a new name that is a
+  material was read in the client by the reporter (`Gob::ReplaceTexture`,
+  `Material::ReplaceTexture`, `Material::BindAllStandardTextures`). The
+  loss of a `materialname` material (cards i, j, k, n, p) is an
+  observation of those runs only: where the client does it is not
+  traced. Not measured: replacements of normal and specular maps, a
+  new name that is an MTR with no `texture0`, a model with more than
+  one mesh, and Windows.
+- **Moonglow:** `crates/mg-render/src/renderer.rs` (`replaced_material`,
+  through `Instance::replaced`), filled by `mg_preview::replaced`
+  (`Part::replaced`). A plain-picture replacement does not rename the
+  normal, specular, or roughness slots (the client renames only the
+  first texture); a new name that is an MTR brings all its slots and
+  parameters. Both are read from the rule, not measured.
+  `crates/mg-preview/tests/previews.rs`
+  (`texture_replacements_on_materials_look_as_in_the_game`) draws the
+  seventeen cards with Moonglow's shader and the game's.
+- **Wiki:** missing.
+
 ### Flails, a rider's shield, the chain's scale and a bodak's tail, read in one run
 
 One client run (2026-12-01; a generated area, the camera the script asks
@@ -1867,7 +1934,7 @@ the last few levels (a top 45.8 to 50.1 against the client's 50.2).
   commoners 3 m about the player in a dim field at night (no moon
   shadows) cast nothing at Creature Shadow Detail Best or Fast (darker
   by 0.001 at most), and with a lamp post 5 m east of the player the
-  lamp casts every creature's shadow, the player's too, as it does in a
+  lamp casts the four commoners' shadows and the player's, as it does in a
   bright area where the vision light is out (0.38 to 0.39 north and
   south of the commoners, 0.21 west of the west one): the vision light
   takes no lamp's place as the light nearest the player. (The vision
@@ -2674,9 +2741,10 @@ client's to 0.0016 to 0.0020 (by the straight distance, 0.016 to
 0.019), and each shadow within 0.003. In the replays of
 `batch6_lamp_shadow_levels`, a `shadowradius` of 25 or 30 leaves one
 shadow darker in the client than the fan gives, the commoner 10.5 m
-south-west (0.56 against 0.51), not read. Every creature
-in a lamp's reach casts at once (eight ogres in a row, each its
-shadow), and a light the player is given (`VFX_DUR_LIGHT_WHITE_20`)
+south-west (0.56 against 0.51), not read. How many
+creatures in a lamp's reach cast at once is not settled (of eight ogres
+in a row, eight shadows by eye, six runs of darker columns counted; the
+picture was not kept), and a light the player is given (`VFX_DUR_LIGHT_WHITE_20`)
 casts the shadows of the creatures about the player; the player's
 vision light casts none ("The player's own light in a dim area").
 
@@ -2721,7 +2789,7 @@ vision light casts none ("The player's own light in a dim area").
   which had counted every light's volumes at once and taken the
   darkest fall, gave 0.62, 0.68 and 0.70, Fast 0.55, 0.49 and 0.40, as High is since;
   render test `a_shadow_in_two_lamps_reach_takes_its_own_lamp_s_fall`).
-  There both lamps cast, every creature and each other's posts, by
+  There both lamps cast, the creatures there and each other's posts, by
   night; by day one light casts (the next section). Where one object's
   shadows from two lights lie over each other, the client takes the
   darker, as Fast does and High since 2026-11-28 (the next section). A placeable's `LightColor` light is read from
@@ -2776,17 +2844,18 @@ vision light casts none ("The player's own light in a dim area").
   "shadow fades to transparent at 50%"; the fall along the ground, and
   that it is the same in every light, is missing.
 
-### Every creature in a casting light's reach casts; one light by day, three by night
+### Which lights cast the creatures' shadows: one by day, three by night
 
-Every creature within a casting light's reach casts its shadow from it,
-however many: 24 commoners in a ring 5.5 m round one lamp post each
-cast one, outward (Moonglow cast 16 until 2026-11-26, the nearest the
-camera's target). Which lights cast is chosen in the whole view, about
+How many creatures, and how many doors and dynamic placeables, the
+client casts from one light is not settled: of 24 commoners in a ring
+5.5 m round one lamp post, 24 were counted by eye in a picture that was
+not kept (Moonglow cast 16 until 2026-11-26, the nearest the camera's
+target). Which lights cast is chosen in the whole view, about
 the player: by night the `max-casting-lights` (3 as it comes, as many as
 `settings.tml` says) that cast shadows nearest the player, by day only
-the nearest, whatever the setting. Each chosen light casts every
-creature in its reach, one creature from two or three of them where
-they all reach it; the lights not chosen cast nothing. Dynamic
+the nearest, whatever the setting. One creature casts from two or three
+of the chosen lights where they all reach it; the lights not chosen
+cast nothing. Dynamic
 placeables and doors cast as creatures do, from every chosen light that
 reaches them; static placeables cast none; a lamp post casts none from
 its own lamp, only from the others. Where one object's shadows from two
@@ -2814,7 +2883,7 @@ three cameras; by night both. The camera's place changes nothing.
   `reading_light_shadows` `equal_we` read again by day from three
   cameras (`MG_B3_VIEW`) and by night (`MG_B3_NIGHT`);
   `batch6.rs`'s `batch6_light_shadow_ring` (`ring`: 24 cast of 24, by
-  eye in `darker.png`; `lamps`, by day: the lamp nearest the player,
+  eye in `darker.png`, picture not reopened: it was not kept; `lamps`, by day: the lamp nearest the player,
   `MG_LAMPS_DY=-3` moving which, `MG_CASTING_LIGHTS` 1 and 3 alike) and
   `batch6_light_shadow_casters` (eight ogres, every one casting),
   2026-11-26; `batch10_casting_lights`' `kinds` (two high lamp posts
@@ -2848,11 +2917,13 @@ three cameras; by night both. The camera's place changes nothing.
   `overlap` within 0.0003 (Fast) and 0.0000 (High; High had laid each
   over the other, 0.221 too dark, until each light's darkening went into
   a mask of the darkest, laid once after the lights); render test
-  `two_lamps_shadows_over_each_other_take_the_darker`. The client casts
-  every dynamic placeable in a chosen light's reach, however many
-  (`batch10_casting_lights`' `ring`, 2026-11-28: twelve armoires 4 m
-  round one lamp post, every shadow within 0.002 of the fall). Moonglow
-  at High departs from it by the owner's ruling of 2026-11-28, "high
+  `two_lamps_shadows_over_each_other_take_the_darker`. Whether the
+  client casts every dynamic placeable in a chosen light's reach,
+  however many, is not settled (`batch10_casting_lights`' `ring`,
+  2026-11-28: twelve armoires 4 m round one lamp post, the shadows read
+  within 0.002 of the fall, but the second's under 20 pixels and the
+  commoner's beside them unread, over the client's own pixels alone).
+  Moonglow at High has a cap by the owner's ruling of 2026-11-28, "high
   cost for placeables: cap": each chosen light casts only the six
   placeables and doors nearest it (`mg_render::MAX_CAPPED_LIGHT_SHADOWS`,
   `Instance::light_shadow_capped`), every creature still; Fast casts
@@ -4693,7 +4764,7 @@ missing. A store gets its five pages; a sound's `Priority` is recomputed; a
 placeable without `Static` gets !`Useable`; an encounter's `CreatureList`
 is sorted by CR, then resref. Triggers and encounters stand at the
 outline's first point clicked, with relative X/Y and absolute heights
-(ground + 0.025 m); a trigger's points are saved in Aurora's own order
+(ground + 0.025 m); their points are saved in Aurora's own order
 ([A trigger's outline](#a-triggers-outline-its-points-order-its-heights-and-trigger-type)).
 Everything faces north.
 
@@ -4708,11 +4779,25 @@ Everything faces north.
 the order of the clicks: a clockwise drawing is reversed (five corners
 P1…P5 clicked clockwise are saved P1 P5 P4 P3 P2, which no rotation
 gives), and the list then starts at the point of smallest X relative to
-the trigger's position (of two alike, the one of smaller Y; one case).
+the trigger's position; of two at exactly the same X, the one clicked
+first, whatever its Y (four ties: the encounters ENC_HALF and ENC_TWO,
+the triggers TRG_TWO and TRG_ONE, `encounter-redraw/`; TRG_ONE's first
+and second clicks tied, and the first, of the greater Y, starts it).
 The comparison is exact: a corner clicked 1.9e-6 west of the first is
 saved first. A concave outline is kept as drawn (no hull). The trigger
 stands at the first click, so (0, 0) is among the points but not
-always the first. Generic, trap and transition triggers alike.
+always the first. Generic, trap and transition triggers alike, and
+encounters: their outline is saved in the same order.
+
+**Redraw Polygon** puts the object at its new first click and at height
+0, the points relative to it at the ground + 0.025, triggers and
+encounters alike: gamma's pasted trigger at 5.53 m (`35` to `36`), and
+`encounter-redraw/00-raised` to `01-redrawn` (2026-12-05): ENC_HALF at
+`ZPosition` 0.5, redrawn clockwise from (18, 17), saved at (18.02,
+17.03, 0) with points (-4.04, -3.98), (0, -3.98), (0, 0), (-4.04, 0);
+ENC_TWO at 2.0, counterclockwise from (30, 13), saved at (30.03, 13.05,
+0) with points (-3.98, 3.98), (-3.98, 0), (0, 0), (0, 3.98); every point
+Z 5.025 on ground 5 m up.
 
 **Heights.** Painting, Redraw Polygon and a drag with the mouse each put
 every point at the ground (walkmesh) under it + 0.025, point by point;
@@ -4738,12 +4823,18 @@ all the same.
 - **Checked:** Aurora, `transition-triggers/01-painted.mod`,
   `04-base.mod`, `05-concave.mod` (eight drawings of known clicks),
   `06-typechange.mod`, and `24` to `48` (round two, the heights;
-  2026-11-12); `aurora_trigger_order.rs` holds every trigger of `04`,
-  `05` and `23` to Moonglow's order and its points to the ground.
+  2026-11-12); `encounter-redraw/` (`00-raised` to `01-redrawn`, the
+  encounters; `02-triggers` to `04-triggers-tied`, the tied triggers;
+  2026-12-05, the module `encprobe` with its objects written by hand);
+  `aurora_trigger_order.rs` holds every trigger of `04`, `05` and `23`
+  to Moonglow's order and its points to the ground, and the redrawn ones
+  to the position, the order (fed the clicks), and the heights.
 - **Moonglow:** the order is `mg_module::instances::outline_order`,
-  taken by placing, the Alt rectangle and Redraw Polygon
-  (`crates/mg-ui/src/area_view.rs`, `place`, `redraw_outline`); Redraw
-  Polygon puts the trigger at height 0 as Aurora's; a trigger moved (a
+  taken by placing, the Alt rectangle, Redraw Polygon and the corner
+  handles, for triggers and encounters (`crates/mg-ui/src/area_view.rs`,
+  `place`, `redraw_outline`); Redraw Polygon puts the object on its
+  first click at height 0 as Aurora's, a corner edit on its first corner
+  as saved; a trigger moved (a
   drag, the arrows, Adjust Location, Q and E, a paste) keeps its
   `ZPosition` and has each point put on the ground against it (`PointZ`
   = the ground + 0.025 − `ZPosition`, `mg_area::edit::move_edits_on`,
@@ -4959,6 +5050,19 @@ hasn't) is left out by Refresh Palette, and put in the first category
 - **Checked:** Aurora, the captures `wave1/saveas.mod`,
   `wave1/refresh-items.mod`, `wave1/pal2-refresh2.mod`,
   `wave1/pal2-newcat.mod` and `wave1/pal2-saveas.mod`.
+
+Aurora has no command that adds, renames, or deletes a palette category:
+its only palette category dialog is Select Category
+(`TdlgPaletteChooser`), and a skeleton is changed outside it. So a
+category deleted from a module's skeleton leaves its blueprints as said
+above: out of a Refresh Palette, and into the first category at an Edit
+and OK. Moonglow's Delete Category (on the Custom palette's menu, for a
+category the module added) asks instead where the module's blueprints
+go, so that none leaves the palette.
+
+- **Checked:** the Aurora form inventory
+  (`docs/parity/aurora-ui-inventory.md`, decoded from Aurora's forms).
+- **Moonglow:** `crates/mg-ui/src/palette_categories.rs` (`delete`).
 
 ### Build › Compile › Encounters
 

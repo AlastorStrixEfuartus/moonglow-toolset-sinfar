@@ -26,6 +26,7 @@ pub mod game_data;
 pub use mg_rules::grass;
 pub mod ground;
 pub mod hak_edit;
+pub mod hak_source;
 pub mod haks;
 pub mod instances;
 pub mod journal;
@@ -178,6 +179,19 @@ pub struct SettledAreaList {
     /// The one its file stands for, with the areas added: what a save
     /// compares with.
     pub read: Arc<[u8]>,
+}
+
+/// Whether resource `key` is another in module `b` than in `a` (or in one
+/// alone). A module made from another (a copy that work is staged on)
+/// shares what it did not set again, and what is shared is the same
+/// without its bytes being read: finding the three scripts a rename
+/// changed does not read a module of 600 MB twice.
+pub fn resource_differs(a: &Module, b: &Module, key: &ResKey) -> bool {
+    match (a.shared(key), b.shared(key)) {
+        (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && a != b,
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 impl Module {

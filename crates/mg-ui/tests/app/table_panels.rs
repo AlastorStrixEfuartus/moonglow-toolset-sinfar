@@ -449,8 +449,11 @@ fn the_outliner_s_columns_take_the_keys() {
     );
     // The seam, kept apart.
     let before = h.state().settings.module_panel_height;
+    // (The Outliner's first row: the table's Bookmarks, none, over its
+    // columns.)
+    let first = h.get_by_label("0 bookmarks").rect().top();
     let top = column_row(&h, "Label").rect().top();
-    let seam = egui::pos2(60.0, top - mg_uikit::metrics::DOCK_TABS - 5.0);
+    let seam = egui::pos2(60.0, first - mg_uikit::metrics::DOCK_TABS - 5.0);
     drag(&mut h, seam, seam - egui::vec2(0.0, 60.0));
     settle(&mut h);
     let kept = h.state().settings.columns_panel_height.expect("kept beside a table");
@@ -789,8 +792,8 @@ fn the_window_comes_to_rest_with_each_table_panel() {
 /// cells chosen (nothing for one), its rows, columns and where it is kept
 /// ("4 rows, 7 columns, in a file"; in the module, in a hak), and the
 /// grid's keys while it has them: Enter Type, Shift + Click Select to,
-/// Delete Empty, Ctrl + C Copy, Ctrl + V Paste, Tab Next column, Esc Leave
-/// grid, each doing what it says; typing in a cell, Shift + Click alone;
+/// Delete Empty, Ctrl + C Copy, Ctrl + V Paste, Tab Next column, F5
+/// Bookmark, Esc Leave grid, each doing what it says; typing in a cell, Shift + Click alone;
 /// a menu open, none, the counts kept. A table only looked at (the game's
 /// copy in the resource tab) says whose it is and none of the keys that
 /// change it.
@@ -804,6 +807,7 @@ fn a_table_s_hints_are_as_bound() {
         "Ctrl, C: Copy",
         "Ctrl, V: Paste",
         "Tab: Next column",
+        "F5: Bookmark",
         "Esc: Leave grid",
     ];
     select(&mut h, id, (0, LABEL));
@@ -813,6 +817,9 @@ fn a_table_s_hints_are_as_bound() {
     h.key_press(egui::Key::Tab);
     settle(&mut h);
     assert_eq!(doc(&h, id).selected, Some((0, 1)), "Tab: Next column");
+    h.key_press(egui::Key::F5);
+    settle(&mut h);
+    h.get_by_label("Row number 0, bookmarked");
     select(&mut h, id, (0, LABEL));
     let mut said = all.to_vec();
     said.push("4 rows, 7 columns, in a file");
@@ -1405,7 +1412,8 @@ fn a_long_list_is_one_list_with_its_keys() {
     assert_eq!(cell(&h, id, (0, 1)).as_deref(), Some("150"), "letters went to V150");
     key(&mut h, egui::Key::PageDown);
     key(&mut h, egui::Key::Enter);
-    assert_eq!(cell(&h, id, (0, 1)).as_deref(), Some("158"), "a page on");
+    // (8.5 rows in sight: a page is 7, as in every list.)
+    assert_eq!(cell(&h, id, (0, 1)).as_deref(), Some("157"), "a page on");
     key(&mut h, egui::Key::Home);
     key(&mut h, egui::Key::Enter);
     assert_eq!(cell(&h, id, (0, 1)), None, "Home: none");

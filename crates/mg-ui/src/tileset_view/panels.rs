@@ -502,12 +502,14 @@ pub(crate) fn to_problems(app: &mut Moonglow, d: &TilesetDoc, findings: &[Findin
             if at.is_empty() {
                 at = Source::Tileset(d.path.clone()).title();
             }
-            Problem::new(
+            let mut p = Problem::new(
                 f.severity,
                 at,
                 f.message.clone(),
                 Some(Go::Tileset { path: d.path.clone(), place }),
-            )
+            );
+            p.check = f.check.to_string();
+            p
         })
         .collect();
     let found = !problems.is_empty();
@@ -689,10 +691,10 @@ pub(crate) fn shown(
     if let Some(t) = d.tileset() {
         let mut c = Count::new(format!(
             "{}, {}, {}, {}",
-            crate::problems::count(t.tiles.len(), "tile"),
-            crate::problems::count(t.groups.len(), "group"),
-            crate::problems::count(t.terrains.len(), "terrain"),
-            crate::problems::count(t.crossers.len(), "crosser"),
+            crate::text::count(t.tiles.len(), "tile"),
+            crate::text::count(t.groups.len(), "group"),
+            crate::text::count(t.terrains.len(), "terrain"),
+            crate::text::count(t.crossers.len(), "crosser"),
         ));
         c.tip = Some(d.path.display().to_string());
         counts.push(c);

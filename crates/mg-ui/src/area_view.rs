@@ -40,8 +40,11 @@ use mg_set::Tileset;
 use crate::{Action, Moonglow};
 
 mod bar;
+pub mod guides;
 mod handles;
 mod header;
+pub mod ruler;
+pub(crate) use header::START_TIP;
 pub(crate) mod tools;
 pub(crate) use bar::status;
 
@@ -69,7 +72,8 @@ fn hooks_off(ctx: &egui::Context) -> bool {
 /// held or not (`off`); `None` off the area.
 fn door_at(view: &AreaView, pos: Pos2, off: bool) -> Option<DoorAt> {
     let model = view.model.as_ref()?;
-    let hook = view.ground_at(pos, 0.0).and_then(|g| model.hook_near(g, DOOR_REACH)).copied();
+    let near = view.ground_at(pos, 0.0).and_then(|g| model.hook_near(g, DOOR_REACH)).copied();
+    let hook = view.picked_hook(model, near);
     match hook {
         Some(h) if !off => Some(DoorAt::Hook(h)),
         _ => Some(DoorAt::Free { at: view.placed_at(pos)?, held_off: hook.is_some() }),
@@ -299,6 +303,10 @@ enum Drag {
     /// Moves spawn point `point` of the encounter at `object`, held by the
     /// foot of its post, over the ground: where it is now and where it was.
     MoveSpawn { object: usize, point: usize, at: Vec3, was: Vec3 },
+    /// Moves corner `corner` of the outline of the trigger or encounter at
+    /// `object` (its place in the model) over the ground: where it is now
+    /// and where it was.
+    MoveCorner { object: usize, corner: usize, at: Vec3, was: Vec3 },
     /// Moves the start location (held by its ring or its arrow's shaft,
     /// `grip` from its middle) or, held by the arrow's tip, turns it:
     /// where it is and faces now, and where it was.
@@ -390,6 +398,9 @@ enum Handle {
     SpawnTip(usize, usize),
     /// A spawn point's post's foot: moves it.
     SpawnFoot(usize, usize),
+    /// A corner of a selected trigger's or encounter's outline (its place
+    /// in the model, the corner's in its outline): moves it.
+    Corner(usize, usize),
     /// A scale handle: its object, and its object's place.
     Scale((ObjectKind, usize), Vec3),
     Arrow(AxisArrow),
@@ -434,6 +445,7 @@ impl Handle {
         match self {
             Handle::SpawnTip(..) => "Turn Spawn Point",
             Handle::SpawnFoot(..) => "Move Spawn Point",
+            Handle::Corner(..) => "Move Corner",
             Handle::Scale(..) => "Scale",
             Handle::Arrow(a) => {
                 ["Move East or West", "Move North or South", "Raise or Lower"][a.axis]
@@ -463,10 +475,13 @@ const HANDLE_LEAST: f32 = 0.005;
 /// Half the side of a scale handle's square, points.
 const SCALE_HANDLE: f32 = 5.0;
 
+/// The side of an outline's corner handle's square, points.
+const CORNER_HANDLE: f32 = 7.0;
+
 /// The mode and tool a view's pointer works in: Paint on, Select Tiles
-/// on, the tile brush in hand, objects being pasted, tiles being pasted
-/// (none of them: the objects' own mode).
-type Tool = (bool, bool, Option<mg_area::terrain::Brush>, bool, bool);
+/// on, the tile brush in hand, objects being pasted, tiles being pasted,
+/// the Ruler (none of them: the objects' own mode).
+type Tool = (bool, bool, Option<mg_area::terrain::Brush>, bool, bool, bool);
 
 /// Ctrl + wheel scaling under way: what is scaled, by how much so far and
 /// when the wheel turned last (the input's time).
@@ -659,6 +674,10 @@ pub struct AreaView {
     pub sound_rings: Vec<(Vec3, f32, f32)>,
     /// Tiles are selected rather than objects (Aurora's Select Terrain).
     pub tile_mode: bool,
+    /// The Ruler is the tool in hand ([`tools::AreaTool::Ruler`]).
+    pub ruler_on: bool,
+    /// The Ruler's measure: its first point, and its second once clicked.
+    pub ruler: Option<ruler::Ruler>,
     /// The selected tiles (column, row).
     pub tile_selection: Vec<(u32, u32)>,
     /// The box being dragged to select tiles (screen points).
@@ -687,6 +706,12 @@ pub struct AreaView {
     /// When Ctrl + wheel last found only objects that take no scale (a
     /// static placeable): the status line says so for a moment.
     wheel_refused: Option<f64>,
+    /// Why the last corner edit was refused (`reshape`, `remove_corner`),
+    /// and when: said in the Status Bar for four seconds.
+    pub(crate) corner_refused: Option<(String, f64)>,
+    /// The corner the context menu was opened on (its object's place in
+    /// the model, its own in the outline): the menu's Remove Corner.
+    pub(crate) menu_corner: Option<(usize, usize)>,
     /// The tiles' walkmeshes.
     ground: Option<Ground>,
     /// The first reading, going on ([`refresh`]).
@@ -719,6 +744,16 @@ pub struct AreaView {
     pub sound_ranges: bool,
     /// The header's Minimap (Overlays): the area's map in the view's corner.
     pub minimap: bool,
+    /// The header's Alignment guides (Overlays): while a placeable or
+    /// door is moved, lines where its box lines up with those near it
+    /// ([`guides`]).
+    pub align_guides: bool,
+    /// The header's Traps (Overlays): each trapped door and placeable
+    /// outlined in the game's color for a found trap, and its trap named
+    /// in the readout while the pointer is on it ([`TRAP_COLOR`]).
+    pub traps: bool,
+    /// The alignment guides drawn last frame (none while nothing moves).
+    guides: Vec<guides::Guide>,
     /// The map, as last drawn ([`crate::minimap::of`]), and where it is
     /// on the screen while it is shown.
     map: Option<crate::minimap::Map>,
@@ -731,9 +766,12 @@ pub struct AreaView {
     /// last (cut short before the map).
     pub readout_rect: Option<Rect>,
     pub grid: bool,
+    /// Overlays › Subdivide: the squares across each tile's side of the
+    /// grid, one of [`GRID_SQUARES`] (1: the tiles alone).
+    pub grid_squares: u8,
     /// The header's Overlays switch is off: the grid, the minimap, the
-    /// walkmeshes and the sound ranges are not drawn, each kept as it was
-    /// ticked ([`AreaView::overlay`]).
+    /// walkmeshes, the sound ranges and the alignment guides are not
+    /// drawn, each kept as it was ticked ([`AreaView::overlay`]).
     pub hide_overlays: bool,
     /// Which kinds of object are shown, by [`ObjectKind::index`].
     pub show: [bool; 9],
@@ -792,6 +830,15 @@ pub struct AreaView {
     /// Where the door about to be placed goes, as its ghost shows it (on
     /// a hook or free); `None` for other blueprints.
     pub(crate) ghost_door: Option<DoorAt>,
+    /// The door hook Page Up or Page Down chose among hooks stacked one
+    /// above another ([`AreaModel::hook_stack`]): a door placed, dropped or
+    /// dragged there goes on it rather than on the nearest. Let go as the
+    /// pointer leaves that stack ([`AreaView::picked_hook`]).
+    hook_pick: std::cell::Cell<Option<mg_area::DoorHook>>,
+    /// The door hook the first door of a paste goes on where the pointer
+    /// is (set by `pasted_places`): for Page Up and Page Down among
+    /// stacked hooks, and the Status Bar.
+    paste_hook: std::cell::Cell<Option<mg_area::DoorHook>>,
     /// Alt is held ([`hooks_off`], read each frame): a door placed,
     /// dropped or dragged goes on no door hook.
     hooks_off: bool,
@@ -806,9 +853,16 @@ pub struct AreaView {
     menu_at: Option<Vec3>,
     /// The tile the area's menu was opened on, with no object there.
     menu_tile: Option<(u32, u32)>,
-    /// Snapping (the settings', copied each frame): grid in meters, angle in
-    /// degrees.
+    /// Snapping as it applies now (the settings', copied each frame, each
+    /// flipped while F is held during a drag): grid in meters, angle in
+    /// degrees, `None` where it is off.
     snap: (Option<f32>, Option<f32>),
+    /// The Turn list's angle (degrees), on or off: what Q and E turn by.
+    turn_step: f32,
+    /// V, held during a drag, flips the snapping for the drag.
+    snap_flipped: bool,
+    /// A drag that snaps is under way (not a box): V flips its snapping.
+    snap_dragging: bool,
     /// Several selected objects turn about their middle as one
     /// (Options: the header's Together).
     turn_together: bool,
@@ -863,6 +917,9 @@ pub struct AreaView {
     /// while that stays as it is, the picture is kept, and drawn anew only
     /// as the animations step ([`AreaView::animation_step`]).
     drawn: Option<(Drawn, f64)>,
+    /// Its picture, drawn last, waits for textures, programs or shadow
+    /// volumes still being made ([`AreaView::drawn_whole`]).
+    waits: bool,
     /// How many times the picture has been drawn.
     pub pictures: u64,
     /// How long the GPU takes over the pictures, where it can say
@@ -910,7 +967,8 @@ struct Drawn {
     orbit: Orbit,
     /// (Its time left at 0.)
     settings: View,
-    grid: bool,
+    /// The grid's squares across a tile, while it is drawn.
+    grid: Option<u8>,
     background: Option<[u8; 3]>,
     merchant_signs: bool,
     follows: bool,
@@ -962,6 +1020,7 @@ struct BoxesKey {
     colors: (Color32, Color32),
     ppp: f32,
     merchant_signs: bool,
+    traps: bool,
     adjusted: crate::area_tools::Previewed,
 }
 
@@ -1279,6 +1338,39 @@ impl AreaView {
         self.drawn = None;
     }
 
+    /// Whether its picture was drawn whole: drawn, nothing of it waiting
+    /// (models read, textures and the game's programs ready). A picture
+    /// of it for a command waits for this (`project_commands::run`).
+    pub(crate) fn drawn_whole(&self) -> bool {
+        self.drawn.is_some() && self.targets.is_some() && !self.waits && !self.reading()
+    }
+
+    /// Whether its picture is being drawn: the area being read, or its
+    /// targets held and its picture not yet drawn whole. (A view behind
+    /// another tab, its targets let go of, is drawn no more.)
+    pub(crate) fn being_drawn(&self) -> bool {
+        self.reading() || self.targets.is_some() && !self.drawn_whole()
+    }
+
+    /// Its picture as it was drawn last (camera, objects, lighting, and
+    /// the boxes and outlines drawn in it), read back from its targets:
+    /// rows top first, opaque. None where none is drawn whole (its targets
+    /// let go of, not drawn into yet, or drawn with something still
+    /// waiting: [`AreaView::drawn_whole`]); `Err` where the GPU failed to
+    /// give it back.
+    pub(crate) fn read_picture(
+        &self,
+        gpu: &mg_render::Gpu,
+    ) -> Option<Result<mg_image::Rgba, String>> {
+        let (targets, _) = self.targets.as_ref().filter(|_| self.drawn_whole())?;
+        Some(gpu.try_read_rgba(&targets.color).map(|mut picture| {
+            // (The scene's alpha is not what the window shows: it puts the
+            // picture down opaque.)
+            picture.data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+            picture
+        }))
+    }
+
     /// The size its picture is drawn at, pixels, while its targets are held.
     pub fn picture_size(&self) -> Option<(u32, u32)> {
         self.targets.as_ref().map(|(t, _)| t.size)
@@ -1315,6 +1407,12 @@ impl AreaView {
         clock_of(self.time)
     }
 
+    /// The alignment guides the last frame drew (`guides`): none while
+    /// nothing moves or the switch is off.
+    pub fn guides(&self) -> &[guides::Guide] {
+        &self.guides
+    }
+
     /// The boxes its last picture was drawn with (`mg_render::Scene::boxes`):
     /// for the tests.
     pub fn picture_boxes(&self) -> &[mg_render::BoxCopy] {
@@ -1335,6 +1433,12 @@ impl AreaView {
     pub fn holds_scene(&self) -> bool {
         self.scene.is_some()
     }
+
+    /// What its last scene went through ([`mg_area::AreaScene::counts`]):
+    /// whether its tiles were made anew, and how many instances.
+    pub fn scene_counts(&self) -> Option<mg_area::SceneCounts> {
+        self.scene.as_ref().map(mg_area::AreaScene::counts)
+    }
 }
 
 /// After a frame: the area views not drawn for
@@ -1349,7 +1453,8 @@ pub(crate) fn let_go_of_unseen(app: &mut Moonglow, now: f64) {
     let Some(vp) = app.viewport.as_mut() else { return };
     let after = crate::model_view::UNSEEN_AFTER;
     for (area, view) in app.area_views.iter_mut() {
-        if view.last_frame.is_some_and(|t| now - t <= after) {
+        // (Held, the picture is all they show: `Moonglow::areas_held`.)
+        if app.areas_held || view.last_frame.is_some_and(|t| now - t <= after) {
             continue;
         }
         if view.targets.is_some() {
@@ -1458,6 +1563,8 @@ impl AreaView {
             sound_ranges_kept: None,
             sound_rings: Vec::new(),
             tile_mode: false,
+            ruler_on: false,
+            ruler: None,
             tile_selection: Vec::new(),
             tile_box: None,
             tile_box_adds: false,
@@ -1470,6 +1577,8 @@ impl AreaView {
             wheel_scale: None,
             key_turn: None,
             wheel_refused: None,
+            corner_refused: None,
+            menu_corner: None,
             ground: None,
             error: None,
             orbit: None,
@@ -1483,12 +1592,16 @@ impl AreaView {
             light_shadows: true,
             shadows_before: None,
             sound_ranges: false,
+            align_guides: true,
+            traps: false,
+            guides: Vec::new(),
             minimap: false,
             map: None,
             map_rect: None,
             corner_rect: None,
             readout_rect: None,
             grid: true,
+            grid_squares: 1,
             hide_overlays: false,
             show: [true; 9],
             show_start: true,
@@ -1509,6 +1622,8 @@ impl AreaView {
             ghost: None,
             ghost_shown: None,
             ghost_door: None,
+            hook_pick: Default::default(),
+            paste_hook: Default::default(),
             hooks_off: false,
             ghost_turn: 0.0,
             ghost_step: 0,
@@ -1517,6 +1632,9 @@ impl AreaView {
             replaced: Vec::new(),
             menu_tile: None,
             snap: (None, None),
+            turn_step: f32::from(crate::settings::Snapping::ANGLE),
+            snap_flipped: false,
+            snap_dragging: false,
             turn_together: false,
             onto_objects: false,
             pointer: None,
@@ -1535,6 +1653,7 @@ impl AreaView {
             set_name: None,
             targets: None,
             drawn: None,
+            waits: false,
             pictures: 0,
             gpu_timer: None,
             gpu_ms_given: None,
@@ -1724,7 +1843,12 @@ impl AreaView {
     /// it with objects posed. By the places kept as the model was shown;
     /// where an object is not at its place (the model changed since, by
     /// a reading of one object), by going through them.
-    fn place_in(&self, model: &AreaModel, kind: ObjectKind, index: usize) -> Option<usize> {
+    pub(crate) fn place_in(
+        &self,
+        model: &AreaModel,
+        kind: ObjectKind,
+        index: usize,
+    ) -> Option<usize> {
         let is = |o: &mg_area::AreaObject| o.kind == kind && o.index == index;
         let kept = self.places.get(&(kind, index)).copied();
         kept.filter(|&i| model.objects.get(i).is_some_and(is))
@@ -1769,6 +1893,12 @@ impl AreaView {
 
     /// The object under the pointer.
     pub fn pick(&self, pos: Pos2) -> Option<usize> {
+        // (Locked objects can't be picked: a click passes them by.)
+        self.pick_by(pos, &|o| !o.locked)
+    }
+
+    /// The nearest object shown under `pos` that `keep` takes.
+    fn pick_by(&self, pos: Pos2, keep: &dyn Fn(&mg_area::AreaObject) -> bool) -> Option<usize> {
         let (model, scene, ray) = (self.model.as_ref()?, self.scene.as_ref()?, self.ray(pos)?);
         // (By the models themselves: a click through the empty part of a
         // wide box reaches what is behind it.)
@@ -1777,8 +1907,7 @@ impl AreaView {
             &ray,
             &|i| scene.bounds(model, i),
             &|i| scene.ray_hit(model, i, &ray),
-            // (Locked objects can't be picked: a click passes them by.)
-            &|o| self.show[o.kind.index()] && !o.locked,
+            &|o| self.show[o.kind.index()] && keep(o),
         )
     }
 
@@ -1829,6 +1958,29 @@ impl AreaView {
         let Some(ground) = self.ground.as_ref().and_then(|g| g.hit(&ray)) else { return true };
         let along = (ground - ray.origin).length() / ray.dir.length().max(1e-6);
         scene.ray_hit(model, i, &ray).flatten().is_none_or(|t| t <= along)
+    }
+
+    /// The trap of the door or placeable under `pos`, for the view's
+    /// readout (Traps): its name (traps.2da's `TrapName`, else its
+    /// `Label`, else its row) and its detect and disarm DCs: "Trap: Holy
+    /// Trap, Average (detect DC 20, disarm DC 25)". `None` where the
+    /// object there has no trap. A locked object, which a click passes by,
+    /// is named too: its red box is drawn (review 5.16 AV3).
+    pub fn trap_under(&self, game: &mg_rules::GameData, pos: Pos2) -> Option<TrapReadout> {
+        let o = &self.model.as_ref()?.objects[self.pick_by(pos, &|_| true)?];
+        let trap = o.trap?;
+        let row = usize::from(trap.kind);
+        let table = game.table("traps").ok();
+        let name = table
+            .as_ref()
+            .and_then(|t| {
+                let tlk = t.get(row, "TrapName")?.parse::<u32>().ok()?;
+                game.string(mg_core::StrRef(tlk))
+            })
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| table.as_ref().and_then(|t| t.get(row, "Label")).map(str::to_string))
+            .unwrap_or_else(|| format!("traps.2da row {row}"));
+        Some(TrapReadout { name, detect_dc: trap.detect_dc, disarm_dc: trap.disarm_dc })
     }
 
     /// The tile at a column and row, for the view's readout: its model's
@@ -2027,6 +2179,10 @@ impl AreaView {
 
     /// Where an object moved by `offset` stands: at the same height above
     /// the ground as before (on it, for most; creatures always on it).
+    /// One over no floor of its own (at the foot of a building's wall, the
+    /// block under its middle) keeps its height until it comes over a
+    /// floor up to [`SUNK`] above it, and stands on that: it neither
+    /// climbs onto the block nor sinks under the street.
     /// Outlines keep their height.
     /// (`i`: its place in the model's objects.)
     fn moved(&self, i: usize, o: &mg_area::AreaObject, offset: Vec2) -> Vec3 {
@@ -2041,11 +2197,15 @@ impl AreaView {
             match lifts[i] {
                 Some((of, lift)) if of == (o.kind, o.index) => lift,
                 _ => {
-                    let lift = self.lift_of(o);
+                    let lift = lift_over(Some(g), o);
                     lifts[i] = Some(((o.kind, o.index), lift));
                     lift
                 }
             }
+        };
+        let Some(lift) = lift else {
+            let z = g.floor_under(to, o.position.z, SUNK).unwrap_or(o.position.z);
+            return to.extend(z);
         };
         let near = o.position.z - lift;
         g.height(to, near).map_or(to.extend(o.position.z), |z| to.extend(z + lift))
@@ -2071,11 +2231,7 @@ impl AreaView {
         let along = (ground - ray.origin).length() / ray.dir.length().max(1e-6);
         // The nearest placeable or door the ray meets before the ground,
         // low enough to stand on.
-        let on = (0..model.objects.len())
-            .filter(|&j| self.surface_kind(model, j))
-            .filter_map(|j| scene.ray_hit(model, j, &ray).flatten())
-            .filter(|t| *t >= 0.0 && *t < along)
-            .min_by(f32::total_cmp)
+        let on = (self.surface_hit(model, scene, &ray, along, &|_| false))
             .map(|t| ray.origin + ray.dir * t)
             .filter(|p| {
                 let below = self.ground.as_ref().and_then(|g| g.height(p.truncate(), p.z));
@@ -2133,17 +2289,52 @@ impl AreaView {
         matches!(k, ObjectKind::Placeable | ObjectKind::Door) && self.show[k.index()]
     }
 
+    /// How far along `ray` (from 0, before `before`) it first meets the
+    /// model of a placeable or door shown (not those `except` names). An
+    /// object whose box the ray misses there is passed by without its
+    /// meshes being met (with 5,000 placeables, a point each frame took
+    /// 1.8 ms, debug).
+    fn surface_hit(
+        &self,
+        model: &AreaModel,
+        scene: &AreaScene,
+        ray: &Ray,
+        before: f32,
+        except: &dyn Fn(usize) -> bool,
+    ) -> Option<f32> {
+        (0..model.objects.len())
+            .filter(|&j| {
+                !except(j)
+                    && self.surface_kind(model, j)
+                    && Self::box_met(model, scene, ray, j, before)
+            })
+            .filter_map(|j| scene.ray_hit(model, j, ray).flatten())
+            .filter(|t| *t >= 0.0 && *t < before)
+            .min_by(f32::total_cmp)
+    }
+
+    /// Whether `ray` meets object `j`'s model box (a hair wider) before
+    /// `before`, or the object has no box: an object whose box the ray
+    /// misses need not have its meshes met.
+    fn box_met(model: &AreaModel, scene: &AreaScene, ray: &Ray, j: usize, before: f32) -> bool {
+        // (A hair wider: a face on the box's side is met as without it.)
+        const PAD: Vec3 = Vec3::splat(1e-3);
+        match scene.model_bounds(model, j) {
+            Some((min, max)) => {
+                (ray.hits_box(min - PAD, max + PAD, model.objects[j].model_transform()))
+                    .is_some_and(|t| t < before)
+            }
+            None => true,
+        }
+    }
+
     /// The height of the first surface straight below `from`: the top of a
     /// placeable or door there (their models; not those `except` names),
     /// else the ground.
     fn surface_below(&self, from: Vec3, except: &dyn Fn(usize) -> bool) -> Option<f32> {
         let (model, scene) = (self.model.as_ref()?, self.scene.as_ref()?);
         let ray = Ray { origin: from, dir: Vec3::NEG_Z };
-        let on_object = (0..model.objects.len())
-            .filter(|&j| !except(j) && self.surface_kind(model, j))
-            .filter_map(|j| scene.ray_hit(model, j, &ray).flatten())
-            .filter(|t| *t >= 0.0)
-            .min_by(f32::total_cmp);
+        let on_object = self.surface_hit(model, scene, &ray, f32::INFINITY, except);
         let on_ground = self.ground.as_ref().and_then(|g| g.hit(&ray)).map(|p| from.z - p.z);
         let t = match (on_object, on_ground) {
             (Some(a), Some(b)) => a.min(b),
@@ -2162,7 +2353,9 @@ impl AreaView {
             // (From well above anything placed, straight down.)
             let top = model.objects.iter().map(|o| o.position.z).fold(0.0_f32, f32::max) + 100.0;
             let ray = Ray { origin: at.extend(top), dir: Vec3::NEG_Z };
-            for j in (0..model.objects.len()).filter(|&j| !except(j) && self.surface_kind(model, j))
+            let meets = |j| Self::box_met(model, scene, &ray, j, f32::INFINITY);
+            for j in (0..model.objects.len())
+                .filter(|&j| !except(j) && self.surface_kind(model, j) && meets(j))
             {
                 let crossings = scene.ray_crossings(model, j, &ray).unwrap_or_default();
                 let tops = crossings.into_iter().filter(|(_, n)| n.z >= mg_area::walk::FLAT);
@@ -2567,8 +2760,75 @@ impl AreaView {
             .map(|(i, k, p, _)| (i, k, p))
     }
 
+    /// The selected triggers and encounters whose outlines can be
+    /// reshaped (shown, not locked, the area not read-only): their places
+    /// in the model and their objects.
+    fn reshaped(&self) -> impl Iterator<Item = (usize, &mg_area::AreaObject)> + '_ {
+        let objects = self.model.iter().flat_map(|m| m.objects.iter().enumerate());
+        objects.filter(|(i, o)| {
+            o.kind.has_outline()
+                && o.outline.len() >= 3
+                && self.selected(*i)
+                && !o.locked
+                && self.read_only.is_none()
+                && self.show[o.kind.index()]
+        })
+    }
+
+    /// The corner under `pos` of a selected trigger's or encounter's
+    /// outline ([`reshaped`](Self::reshaped)): its object's place in the
+    /// model and its own in the outline, the nearest within reach.
+    pub(crate) fn corner_at(&self, pos: Pos2) -> Option<(usize, usize)> {
+        let corners = self.reshaped().flat_map(|(i, o)| {
+            o.outline.iter().enumerate().filter_map(move |(k, p)| {
+                let d = self.screen_pos(*p)?.distance(pos);
+                (d <= RING_REACH).then_some((d, i, k))
+            })
+        });
+        corners.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i, k)| (i, k))
+    }
+
+    /// The edge under `pos` of a selected trigger's or encounter's
+    /// outline, away from its corners (which [`corner_at`](Self::corner_at)
+    /// takes): its object's place in the model, the place a corner put on
+    /// it takes in the outline (after the edge's first corner), and the
+    /// point of the edge nearest the ground under the pointer. Not where
+    /// another object is picked at `pos` (a door or waypoint on the edge
+    /// is clicked as itself): only on that outline or nothing.
+    pub(crate) fn edge_at(&self, pos: Pos2) -> Option<(usize, usize, Vec3)> {
+        use mg_module::instances::nearest_on_edge;
+        if self.corner_at(pos).is_some() {
+            return None;
+        }
+        let xy = |p: Pos2| [p.x, p.y];
+        let edges = self.reshaped().flat_map(|(i, o)| {
+            let n = o.outline.len();
+            (0..n).filter_map(move |k| {
+                let (a, b) = (o.outline[k], o.outline[(k + 1) % n]);
+                let (sa, sb) = (self.screen_pos(a)?, self.screen_pos(b)?);
+                let t = nearest_on_edge(xy(sa), xy(sb), xy(pos));
+                let d = sa.lerp(sb, t).distance(pos);
+                (d <= RING_REACH).then_some((d, i, k, t))
+            })
+        });
+        let (_, i, k, t) = edges.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if self.press_target(&self.pick_all(pos)).is_some_and(|p| p != i) {
+            return None;
+        }
+        let o = &self.model.as_ref()?.objects[i];
+        let (a, b) = (o.outline[k], o.outline[(k + 1) % o.outline.len()]);
+        // (Along the edge on the ground: the screen's measure is not the
+        // ground's, seen at a slant.)
+        let t = match self.ground_at(pos, a.z) {
+            Some(g) => nearest_on_edge([a.x, a.y], [b.x, b.y], [g.x, g.y]),
+            None => t,
+        };
+        Some((i, k + 1, a.lerp(b, t)))
+    }
+
     /// The handle a primary press at `pos` would take, as the press reads
-    /// them (`input`) with `modifiers` held: a spawn point's arrow's tip or
+    /// them (`input`) with `modifiers` held: a corner of a selected
+    /// outline (without Shift), a spawn point's arrow's tip or
     /// foot (the nearer; with its markers shown, `spawn_markers`), with
     /// Shift a scale handle, an arrow's head or a tilt ring, without it a
     /// turning ring; none with Ctrl (the camera's) or Alt (raising and
@@ -2585,6 +2845,9 @@ impl AreaView {
         let (shift, alt) = (modifiers.shift, modifiers.alt);
         if modifiers.command || alt {
             return None;
+        }
+        if !shift && let Some((object, corner)) = self.corner_at(pos) {
+            return Some(Handle::Corner(object, corner));
         }
         if !shift && spawn_markers {
             let spawn = self.spawn_arrow_at(pos);
@@ -2824,7 +3087,81 @@ impl AreaView {
             return None;
         }
         let to = o.position.truncate() + offset;
-        model.hook_near(to.extend(o.position.z), DOOR_REACH).map(|h| (i, *h))
+        let near = model.hook_near(to.extend(o.position.z), DOOR_REACH).copied();
+        self.picked_hook(model, near).map(|h| (i, h))
+    }
+
+    /// The hook a door goes on where `nearest` is the hook nearest to it:
+    /// the one Page Up or Page Down chose among the hooks stacked with it
+    /// ([`AreaView::hook_pick`]), else `nearest`. A choice of another stack
+    /// (or of none) is let go: the pointer moved away from it.
+    fn picked_hook(
+        &self,
+        model: &AreaModel,
+        nearest: Option<mg_area::DoorHook>,
+    ) -> Option<mg_area::DoorHook> {
+        let picked = self
+            .hook_pick
+            .get()
+            .filter(|p| nearest.is_some_and(|n| model.hook_stack(&n).into_iter().any(|h| h == p)));
+        self.hook_pick.set(picked);
+        picked.or(nearest)
+    }
+
+    /// The door hook a door dragged now, the blueprint about to be placed,
+    /// or the first door of a paste would go on: for Page Up and Page Down
+    /// among stacked hooks.
+    fn door_hook_now(&self) -> Option<mg_area::DoorHook> {
+        if self.pasting {
+            return self.paste_hook.get();
+        }
+        if let Some(DoorAt::Hook(h)) = self.ghost_door {
+            return Some(h);
+        }
+        let model = self.model.as_ref()?;
+        let Some(Drag::Move { offset, .. }) = self.drag else { return None };
+        self.door_drag_hook(model, offset).map(|(_, h)| h)
+    }
+
+    /// The door hook the door about to be placed (or a paste's first door)
+    /// goes on, the bright one, if it goes on one: for the tests.
+    pub fn ghost_hook(&self) -> Option<mg_area::DoorHook> {
+        if self.pasting {
+            return self.paste_hook.get();
+        }
+        match self.ghost_door {
+            Some(DoorAt::Hook(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Page Up (`up`) or Page Down while a door goes on a hook with others
+    /// stacked above or below it: the next one up or down taken
+    /// ([`AreaView::hook_pick`]). False where there is none that way (the
+    /// keys then do what they do otherwise).
+    pub(crate) fn step_hook(&mut self, up: bool) -> bool {
+        let (Some(now), Some(model)) = (self.door_hook_now(), self.model.as_ref()) else {
+            return false;
+        };
+        let stack = model.hook_stack(&now);
+        let next = if up {
+            stack.iter().find(|h| h.position.z > now.position.z + 0.1)
+        } else {
+            stack.iter().rev().find(|h| h.position.z < now.position.z - 0.1)
+        };
+        let Some(&&next) = next else { return false };
+        self.hook_pick.set(Some(next));
+        true
+    }
+
+    /// Whether the door hook a door goes on now (the blueprint about to be
+    /// placed, or a door dragged) has others above or below it, which Page
+    /// Up and Page Down choose ([`AreaView::step_hook`]): for the Status Bar.
+    pub fn hooks_stacked(&self) -> bool {
+        let (Some(now), Some(model)) = (self.door_hook_now(), self.model.as_ref()) else {
+            return false;
+        };
+        model.hook_stack(&now).iter().any(|h| (h.position.z - now.position.z).abs() > 0.1)
     }
 
     /// Whether a door dragged now goes onto a hook (`Some(true)`) or
@@ -2852,6 +3189,7 @@ impl AreaView {
                     | Drag::Scale { .. }
                     | Drag::FaceSpawn { .. }
                     | Drag::MoveSpawn { .. }
+                    | Drag::MoveCorner { .. }
                     | Drag::Start { .. }
             )
         };
@@ -2949,6 +3287,7 @@ impl AreaView {
                     | Drag::Scale { .. }
                     | Drag::FaceSpawn { .. }
                     | Drag::MoveSpawn { .. }
+                    | Drag::MoveCorner { .. }
                     | Drag::Start { .. } => (i, o.position, o.rotation),
                 }
             })
@@ -3155,9 +3494,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
         };
         step(&format!("{} of its objects read again", changed.len()));
         view.read_since.extend(changed.iter().map(|(o, _)| *o));
-        if let Some(g) = &mut view.ground {
-            g.update(&game, &model);
-        }
+        // (The ground, the tiles' alone, is kept as it is.)
         if let (Some(s), Some(vp)) = (&mut view.scene, &app.viewport) {
             s.update_objects(&vp.gpu, &game, &model, &at);
         }
@@ -3216,9 +3553,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
             let git = ws.doc(&view.git()).cloned().unwrap_or_else(|_| Gff::new(*b"GIT "));
             let at = model.read_objects(&game, &git.root, &changed);
             step(&format!("{} of its objects read again", changed.len()));
-            if let Some(g) = &mut view.ground {
-                g.update(&game, &model);
-            }
+            // (The ground, the tiles' alone, is kept as it is.)
             if let (Some(s), Some(vp)) = (&mut view.scene, &app.viewport) {
                 s.update_objects(&vp.gpu, &game, &model, &at);
             }
@@ -3371,7 +3706,10 @@ fn show(
     // (A spawn point held by its object's place in the list: Undo while it
     // is held may have taken an object before it away, so that place is
     // another's now.)
-    if matches!(view.drag, Some(Drag::FaceSpawn { .. } | Drag::MoveSpawn { .. })) {
+    if matches!(
+        view.drag,
+        Some(Drag::FaceSpawn { .. } | Drag::MoveSpawn { .. } | Drag::MoveCorner { .. })
+    ) {
         view.drag = None;
     }
     // The tiles laid out anew (Resize Area or Rotate Area, done, undone or
@@ -3570,6 +3908,8 @@ fn start_on_ground(app: &mut Moonglow, view: &AreaView) -> Option<(Vec3, f32)> {
 /// placed by a click; else the objects'.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PressTo {
+    /// The Ruler: a click sets a point.
+    Ruler,
     Terrain,
     /// A tile or group brush: a press on what object mode takes is the
     /// objects' (`terrain_mode::objects_keep_their_presses`).
@@ -3598,6 +3938,7 @@ impl PressTo {
             };
         }
         match () {
+            _ if view.ruler_on && !ruler::displaced(app, view) => PressTo::Ruler,
             _ if writable && crate::paint_mode::active(app).is_some() => PressTo::Paint,
             _ if writable && view.tile_pasting => PressTo::TilePaste,
             _ if writable && view.tile_mode => PressTo::Tiles,
@@ -3622,7 +3963,8 @@ impl PressTo {
 
 /// Whether a primary press at `pos` is one object mode would take for an
 /// object, `shift` held or not: a handle of the selection (its rings,
-/// arrows and scale handle, a spawn point's arrow or foot), an object
+/// arrows and scale handle, a spawn point's arrow or foot, an outline's
+/// corner), an object
 /// [`AreaView::pick`] picks there (shown, not locked) that is seen, not
 /// behind the ground under the pointer, or the start location's marker.
 /// A tile or group brush leaves such a press to the objects
@@ -3709,7 +4051,15 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         view.light_shadows = !app.settings.no_light_shadows;
         view.sound_ranges = app.settings.sound_ranges;
         view.minimap = app.settings.area_minimap;
+        view.align_guides = !app.settings.no_alignment_guides;
+        view.traps = app.settings.area_traps;
         view.hide_overlays = app.settings.hide_overlays;
+        view.walkmesh = app.settings.area_ground_walkmesh;
+        view.object_walkmesh = app.settings.area_object_walkmesh;
+        view.grid = !app.settings.no_area_grid;
+        view.grid_squares = grid_squares_of(app.settings.grid_squares);
+        view.fog = app.settings.area_fog;
+        view.shadows_before = app.settings.shadows_before;
         view.fade = Fade::of(app.settings.fade_geometry);
         // (Where its camera was, if a module's kept tabs opened it again.)
         if let Some((orbit, night)) =
@@ -3766,10 +4116,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         );
     }
     app.palette.area = Some(area);
-    view.snap = (
-        app.settings.snap_grid.map(|cm| f32::from(cm) / 100.0),
-        app.settings.snap_angle.map(f32::from),
-    );
+    snapping(app, ui.ctx(), &mut view);
     view.turn_together = app.settings.turn_together;
     view.onto_objects = app.settings.place_onto_objects;
     // An object to go to (from Find Instance or double-click in Tree/Outliner;
@@ -3803,6 +4150,19 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         // (The module tree's Adjust Location…: for them.)
         if app.area_adjust.take_if(|a| *a == area).is_some() {
             app.adjust = crate::area_tools::adjust(&view);
+        }
+    }
+    // The start location to select (its row in the module tree, the
+    // area's tab not open when it was clicked), and Adjust Location for it
+    // where its menu asked: as the view opens, so that Adjust Location
+    // never sees it unselected.
+    if let Some((_, adjust)) = app.start_pick.take_if(|p| p.0 == area) {
+        view.tile_mode = false;
+        view.tile_selection.clear();
+        view.selection.clear();
+        view.start_selected = true;
+        if adjust && let Some(at) = start_location(app, area) {
+            app.adjust = Some(crate::area_tools::adjust_start(area, at));
         }
     }
     // The start location to go to (Go to Start Location).
@@ -3947,24 +4307,139 @@ pub(crate) fn show_kind(app: &mut Moonglow, area: mg_core::ResRef, kind: ObjectK
     share(app, show, start);
 }
 
+/// Whether `area`'s view shows the start location's marker: the area
+/// header's Show Start toggle, which the Outliner's eye on the Start
+/// Location row shows too (as [`kinds_shown`]).
+pub(crate) fn start_marker_shown(app: &Moonglow, area: mg_core::ResRef) -> bool {
+    match app.area_views.get(&area) {
+        Some(view) => view.show_start,
+        None => shown_of(&app.settings.hidden_in_areas).1,
+    }
+}
+
+/// The start location's marker shown (`on`) or hidden in `area`'s view,
+/// and so in every area view, as the header's Show Start toggle does (as
+/// [`show_kind`] for a kind).
+pub(crate) fn show_start_marker(app: &mut Moonglow, area: mg_core::ResRef, on: bool) {
+    let show = match app.area_views.get(&area) {
+        Some(view) => view.show,
+        None => shown_of(&app.settings.hidden_in_areas).0,
+    };
+    share(app, show, on);
+}
+
+/// The area the module starts in (its IFO's `Mod_Entry_Area`), if any:
+/// the one whose Outliner and module tree list the Start Location row.
+pub(crate) fn start_area(app: &mut Moonglow) -> Option<mg_core::ResRef> {
+    let ws = app.ws.as_mut()?;
+    let info = ws.doc(&crate::module_props::info_key()).ok()?;
+    let area: mg_core::ResRef = info.root.read(&ifo::MOD_ENTRY_AREA);
+    (!area.is_empty()).then_some(area)
+}
+
 /// The tiles' outlines (Display Grid), drawn in the scene so that what
 /// stands on the ground hides them: at each tile's ground, and at the
-/// area's foot under a tile that is raised.
-fn grid_lines(view: &AreaView, shown: &AreaModel) -> Vec<mg_render::Line> {
-    // Faint from above, where it lies over the ground; Aurora's red, and
-    // plain to see, as the view comes down to look along the ground from
-    // the area's edge (where the grid is what tiles are counted by).
+/// area's foot under a tile that is raised; with Subdivide, each tile's
+/// smaller squares too, at its ground. `size` is the picture's, pixels.
+fn grid_lines(view: &AreaView, shown: &AreaModel, size: (u32, u32)) -> Vec<mg_render::Line> {
     let pitch = view.orbit.as_ref().map_or(MAX_PITCH, |o| o.pitch);
-    let low = ((GRID_FAINT_FROM - pitch) / (GRID_FAINT_FROM - GRID_RED_AT)).clamp(0.0, 1.0);
-    let mix = |faint: f32, red: f32| faint + (red - faint) * low;
-    let color = [1.0, mix(1.0, 0.0), mix(1.0, 0.0), mix(40.0 / 255.0, 0.9)];
-    let mut out = Vec::new();
-    for (i, t) in shown.tiles.iter().enumerate() {
+    let tiles = shown.tiles.iter().enumerate().map(|(i, t)| {
         // At the tile's ground, which some tilesets build above the tile's
         // height.
         let level = view.ground.as_ref().and_then(|g| g.tile_level(i));
-        let c = t.position.truncate().extend(level.unwrap_or(t.position.z));
-        let h = TILE_SIZE / 2.0;
+        t.position.truncate().extend(level.unwrap_or(t.position.z))
+    });
+    let screen = view.orbit.map(|o| {
+        let camera = o.camera();
+        let aspect = size.0 as f32 / size.1.max(1) as f32;
+        GridScreen {
+            matrix: camera.projection(aspect) * camera.view(),
+            near: camera.near,
+            size: Vec2::new(size.0 as f32, size.1 as f32),
+        }
+    });
+    tile_grid(tiles, view.grid_squares, pitch, screen.as_ref())
+}
+
+/// The Subdivide choices: squares across a tile's side (10 m, 5 m, 2.5 m,
+/// 2 m and 1 m squares).
+pub const GRID_SQUARES: [u8; 5] = [1, 2, 4, 5, 10];
+
+/// A kept Subdivide (`Settings::grid_squares`) as squares across a tile's
+/// side: one of [`GRID_SQUARES`], else one (the tiles alone).
+pub fn grid_squares_of(kept: Option<u8>) -> u8 {
+    kept.filter(|n| GRID_SQUARES.contains(n)).unwrap_or(1)
+}
+
+/// The side of a grid's square (meters) with `squares` across a tile.
+pub fn grid_square_side(squares: u8) -> f32 {
+    TILE_SIZE / f32::from(squares.max(1))
+}
+
+/// How points come to the picture: the camera's projection and view, its
+/// near plane and the picture's size in pixels.
+struct GridScreen {
+    matrix: glam::Mat4,
+    near: f32,
+    size: Vec2,
+}
+
+impl GridScreen {
+    /// The pixels between a tile's middle `c` and a point `step` meters
+    /// from it, along x and along y, the fewer of the two. Where a point is
+    /// not in front of the camera (the tile under or behind the eye),
+    /// none: as close as can be.
+    fn gap(&self, c: Vec3, step: f32) -> Option<f32> {
+        let at =
+            |p: Vec3| mg_area::pick::project_by(self.matrix, self.near, p).map(|q| q * self.size);
+        let middle = at(c)?;
+        let x = at(c + Vec3::new(step, 0.0, 0.0))?;
+        let y = at(c + Vec3::new(0.0, step, 0.0))?;
+        Some(middle.distance(x).min(middle.distance(y)))
+    }
+}
+
+/// How much of a subdivision's line is drawn where the squares are `gap`
+/// pixels apart: none closer than [`GRID_SPARSE_FROM`], all from
+/// [`GRID_DENSE_UNTIL`], in proportion between (so that close lines do
+/// not run together into a gray sheet as the view draws away).
+fn grid_density(gap: f32) -> f32 {
+    ((gap - GRID_SPARSE_FROM) / (GRID_DENSE_UNTIL - GRID_SPARSE_FROM)).clamp(0.0, 1.0)
+}
+
+/// The pixels between subdivisions' lines below which they are not drawn,
+/// and from which they are drawn whole.
+const GRID_SPARSE_FROM: f32 = 6.0;
+const GRID_DENSE_UNTIL: f32 = 14.0;
+
+/// The grid's lines over tiles whose middles are `tiles` (at their
+/// ground), with `squares` across each tile, from a view `pitch` radians
+/// above the ground, put on the picture by `screen` (none: subdivisions
+/// drawn whole).
+fn tile_grid(
+    tiles: impl Iterator<Item = Vec3>,
+    squares: u8,
+    pitch: f32,
+    screen: Option<&GridScreen>,
+) -> Vec<mg_render::Line> {
+    // Faint from above, where it lies over the ground; Aurora's red, and
+    // plain to see, as the view comes down to look along the ground from
+    // the area's edge (where the grid is what tiles are counted by).
+    let low = ((GRID_FAINT_FROM - pitch) / (GRID_FAINT_FROM - GRID_RED_AT)).clamp(0.0, 1.0);
+    let mix = |faint: f32, red: f32| faint + (red - faint) * low;
+    // (Subdivided, the tiles' lines stronger, to stand out among the
+    // squares' fainter ones.)
+    let squares = squares.max(1);
+    let faint = if squares > 1 { GRID_TILE_SUBDIVIDED } else { 40.0 / 255.0 };
+    let color = [1.0, mix(1.0, 0.0), mix(1.0, 0.0), mix(faint, 0.9)];
+    // The squares' lines fade as the grid turns red: low down, they would
+    // crowd the tiles that are counted by it.
+    let square_alpha = GRID_TILE_SUBDIVIDED * GRID_SQUARE_SHARE * (1.0 - low);
+    let step = grid_square_side(squares);
+    let mut out = Vec::new();
+    let mut inner = Vec::new();
+    let h = TILE_SIZE / 2.0;
+    for c in tiles {
         let corners = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, y)| c + Vec3::new(x, y, 0.0));
         for k in 0..4 {
             out.push(mg_render::Line { from: corners[k], to: corners[(k + 1) % 4], color });
@@ -3978,7 +4453,31 @@ fn grid_lines(view: &AreaView, shown: &AreaModel) -> Vec<mg_render::Line> {
                 out.push(mg_render::Line { from: foot[k], to: foot[(k + 1) % 4], color });
             }
         }
+        if squares == 1 || square_alpha <= 0.0 {
+            continue;
+        }
+        // The squares, at the tile's ground alone (none at the foot).
+        let density = screen.map_or(1.0, |s| s.gap(c, step).map_or(1.0, grid_density));
+        let alpha = square_alpha * density;
+        if alpha <= 0.0 {
+            continue;
+        }
+        let color = [color[0], color[1], color[2], alpha];
+        for k in 1..squares {
+            let d = -h + f32::from(k) * step;
+            inner.push(mg_render::Line {
+                from: c + Vec3::new(d, -h, 0.0),
+                to: c + Vec3::new(d, h, 0.0),
+                color,
+            });
+            inner.push(mg_render::Line {
+                from: c + Vec3::new(-h, d, 0.0),
+                to: c + Vec3::new(h, d, 0.0),
+                color,
+            });
+        }
     }
+    out.extend(inner);
     out
 }
 
@@ -3986,6 +4485,11 @@ fn grid_lines(view: &AreaView, shown: &AreaModel) -> Vec<mg_render::Line> {
 /// faint, and at which it is Aurora's red (in between, something of each).
 const GRID_FAINT_FROM: f32 = 0.6;
 const GRID_RED_AT: f32 = 0.2;
+
+/// The tiles' lines' opacity from above while the grid is subdivided (else
+/// 40 of 255), and the squares' lines' share of it.
+const GRID_TILE_SUBDIVIDED: f32 = 0.35;
+const GRID_SQUARE_SHARE: f32 = 0.6;
 
 /// How far a tile's ground is from the area's foot before the grid is
 /// drawn at both, meters.
@@ -4035,6 +4539,7 @@ fn viewport(
         creature_shadows: view.creature_shadows,
         light_shadows: view.light_shadows,
         border: app.settings.tile_border,
+        sky: !app.settings.no_sky,
         show: view.show,
         animate: !app.settings.still_objects,
         fade: view.fade.now(view.tile_mode || crate::terrain_mode::active(app, view).is_some()),
@@ -4200,7 +4705,7 @@ fn viewport(
         size: (w, h),
         orbit,
         settings: View { time: 0.0, ..settings },
-        grid: view.overlay(view.grid),
+        grid: view.overlay(view.grid).then_some(view.grid_squares),
         background: app.settings.area_background,
         merchant_signs,
         follows,
@@ -4217,8 +4722,13 @@ fn viewport(
     // moves.
     let (dragged, tilted, scaled) = (view.dragged(), view.tilted(), view.scaled());
     let spawn = match view.drag {
-        Some(Drag::FaceSpawn { object, point, facing, .. }) => Some((object, point, Err(facing))),
-        Some(Drag::MoveSpawn { object, point, at, .. }) => Some((object, point, Ok(at))),
+        Some(Drag::FaceSpawn { object, point, facing, .. }) => {
+            Some((object, point, Led::Face(facing)))
+        }
+        Some(Drag::MoveSpawn { object, point, at, .. }) => Some((object, point, Led::Spawn(at))),
+        Some(Drag::MoveCorner { object, corner, at, .. }) => {
+            Some((object, corner, Led::Corner(at)))
+        }
         _ => None,
     };
     // (Where nothing but Adjust Location poses the objects: their boxes
@@ -4257,6 +4767,7 @@ fn viewport(
     {
         let scene = view.scene.as_ref().expect("checked above");
         let colors = handles::Colors::of(&mg_uikit::tokens(ui.ctx()));
+        let traps = view.overlay(view.traps);
         let same = |key: &BoxesKey| {
             let adjusted = kept_poses.as_ref();
             (key.revision, key.generation, key.show, key.colors, key.ppp, key.merchant_signs)
@@ -4268,13 +4779,15 @@ fn viewport(
                     ppp,
                     scene.merchant_signs,
                 )
+                && key.traps == traps
                 && key.selection == view.selection
                 && adjusted == Some(&key.adjusted)
         };
         from.boxes = match &view.boxes_kept {
             Some((key, boxes)) if same(key) => boxes.clone(),
             _ => {
-                let made = object_boxes(scene, shown, &view.selection, view.show, &colors, ppp);
+                let lit = Lit { selection: &view.selection, show: view.show, traps };
+                let made = object_boxes(scene, shown, lit, &colors, ppp);
                 let boxes = PictureBoxes(made.into());
                 view.box_builds += 1;
                 view.boxes_kept = kept_poses.clone().map(|adjusted| {
@@ -4286,6 +4799,7 @@ fn viewport(
                         colors: (colors.edge, colors.turn.0),
                         ppp,
                         merchant_signs: scene.merchant_signs,
+                        traps,
                         adjusted,
                     };
                     (key, boxes.clone())
@@ -4300,11 +4814,15 @@ fn viewport(
     let read_all = vp.renderer.drawn.textures_pending > 0
         && vp.renderer.textures_still_read() == 0
         && vp.renderer.textures_read() != view.textures_drawn;
-    let kept = !follows
-        && !read_all
-        && view.targets.as_ref().is_some_and(|(t, _)| t.size == (w, h))
-        && view.drawn.as_ref().is_some_and(|(was, _)| *was == from)
-        && since.is_some_and(|s| (0.0..view.animation_step()).contains(&s));
+    // (While a command holds the haks closed, the picture drawn with them,
+    // at the size it has: `Moonglow::areas_held`.)
+    let held = app.areas_held && view.targets.is_some() && view.drawn.is_some();
+    let kept = held
+        || !follows
+            && !read_all
+            && view.targets.as_ref().is_some_and(|(t, _)| t.size == (w, h))
+            && view.drawn.as_ref().is_some_and(|(was, _)| *was == from)
+            && since.is_some_and(|s| (0.0..view.animation_step()).contains(&s));
     // (Textures read apart since the picture was drawn: shown at the next
     // step, a frame asked for then.)
     if kept
@@ -4327,7 +4845,9 @@ fn viewport(
     } else {
         Vec::new()
     };
-    vp.size_targets(&mut view.targets, w, h);
+    if !held {
+        vp.size_targets(&mut view.targets, w, h);
+    }
     let (targets, id) = view.targets.as_ref().expect("made above");
     if !kept {
         let scene = view.scene.as_ref().expect("checked above");
@@ -4353,13 +4873,14 @@ fn viewport(
         }
         view.particles_shown = frame.particles.iter().map(|b| b.vertices.len() / 4).sum();
         frame.fog = frame.fog.map(|f| view_fog(f, orbit.distance));
-        let added = view.layers.placed(scene, shown);
+        let place = |kind, index| view.place_in(shown, kind, index);
+        let added = view.layers.placed(scene, shown, &place);
         frame.instances.extend(mg_area::placed_models(&settings, &added));
         frame.instances.extend(ghost_instances);
         frame.instances.extend(paint_instances);
         frame.instances.extend(preview_instances);
         if view.overlay(view.grid) {
-            frame.lines = grid_lines(view, shown);
+            frame.lines = grid_lines(view, shown, (w, h));
         }
         let placed: Vec<(usize, Vec3)> = if sound_ranges.is_empty() {
             Vec::new()
@@ -4423,6 +4944,11 @@ fn viewport(
     // (What the picture still waits for: drawn again when it comes.)
     let drawn = &vp.renderer.drawn;
     let pending = drawn.textures_pending > 0 || drawn.game_pending > 0 || drawn.volumes_pending > 0;
+    // (The renderer's count is of the picture drawn last, which is this
+    // view's only where it drew this frame.)
+    if !kept {
+        view.waits = pending;
+    }
     let watch_failed = view.watching.read(vp, &view.area.to_string());
     let response = ui.add(
         egui::Image::new(egui::load::SizedTexture::new(*id, size))
@@ -4446,6 +4972,7 @@ fn viewport(
         spawn_points: (!app.settings.no_spawn_markers)
             .then_some((f32::from(height) / 10.0, f32::from(width) / 10.0)),
         door_arrows: !app.settings.no_door_arrows,
+        guides: alignment_guides(view, shown, ghost.as_ref(), ghost_box, &pasted, &paste_boxes),
         ghost_box,
         paste_boxes,
     };
@@ -4459,9 +4986,11 @@ fn viewport(
         }
         _ => start_shown(app, view, start),
     };
+    let guides = marks.guides.clone();
     overlays(ui, view, shown, start, app.object_clip.as_ref(), door_brush, marks);
     sound_range_overlay(ui, view, shown, &sound_ranges);
     view.posed = copy;
+    view.guides = guides;
     // Where the pointer is, to the centimeter (Aurora shows whole meters).
     view.pointer = view.pointer_over(ui).and_then(|p| view.ground_at(p, 0.0));
     view.readout_rect = None;
@@ -4479,21 +5008,45 @@ fn viewport(
         {
             text.push_str(&format!("   selected: {tile}"));
         }
+        // (With Traps on, the trap of the door or placeable the pointer is
+        // on, in the trap's color.)
+        let trap = view
+            .overlay(view.traps)
+            .then(|| view.trap_under(app.game.as_deref()?, view.pointer_over(ui)?))
+            .flatten();
         let font = egui::FontId::monospace(12.0);
         let at = view.rect.left_bottom() + egui::vec2(8.0, -8.0);
         // (Cut short before the map at the bottom right, where the view is
         // too narrow for both: as the map was drawn last frame.)
         let room = view.map_rect.map_or(f32::INFINITY, |m| m.left() - READOUT_GAP - at.x);
-        let mut job = egui::text::LayoutJob::simple_singleline(text, font, Color32::WHITE);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
-        let galley = painter.layout_job(job);
-        let bg = Rect::from_min_size(
+        let line = |text: String, color: Color32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+            painter.layout_job(job)
+        };
+        let galley = line(text, Color32::WHITE);
+        let mut bg = Rect::from_min_size(
             at - egui::vec2(3.0, galley.size().y + 2.0),
             galley.size() + egui::vec2(6.0, 4.0),
         );
+        // (The trap on a line of its own above, so that the tile's name
+        // does not push it off the view; in short where the long one does
+        // not fit, cut short after that.)
+        let trap = trap.map(|t| {
+            let long = line(t.long(), TRAP_COLOR);
+            if long.elided { line(t.short(), TRAP_COLOR) } else { long }
+        });
+        if let Some(trap) = &trap {
+            let size = trap.size() + egui::vec2(6.0, 2.0);
+            bg = bg.union(Rect::from_min_size(bg.left_top() - egui::vec2(0.0, size.y), size));
+        }
         painter.rect_filled(bg, 3.0, Color32::from_black_alpha(140));
         view.readout_rect = Some(bg);
-        painter.galley(at - egui::vec2(0.0, galley.size().y), galley, Color32::WHITE);
+        let top = at - egui::vec2(0.0, galley.size().y);
+        if let Some(trap) = trap {
+            painter.galley(top - egui::vec2(0.0, trap.size().y), trap, TRAP_COLOR);
+        }
+        painter.galley(top, galley, Color32::WHITE);
     }
     walkmesh_overlay(app, ui, view);
     object_walkmesh_overlay(app, ui, view);
@@ -4713,8 +5266,9 @@ impl OverlayKey {
 }
 
 /// How high above the ground an object being moved stood as its drag
-/// began, and the object (kind, index) it was for ([`AreaView::lifts`]).
-type Lift = ((ObjectKind, usize), f32);
+/// began (`None`: over no floor of its own, [`lift_over`]), and the
+/// object (kind, index) it was for ([`AreaView::lifts`]).
+type Lift = ((ObjectKind, usize), Option<f32>);
 
 /// What the selected tiles' outlines were made for: the area as read
 /// ([`AreaView::overlay_generation`]), the workspace's revision it was
@@ -5220,7 +5774,10 @@ fn held_menu<'r>(ui: &egui::Ui, r: &'r egui::Response) -> (bool, egui::Popup<'r>
     } else {
         egui::PopupCloseBehavior::CloseOnClickOutside
     };
+    // (Laid out as `Popup::menu` lays out a menu, its rows justified: each
+    // as wide as the menu, their fills from edge to edge.)
     let menu = egui::Popup::from_response(r)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
         .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
         .close_behavior(close);
     (clicked, menu)
@@ -5258,6 +5815,8 @@ struct Marks {
     /// An arrow along each door's facing.
     door_arrows: bool,
     ghost_box: Option<(glam::Mat4, (Vec3, Vec3))>,
+    /// The alignment guides of what moves ([`alignment_guides`]).
+    guides: Vec<guides::Guide>,
     /// Each copy being pasted: where its model stands and its box (none
     /// where the ghost isn't drawn).
     paste_boxes: Vec<(glam::Mat4, (Vec3, Vec3))>,
@@ -5305,22 +5864,61 @@ fn marker_color(kind: ObjectKind) -> Color32 {
     }
 }
 
-/// The boxes of `shown`'s objects of the kinds shown (`show`) that have
-/// one ([`has_box`]), for the picture (`mg_render::Scene::boxes`): each
-/// round its model as `scene` draws it, posed where `shown` has it; a
-/// marker's in its kind's color 1.5 points wide, those of `selection` in
-/// the selection's color, thin over a dark edge, as the handles have
-/// them (`colors`); drawn after the markers' (their lines over them).
-/// `ppp`: so many of the picture's pixels a point; every line at least
-/// a pixel wide, the dark edge two wider than the line.
+/// The color the game draws a found trap in ("hostile": nwnplayer.ini's
+/// `[Trap Colors] HostileColor=255,0,0`, a trapped placeable's name in
+/// its popup `ff0101`; nwn.wiki's Colour Tokens and 1.69's notes): the
+/// Traps overlay's boxes and its name in the readout.
+/// The trap under the pointer, for its own line of the readout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrapReadout {
+    /// traps.2da's TrapName (or its label, or the row).
+    pub name: String,
+    pub detect_dc: u8,
+    pub disarm_dc: u8,
+}
+
+impl TrapReadout {
+    /// "Trap: Holy Trap, Average · detect DC 20 · disarm DC 25".
+    pub fn long(&self) -> String {
+        format!("Trap: {} · detect DC {} · disarm DC {}", self.name, self.detect_dc, self.disarm_dc)
+    }
+
+    /// Where the long line does not fit: "Trap: Holy Trap, Average · DC 20 / 25".
+    pub fn short(&self) -> String {
+        format!("Trap: {} · DC {} / {}", self.name, self.detect_dc, self.disarm_dc)
+    }
+}
+
+pub(crate) const TRAP_COLOR: Color32 = Color32::from_rgb(255, 0, 0);
+
+/// Which objects [`object_boxes`] boxes besides the markers: those of
+/// `selection` and, with `traps`, the trapped doors and placeables, of
+/// the kinds shown (`show`).
+#[derive(Clone, Copy)]
+struct Lit<'a> {
+    selection: &'a [(ObjectKind, usize)],
+    show: [bool; 9],
+    traps: bool,
+}
+
+/// The boxes of `shown`'s objects of the kinds shown that have one
+/// ([`has_box`], or a trap with Traps on), for the picture
+/// (`mg_render::Scene::boxes`): each round its model as `scene` draws
+/// it, posed where `shown` has it; a marker's in its kind's color 1.5
+/// points wide; those selected in the selection's color, thin over a
+/// dark edge, as the handles have them (`colors`); a trapped one not
+/// selected the same in [`TRAP_COLOR`]; drawn after the markers' (their
+/// lines over them), the selection's last. `ppp`: so many of the
+/// picture's pixels a point; every line at least a pixel wide, the dark
+/// edge two wider than the line.
 fn object_boxes(
     scene: &AreaScene,
     shown: &AreaModel,
-    selection: &[(ObjectKind, usize)],
-    show: [bool; 9],
+    lit: Lit,
     colors: &handles::Colors,
     ppp: f32,
 ) -> Vec<mg_render::BoxCopy> {
+    let Lit { selection, show, traps } = lit;
     // (At least a pixel of the picture wide: under one the renderer draws
     // a pixel that much fainter, and at a lower Area view resolution the
     // boxes faded. The owner's ruling of 26 November.)
@@ -5333,14 +5931,20 @@ fn object_boxes(
     // (The dark edge a pixel wider than the line on each side, however
     // small the picture: it shows either side of it.)
     edge.width = edge.width.max(line.width + 2.0);
+    let trap_line = mg_render::BoxStroke {
+        color: TRAP_COLOR.to_srgba_unmultiplied().map(|c| f32::from(c) / 255.0),
+        ..line
+    };
     let chosen = chosen_of(selection);
     let (mut markers, mut selected) = (Vec::new(), Vec::with_capacity(selection.len()));
+    let mut trapped = Vec::new();
     for (i, o) in shown.objects.iter().enumerate() {
         if !show[o.kind.index()] {
             continue;
         }
         let picked = chosen[o.kind.index()].get(o.index).copied().unwrap_or(false);
-        if !has_box(o.kind, picked, scene.draws(shown, i)) {
+        let trap = traps && o.trap.is_some();
+        if !trap && !has_box(o.kind, picked, scene.draws(shown, i)) {
             continue;
         }
         let (min, max) = scene.bounds(shown, i);
@@ -5355,14 +5959,131 @@ fn object_boxes(
         }
         if picked {
             selected.push(mg_render::BoxCopy { transform, line, edge: Some(edge) });
+        } else if trap {
+            trapped.push(mg_render::BoxCopy { transform, line: trap_line, edge: Some(edge) });
         } else {
             let line = stroke(Stroke::new(1.5, marker_color(o.kind)));
             markers.push(mg_render::BoxCopy { transform, line, edge: None });
         }
     }
+    markers.extend(trapped);
     markers.extend(selected);
     markers
 }
+
+/// The alignment guides of what moves now (Alignment guides, in the
+/// header's Overlays): a placeable or door dragged (moved, slid along an
+/// arrow or raised: the first selected, the one snapping moves, when
+/// several are), else the blueprint about to be placed (its ghost), else
+/// the first placeable or door being pasted. Lined up with the
+/// placeables and doors shown within [`guides::REACH`] whose middles
+/// are in the view, the selection's own left out; level marks only while
+/// it is raised. Nothing while nothing moves: the area's objects are
+/// looked at only then, each by its place before its box.
+fn alignment_guides(
+    view: &AreaView,
+    shown: &AreaModel,
+    ghost: Option<&mg_area::AreaObject>,
+    ghost_box: Option<(glam::Mat4, (Vec3, Vec3))>,
+    pasted: &[mg_area::AreaObject],
+    paste_boxes: &[(glam::Mat4, (Vec3, Vec3))],
+) -> Vec<guides::Guide> {
+    use guides::GuideBox;
+    let Some(scene) = view.scene.as_ref().filter(|_| view.overlay(view.align_guides)) else {
+        return Vec::new();
+    };
+    let lines_up = |kind: ObjectKind| matches!(kind, ObjectKind::Placeable | ObjectKind::Door);
+    let boxed = |(transform, bounds): (glam::Mat4, (Vec3, Vec3))| GuideBox { transform, bounds };
+    let dragged = match view.drag {
+        Some(Drag::Move { .. }) => Some(false),
+        Some(Drag::Slide { axis, .. }) => Some(axis == 2),
+        Some(Drag::Lift { .. }) => Some(true),
+        _ => None,
+    };
+    let mut chosen = None;
+    let mover = if let Some(level) = dragged {
+        let first = view.selection.first().and_then(|&(k, i)| view.place_in(shown, k, i));
+        chosen = Some(chosen_of(&view.selection));
+        first.filter(|&i| lines_up(shown.objects[i].kind)).map(|i| {
+            let b = boxed((shown.objects[i].model_transform(), scene.bounds(shown, i)));
+            (b, level)
+        })
+    } else if let Some(b) = ghost_box.filter(|_| ghost.is_some_and(|o| lines_up(o.kind))) {
+        Some((boxed(b), false))
+    } else {
+        let first = pasted.iter().position(|o| lines_up(o.kind));
+        first.and_then(|k| paste_boxes.get(k)).map(|&b| (boxed(b), false))
+    };
+    let Some((mover, level)) = mover else { return Vec::new() };
+    let at = mover.transform.w_axis.truncate();
+    // (Four points across the view at its distance, in meters: a meter
+    // to the camera's right, which the view does not foreshorten.)
+    let right = view.camera().map(|c| (c.target - c.eye).cross(Vec3::Z).normalize_or_zero());
+    let right = right.filter(|r| *r != Vec3::ZERO).unwrap_or(Vec3::X);
+    let across = view.screen_pos(at).zip(view.screen_pos(at + right)).map(|(a, b)| a.distance(b));
+    let tolerance = guides::tolerance(across.unwrap_or(0.0));
+    let reach = guides::REACH * guides::REACH;
+    let others = (shown.objects.iter().enumerate())
+        .filter(|(_, o)| lines_up(o.kind) && view.show[o.kind.index()])
+        .filter(|(_, o)| (o.position - at).truncate().length_squared() <= reach)
+        .filter(|(_, o)| {
+            let picked = chosen.as_ref().map(|c| &c[o.kind.index()]);
+            !picked.is_some_and(|c| c.get(o.index).copied().unwrap_or(false))
+        })
+        .filter_map(|(i, o)| {
+            let b = boxed((o.model_transform(), scene.bounds(shown, i)));
+            let (min, max) = b.bounds;
+            let middle = b.transform.transform_point3((min + max) * 0.5);
+            let seen = view.screen_pos(middle).is_some_and(|p| view.rect.contains(p));
+            seen.then_some(((o.kind, o.index), b))
+        });
+    guides::find(&mover, others, tolerance, level)
+}
+
+/// The alignment guides over the view, in `color` over the handles' dark
+/// edge (under the handles): an edge's or a middle's line through both
+/// boxes, with a dot at each end of the other's edge; a level mark a
+/// dashed line between the two bases, with a dot on the other's.
+/// `segment`: a line in the world on the screen, as `overlays` cuts it.
+fn guide_lines(
+    canvas: &mut handles::Canvas,
+    guides: &[guides::Guide],
+    color: Color32,
+    segment: &dyn Fn(Vec3, Vec3) -> Option<[Pos2; 2]>,
+) {
+    use handles::Lay;
+    for g in guides {
+        let Some([a, b]) = segment(g.line.0, g.line.1) else { continue };
+        if g.kind == guides::GuideKind::Level {
+            let (length, dash) = (a.distance(b), GUIDE_DASH);
+            let mut s = 0.0;
+            while s < length {
+                let e = (s + dash).min(length);
+                canvas.path(
+                    vec![a.lerp(b, s / length), a.lerp(b, e / length)],
+                    false,
+                    1.5,
+                    color,
+                    1.0,
+                    Lay::Back,
+                );
+                s += dash * 2.0;
+            }
+        } else {
+            canvas.path(vec![a, b], false, 1.5, color, 1.0, Lay::Back);
+        }
+        for &m in &g.marks {
+            if let Some([p, _]) = segment(m, m) {
+                canvas.dot(p, GUIDE_DOT, color, 1.0, Lay::Back);
+            }
+        }
+    }
+}
+
+/// An alignment guide's dashes (and the gaps between them) and its dots'
+/// radius, points.
+const GUIDE_DASH: f32 = 6.0;
+const GUIDE_DOT: f32 = 2.5;
 
 /// Markers for objects without models, outlines, the grid, the start
 /// location and the selection, drawn over the view.
@@ -5456,6 +6177,16 @@ fn overlays(
             let n = o.outline.len();
             for k in 0..n {
                 draw(&mut canvas, o.outline[k], o.outline[(k + 1) % n]);
+            }
+            // Selected, each corner is a handle: led over the ground, it
+            // moves that corner (`AreaView::corner_at`).
+            if selected && !o.locked && view.read_only.is_none() && n >= 3 {
+                for (k, &p) in o.outline.iter().enumerate() {
+                    if let Some(c) = at(p) {
+                        let on = handles::Lit::lights(lit, &Handle::Corner(i, k));
+                        handles::foot_handle(&mut canvas, &colors, c, CORNER_HANDLE, on);
+                    }
+                }
             }
             if let Some((height, width)) = marks.spawn_points {
                 for (k, &p) in o.spawn_points.iter().enumerate() {
@@ -5577,6 +6308,10 @@ fn overlays(
             }
         }
     }
+    // (Where the pasted doors would go: the hooks they take are lit.)
+    let mut pasted_doors: Vec<(Vec3, f32)> = Vec::new();
+    let pasting_doors = view.pasting
+        && clip.is_some_and(|c| c.objects.iter().any(|(o, _, _)| o.kind == ObjectKind::Door));
     if view.pasting
         && let Some(clip) = clip
         && let Some(at) = hover.and_then(|p| view.area_point(p))
@@ -5584,6 +6319,9 @@ fn overlays(
         let stroke = Stroke::new(1.5, Color32::from_rgb(120, 230, 255));
         let places = pasted_places(view, clip, view.snapped(at));
         for (k, ((o, _, _), (p, r))) in clip.objects.iter().zip(places).enumerate() {
+            if o.kind == ObjectKind::Door {
+                pasted_doors.push((p, r));
+            }
             if o.kind.has_outline() {
                 let mut o = o.clone();
                 pose(&mut o, p, r);
@@ -5611,16 +6349,22 @@ fn overlays(
             line(a, b, stroke);
         }
     }
-    if door_brush {
+    // The alignment guides of what moves, in the accent's dark-theme
+    // value in both themes, as the handles keep one value: the light
+    // theme's dark blue was lost on a dark area.
+    guide_lines(&mut canvas, &marks.guides, mg_uikit::Tokens::DARK.accent, &segment);
+    if door_brush || pasting_doors {
         // The door hooks: a short line across the doorway, the one the door
-        // would go on bright (none with Alt, which places it freely).
+        // would go on bright (none with Alt, which places it freely); for
+        // a paste, those its doors take.
         let off = hooks_off(ui.ctx());
         let near = match hover.and_then(|p| door_at(view, p, off)) {
-            Some(DoorAt::Hook(h)) => Some(h),
+            Some(DoorAt::Hook(h)) if !pasting_doors => Some(h),
             _ => None,
         };
         for h in &shown.hooks {
-            let lit = near.is_some_and(|n| n.position == h.position && n.bearing == h.bearing);
+            let lit = near.is_some_and(|n| n.position == h.position && n.bearing == h.bearing)
+                || pasted_doors.contains(&(h.position, h.bearing));
             let color =
                 if lit { Color32::from_rgb(120, 255, 140) } else { Color32::from_rgb(60, 140, 80) };
             let across = Vec3::new(h.bearing.cos(), h.bearing.sin(), 0.0);
@@ -5737,6 +6481,29 @@ fn overlays(
     // 4), before it is taken.
     if let (Some(h), Some(p)) = (under, hover) {
         handles::name_chip(&mut canvas, &painter, &t, &colors, &h, p);
+    }
+    // On an edge of a selected outline, away from its corners: where a
+    // double click puts a corner, a hollow handle.
+    let edge = hover.filter(|_| marks.answers && view.drag.is_none() && under.is_none());
+    if let Some((_, _, p)) = edge.and_then(|p| view.edge_at(p))
+        && let Some(c) = at(p)
+    {
+        handles::hollow_dot(&mut canvas, c, CORNER_HANDLE * 0.5, colors.turn.1);
+    }
+    // A corner led where the outline would cross itself: said beside it,
+    // in the X axis's red (the drop puts it back).
+    if let Some(Drag::MoveCorner { object, at: to, .. }) = view.drag
+        && let Some(now) = shown.objects.get(object)
+        && let Some(was) = view.model.as_ref().and_then(|m| m.objects.get(object))
+        && let Some(refused) = Refused::of(&was.outline, &now.outline)
+        && let Some(c) = at(to)
+    {
+        let text = refused.chip().to_owned();
+        canvas.chip(&painter, &t, c + handles::RING_CHIP, text, colors.axes[0].0);
+    }
+    // The Ruler's measure, over the rest.
+    if view.ruler_on {
+        ruler::draw(view, hover, (&t, &colors), &mut canvas, &painter, &segment);
     }
     canvas.paint(&painter);
     // The pointer says a handle can be taken hold of: a hand, closed while
@@ -5855,6 +6622,19 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         return;
     }
     let read_only = read_only.is_some();
+    // Page Up and Page Down with a door going on a hook that has others
+    // stacked above or below it (a tile of two floors): the next hook up
+    // or down. The keys are taken then, and move nothing else; with no
+    // hook that way they do what they do otherwise (below).
+    if !read_only && !ui.ctx().memory(|m| m.focused().is_some()) {
+        use crate::keys::Cmd;
+        for (cmd, up) in [(Cmd::SurfaceAbove, true), (Cmd::SurfaceBelow, false)] {
+            if ui.input(|i| app.keymap.pressed(i, cmd)) && view.step_hook(up) {
+                ui.ctx().input_mut(|i| app.keymap.consume(i, cmd));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     // Q and E turn a blueprint about to be placed (dragged, or chosen in
     // the palette), as they turn a selection; a door on a hook faces as
     // the hook does.
@@ -5895,6 +6675,11 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
     {
         tools::toggle(app, view, tools::AreaTool::Paint);
     }
+    // M, the shelf's Ruler (in a read-only area too: it changes nothing).
+    if !typing && response.hovered() && ui.input(|i| app.keymap.pressed(i, crate::keys::Cmd::Ruler))
+    {
+        tools::toggle(app, view, tools::AreaTool::Ruler);
+    }
     // The tile tools' keys: on the tiles selected, or the tool chosen.
     // (Not while a tree goes to its lines by letters, as the camera's.)
     if !typing
@@ -5913,6 +6698,7 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         crate::terrain_mode::active(app, view).map(|b| b.brush),
         view.pasting,
         view.tile_pasting,
+        view.ruler_on,
     );
     if view.tool != tool {
         view.tool = tool;
@@ -5971,6 +6757,15 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         }
         return;
     }
+    // The Ruler: its clicks, Escape and Ctrl+C are its own. (Down, where
+    // a paste or something else to place was taken meanwhile.)
+    if view.ruler_on && ruler::displaced(app, view) {
+        (view.ruler_on, view.ruler) = (false, None);
+    }
+    if PressTo::of(app, view) == PressTo::Ruler {
+        ruler::input(app, ui, view, response);
+        return;
+    }
     let hovered = response.hovered();
 
     // Copy, cut and paste (egui's events, or the keys where it sends none).
@@ -6027,7 +6822,14 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             // there to here, closed at once.
             if let Some(corners) = rectangle_to(&view.outline, at, rectangle) {
                 view.outline.clear();
-                redraw_outline(app, view, kind, index, &corners);
+                redraw_outline(
+                    app,
+                    view,
+                    (kind, index),
+                    &corners,
+                    StandAt::FirstClick,
+                    "Redraw Polygon",
+                );
                 view.redraw = None;
                 return;
             }
@@ -6037,7 +6839,14 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             let closing = response.double_clicked() || response.triple_clicked();
             if closing && view.outline.len() >= 3 {
                 let outline = std::mem::take(&mut view.outline);
-                redraw_outline(app, view, kind, index, &outline);
+                redraw_outline(
+                    app,
+                    view,
+                    (kind, index),
+                    &outline,
+                    StandAt::FirstClick,
+                    "Redraw Polygon",
+                );
                 view.redraw = None;
             }
         }
@@ -6200,6 +7009,7 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         && view
             .handle_under(pos, ui.input(|i| i.modifiers), !app.settings.no_spawn_markers, None)
             .is_none()
+        && view.edge_at(pos).is_none()
     {
         let hits: Vec<(ObjectKind, usize)> = view
             .pick_all(pos)
@@ -6268,7 +7078,15 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             }
         }
     }
+    // A right click on a corner of a selected outline: its menu's Remove
+    // Corner, the selection kept (an object behind the corner is not
+    // picked).
+    if response.secondary_clicked() {
+        let pos = response.interact_pointer_pos();
+        view.menu_corner = pos.and_then(|p| view.corner_at(p)).filter(|_| !read_only);
+    }
     if response.secondary_clicked()
+        && view.menu_corner.is_none()
         && let Some(pos) = response.interact_pointer_pos()
     {
         // (Kept where what the press acts on is selected: one of several,
@@ -6297,11 +7115,27 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
     // A double click shows the object's Properties in the Right Dock's
     // panel (ruling Q1; a quick one after another click counts as a
     // triple).
-    let double_click_picked = (response.double_clicked() || response.triple_clicked())
+    let double = response.double_clicked() || response.triple_clicked();
+    let double_click_picked = double
         .then(|| response.interact_pointer_pos())
         .flatten()
         .and_then(|pos| view.press_target(&view.pick_all(pos)));
-    if let Some(i) = double_click_picked
+    // On an edge of a selected outline, a corner put there (before the
+    // object's Properties).
+    let on_edge = double
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .filter(|_| view.drag.is_none())
+        .and_then(|pos| view.edge_at(pos));
+    if let Some((object, at, p)) = on_edge {
+        if let Some(mut outline) =
+            view.model.as_ref().and_then(|m| m.objects.get(object)).map(|o| o.outline.clone())
+        {
+            outline.insert(at.min(outline.len()), p);
+            let now = ui.input(|i| i.time);
+            reshape(app, view, object, &outline, ("Add Corner", "added"), now);
+        }
+    } else if let Some(i) = double_click_picked
         && let Some(o) = view.model.as_ref().map(|m| &m.objects[i])
     {
         let (kind, index) = (o.kind, o.index);
@@ -6362,6 +7196,10 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
         view.drag = if let Some(Handle::SpawnTip(object, point)) = taken {
             let (pivot, facing) = spawn_point(object, point);
             Some(Drag::FaceSpawn { object, point, pivot, facing })
+        } else if let Some(Handle::Corner(object, corner)) = taken {
+            let o = view.model.as_ref().and_then(|m| m.objects.get(object));
+            let was = o.and_then(|o| o.outline.get(corner).copied());
+            was.map(|was| Drag::MoveCorner { object, corner, at: was, was })
         } else if let Some(Handle::SpawnFoot(object, point)) = taken {
             let (was, _) = spawn_point(object, point);
             Some(Drag::MoveSpawn { object, point, at: was, was })
@@ -6472,6 +7310,16 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                 view.drag = Some(Drag::MoveSpawn { object, point, at, was });
             }
         }
+        Some(Drag::MoveCorner { object, corner, was, .. }) if held.by(button) => {
+            if let Some(now) = pointer.and_then(|p| view.ground_at(p, was.z)) {
+                // On the ground there, Aurora's lift above it, as drawn.
+                let to = view.kept_in_area(view.snapped(now));
+                let z = view.ground.as_ref().and_then(|g| g.height(to.truncate(), to.z));
+                let lift = mg_module::instances::OUTLINE_LIFT;
+                let at = to.with_z(z.map_or(to.z, |z| z + lift));
+                view.drag = Some(Drag::MoveCorner { object, corner, at, was });
+            }
+        }
         Some(Drag::Start { turn: true, grip, at, was, .. }) if held.by(button) => {
             if let Some(to) = pointer.and_then(|p| view.angle_about(at, p)) {
                 let facing = mg_area::arrange::snap_rotation(to, view.snap.1);
@@ -6577,6 +7425,17 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                     app.actions.push(Action::Apply(Command::new("Move Spawn Point", edits)));
                 }
             }
+            Some(Drag::MoveCorner { object, corner, at, was }) => {
+                let o = view.model.as_ref().and_then(|m| m.objects.get(object));
+                if let Some(mut outline) = o.map(|o| o.outline.clone())
+                    && corner < outline.len()
+                    && at.truncate() != was.truncate()
+                {
+                    outline[corner] = at;
+                    let now = ui.input(|i| i.time);
+                    reshape(app, view, object, &outline, ("Move Corner", "moved"), now);
+                }
+            }
             Some(Drag::Start { turn, at, facing, was, .. }) => {
                 if turn && facing != was.1 {
                     turn_start_location(app, facing);
@@ -6609,7 +7468,10 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                 if !matches!(drag, Drag::Turn { .. } | Drag::Spin { .. }) {
                     view.key_turn = None;
                 }
-                commit_moves(app, view, &moved, label);
+                match label {
+                    "Raise" => commit_hand_moves(app, view, &moved, label),
+                    _ => commit_moves(app, view, &moved, label),
+                }
             }
             None => {}
         }
@@ -6664,13 +7526,24 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
     }
     // (Delete in a text field is the field's, as the tile selection has it:
     // it deleted the selection under the pointer too.)
+    // (Nor while a list has the keyboard: a form's inventory, whose Delete
+    // removes its rows.)
     if hovered
         && !typing
         && !read_only
         && !view.selection.is_empty()
+        && !crate::list_keys::has_keyboard(ui.ctx())
         && ui.input(|i| i.key_pressed(egui::Key::Delete))
     {
-        delete(app, view);
+        // (The pointer on a corner of a selected outline: that corner,
+        // not the selection; at three corners, nothing.)
+        let corner = view.pointer_over(ui).and_then(|p| view.corner_at(p));
+        match corner {
+            Some((object, corner)) => {
+                remove_corner(app, view, object, corner, ui.input(|i| i.time));
+            }
+            None => delete(app, view),
+        }
     }
     // Escape with nothing in hand (no drag, brush or paste, which it drops
     // first): nothing selected.
@@ -6980,6 +7853,13 @@ fn append_object(
     what: String,
     by: &'static str,
 ) -> bool {
+    // (Put down onto an object, or stepped by Page Up and Page Down: a
+    // small height set by hand, marked so: review 5.16 AV4.)
+    let mut item = item;
+    let at = ["XPosition", "YPosition", "ZPosition"].map(|l| item.float(l).unwrap_or(0.0));
+    if hand_lifted(view.ground.as_ref(), kind, Vec3::from(at)) {
+        item.set(mg_area::LIFTED, mg_gff::Value::Byte(1));
+    }
     let Some(ws) = app.ws.as_mut() else { return false };
     let git = view.git();
     let index = ws.doc(&git).ok().and_then(|g| g.root.list(kind.list())).map_or(0, <[_]>::len);
@@ -7020,7 +7900,7 @@ fn to_place(app: &Moonglow) -> bool {
 }
 
 /// Places blueprint `key` at `at` (a trigger or encounter along `outline`,
-/// standing at its first point; a trigger's points in Aurora's order,
+/// standing at its first point, its points in Aurora's order,
 /// [`mg_module::instances::outline_order`]), as Aurora does, and selects
 /// it.
 fn place(
@@ -7041,7 +7921,7 @@ fn place(
         .iter()
         .map(|p| [p.x - at.x, p.y - at.y, ground(*p).unwrap_or(p.z) + OUTLINE_LIFT])
         .collect();
-    if kind == ObjectKind::Trigger {
+    if matches!(kind, ObjectKind::Trigger | ObjectKind::Encounter) {
         relative = in_aurora_order(&relative);
     }
     let placement = Placement { position: position.to_array(), rotation };
@@ -7073,11 +7953,39 @@ fn place_door(app: &mut Moonglow, view: &mut AreaView, key: ResKey, door: DoorAt
     }
 }
 
+/// The snapping that applies this frame ([`AreaView::snap`]): the
+/// settings', each flipped while V ([`SNAP_FLIP`]) is held during a drag
+/// (a move, a turn, a handle's, the start location's, a blueprint dragged
+/// to be placed, a paint stroke; not a box), with Shift too (the
+/// handles'), not with Ctrl (Ctrl+V pastes).
+fn snapping(app: &Moonglow, ctx: &egui::Context, view: &mut AreaView) {
+    let placing = egui::DragAndDrop::has_any_payload(ctx) && view.ghost_shown.is_some();
+    view.snap_dragging =
+        placing || view.paint.painting || view.drag.is_some_and(|d| !matches!(d, Drag::Box { .. }));
+    let typing = ctx.memory(|m| m.focused().is_some());
+    view.snap_flipped = view.snap_dragging
+        && !typing
+        && ctx.input(|i| i.key_down(SNAP_FLIP) && !i.modifiers.command);
+    let s = app.settings.snapping;
+    let flip = view.snap_flipped;
+    view.snap = (
+        (s.grid_on != flip).then(|| f32::from(s.grid) / 100.0),
+        (s.angle_on != flip).then(|| f32::from(s.angle)),
+    );
+    view.turn_step = f32::from(s.angle);
+}
+
+/// The key that flips the snapping while it is held during a drag, Shift
+/// held or not: the owner's choice for 5.15.2 (5.15.0 had Ctrl, which
+/// moves the camera; 5.15.1 F, which is Focus Selection's too). V is free
+/// in the area view with and without Shift.
+pub(crate) const SNAP_FLIP: egui::Key = egui::Key::V;
+
 /// The turn keys and how far each turns (radians, anticlockwise): Q and E
-/// by the snapping angle (15° when free), Shift + Q and E by 90°.
+/// by the Turn list's angle, on or off, Shift + Q and E by 90°.
 fn turn_keys(view: &AreaView) -> [(crate::keys::Cmd, f32); 4] {
     use crate::keys::Cmd;
-    let step = view.snap.1.unwrap_or(15.0).to_radians();
+    let step = view.turn_step.to_radians();
     [
         (Cmd::TurnLeft, step),
         (Cmd::TurnRight, -step),
@@ -7112,24 +8020,8 @@ fn fan(mesh: &mut egui::Mesh, points: &[Pos2], color: Color32) {
 /// The twelve edges of the box `min`–`max` placed by `t`.
 fn box_edges(t: glam::Mat4, min: Vec3, max: Vec3) -> impl Iterator<Item = (Vec3, Vec3)> {
     let c = mg_render::box_corners(min, max).map(|p| t.transform_point3(p));
-    BOX_EDGES.into_iter().map(move |(a, b)| (c[a], c[b]))
+    mg_render::BOX_EDGES.into_iter().map(move |(a, b)| (c[a], c[b]))
 }
-
-/// A box's edges by its corners (`mg_render::box_corners`).
-const BOX_EDGES: [(usize, usize); 12] = [
-    (0, 1),
-    (1, 3),
-    (3, 2),
-    (2, 0),
-    (4, 5),
-    (5, 7),
-    (7, 6),
-    (6, 4),
-    (0, 4),
-    (1, 5),
-    (2, 6),
-    (3, 7),
-];
 
 /// The farthest the game's camera stands from the player (metres; the
 /// camera as a player enters, NWScript's SetCameraFacing): the view's fog
@@ -7256,7 +8148,8 @@ fn ghost(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView) -> Option<mg_ar
     // (With Paint on, the palette's choice is not placed by a click
     // ([`brush`]): the brush shows its own placeables, and nothing else.)
     let key = unnamed.or(dragged.map(|d| d.0)).or_else(|| brush(app));
-    let Some(key) = key.filter(|_| !view.pasting && view.outline.is_empty()) else {
+    let Some(key) = key.filter(|_| !view.pasting && !view.ruler_on && view.outline.is_empty())
+    else {
         view.ghost = None;
         return None;
     };
@@ -7324,9 +8217,51 @@ fn raise(o: &mut Orbit, by: f32) {
 /// One command that puts each object (by its position in the model) where
 /// the drag left it.
 fn commit_moves(app: &mut Moonglow, view: &AreaView, moved: &[(usize, Vec3, f32)], label: &str) {
-    if let Some(command) = moves_command(app, view, moved, label) {
+    if let Some(command) = moves_command(app, view, moved, label, false) {
         app.actions.push(Action::Apply(command));
     }
+}
+
+/// [`commit_moves`] for a height set by hand (Alt + drag, Page Up and
+/// Page Down, Drop onto Object, Drop to Ground): each object's small lift
+/// is marked so ([`hand_lift_edit`]).
+fn commit_hand_moves(
+    app: &mut Moonglow,
+    view: &AreaView,
+    moved: &[(usize, Vec3, f32)],
+    label: &str,
+) {
+    if let Some(command) = moves_command(app, view, moved, label, true) {
+        app.actions.push(Action::Apply(command));
+    }
+}
+
+/// The edit that marks object `o`, standing at `to` with its height set
+/// by hand, as lifted so ([`mg_area::LIFTED`]): where its height above
+/// the floor under it is over 0 and up to [`ON_GROUND`], which a drag or
+/// a copy would otherwise put on the floor; the mark taken away where it
+/// is anywhere else. `None` where the mark is as it should be already.
+pub(crate) fn hand_lift_edit(
+    ground: Option<&Ground>,
+    git: ResKey,
+    o: &mg_area::AreaObject,
+    to: Vec3,
+) -> Option<mg_edit::Edit> {
+    let want = hand_lifted(Some(ground?), o.kind, to);
+    (want != o.lifted).then(|| mg_edit::Edit::SetField {
+        key: git,
+        path: mg_edit::GffPath::root().item(o.kind.list(), o.index),
+        label: mg_area::LIFTED.into(),
+        value: want.then_some(mg_gff::Value::Byte(1)),
+    })
+}
+
+/// Whether an object of `kind` standing at `to`, its height set by hand,
+/// is marked lifted ([`mg_area::LIFTED`]): it is over 0 and up to
+/// [`ON_GROUND`] above the floor under it.
+fn hand_lifted(ground: Option<&Ground>, kind: ObjectKind, to: Vec3) -> bool {
+    let lift = ground.and_then(|g| g.floor_under(to.truncate(), to.z, SUNK)).map(|f| to.z - f);
+    lifts(kind) && lift.is_some_and(|l| l > 0.0 && l <= ON_GROUND)
 }
 
 /// The command that stands each object (by its place in the model) where
@@ -7336,6 +8271,7 @@ fn moves_command(
     view: &AreaView,
     moved: &[(usize, Vec3, f32)],
     label: &str,
+    hand: bool,
 ) -> Option<Command> {
     let (Some(model), Some(ws)) = (&view.model, app.ws.as_mut()) else { return None };
     let git = view.git();
@@ -7347,6 +8283,9 @@ fn moves_command(
         let o = &model.objects[i];
         let Some(s) = doc.root.list(o.kind.list()).and_then(|l| l.get(o.index)) else { continue };
         edits.extend(mg_area::edit::move_edits_on(git, o, s, position, rotation, Some(&on)));
+        if hand {
+            edits.extend(hand_lift_edit(view.ground.as_ref(), git, o, position));
+        }
     }
     (!edits.is_empty()).then(|| Command::new(label, edits))
 }
@@ -7669,11 +8608,20 @@ fn copy_selection(app: &mut Moonglow, view: &AreaView) -> Option<ObjectClip> {
 /// Where each copied object would stand with the first at `at` (the ground
 /// under the pointer), and how it would be turned: the same places around
 /// it, the same heights above the ground (outlines at their own), all
-/// turned together by Q and E ([`AreaView::paste_turn`]).
+/// turned together by Q and E ([`AreaView::paste_turn`]). A door goes on
+/// the door hook within [`DOOR_REACH`] of where it would stand, facing as
+/// the hook does, as a door placed from the palette goes ([`door_at`]);
+/// one hook to a door, and none with Alt held (`AreaView::hooks_off`).
+/// The first door takes the hook Page Up or Page Down chose among those
+/// stacked with its own ([`AreaView::picked_hook`]).
 fn pasted_places(view: &AreaView, clip: &ObjectClip, at: Vec3) -> Vec<(Vec3, f32)> {
     // (Turned by Q and E as one, about where it is put down: each led
     // round with the rest, each facing turned with it but a sound's.)
     let round = Vec2::from_angle(view.paste_turn);
+    let hooks = view.model.as_ref().filter(|_| !view.hooks_off);
+    let mut taken: Vec<Vec3> = Vec::new();
+    let mut first_door = true;
+    view.paste_hook.set(None);
     clip.objects
         .iter()
         .map(|(o, _, lift)| {
@@ -7683,7 +8631,24 @@ fn pasted_places(view: &AreaView, clip: &ObjectClip, at: Vec3) -> Vec<(Vec3, f32
                 return (xy.extend(o.position.z), r);
             }
             let ground = view.ground.as_ref().and_then(|g| g.height(xy, at.z));
-            (xy.extend(ground.unwrap_or(at.z) + lift), r)
+            let p = xy.extend(ground.unwrap_or(at.z) + lift);
+            let hook = hooks.filter(|_| o.kind == ObjectKind::Door).and_then(|m| {
+                let free = |h: &&mg_area::DoorHook| !taken.contains(&h.position);
+                let near = m.hooks_near(p, DOOR_REACH).find(free).copied();
+                if !std::mem::take(&mut first_door) {
+                    return near;
+                }
+                let hook = view.picked_hook(m, near);
+                view.paste_hook.set(hook);
+                hook
+            });
+            match hook {
+                Some(h) => {
+                    taken.push(h.position);
+                    (h.position, h.bearing)
+                }
+                None => (p, r),
+            }
         })
         .collect()
 }
@@ -7842,10 +8807,20 @@ fn pose(o: &mut mg_area::AreaObject, p: Vec3, r: f32) {
     o.position = p;
 }
 
-/// A spawn point being dragged: its encounter's place in the model, its
-/// place among the encounter's points, and where it is led (`Ok`) or the
-/// way it is turned to face (`Err`).
-type SpawnPosed = (usize, usize, Result<Vec3, f32>);
+/// A point of an encounter or trigger being dragged: its object's place in
+/// the model, the point's place among its spawn points or corners, and
+/// what is led.
+type SpawnPosed = (usize, usize, Led);
+
+/// What a drag leads of a point of an outline object: a spawn point to a
+/// place or to face a way (radians), or a corner of the outline to a
+/// place (on the ground, plus Aurora's lift, as drawn corners are).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Led {
+    Spawn(Vec3),
+    Face(f32),
+    Corner(Vec3),
+}
 
 /// Poses `posed`, a copy of the model's objects `base` kept from frame
 /// to frame: the objects posed last time (`last`) and those posed now are
@@ -7894,17 +8869,18 @@ fn pose_kept(
     if let Some((object, point, to)) = spawn
         && let Some(o) = posed.get_mut(object)
     {
-        match to {
-            Ok(at) => {
-                if let Some(p) = o.spawn_points.get_mut(point) {
-                    *p = at;
-                }
-            }
-            Err(facing) => {
+        let slot = match to {
+            Led::Spawn(at) => o.spawn_points.get_mut(point).map(|p| (p, at)),
+            Led::Corner(at) => o.outline.get_mut(point).map(|p| (p, at)),
+            Led::Face(facing) => {
                 if let Some(f) = o.spawn_facings.get_mut(point) {
                     *f = facing;
                 }
+                None
             }
+        };
+        if let Some((p, at)) = slot {
+            *p = at;
         }
     }
     *last = now;
@@ -7960,7 +8936,7 @@ fn commit_key_turn(app: &mut Moonglow, view: &mut AreaView, now: bool) {
     let selected = std::mem::replace(&mut view.selection, k.selection);
     let moved = view.turned(k.by);
     view.selection = selected;
-    if let Some(command) = moves_command(app, view, &moved, "Rotate") {
+    if let Some(command) = moves_command(app, view, &moved, "Rotate", false) {
         if !now {
             app.actions.push(Action::Apply(command));
         } else if let Err(e) = app.apply(command) {
@@ -8083,7 +9059,7 @@ fn drop_to_ground(app: &mut Moonglow, view: &AreaView) {
             ((z - o.position.z).abs() > 1e-4).then_some((i, xy.extend(z), o.rotation))
         })
         .collect();
-    commit_moves(app, view, &moved, "Drop to Ground");
+    commit_hand_moves(app, view, &moved, "Drop to Ground");
 }
 
 /// How far above an object Drop onto Object looks for a surface, meters:
@@ -8117,7 +9093,7 @@ fn drop_onto_objects(app: &mut Moonglow, view: &AreaView) {
             ))
         })
         .collect();
-    commit_moves(app, view, &moved, "Drop onto Object");
+    commit_hand_moves(app, view, &moved, "Drop onto Object");
 }
 
 /// How near a surface an object counts as standing on it, meters (what
@@ -8164,7 +9140,7 @@ fn step_to_surface(app: &mut Moonglow, view: &AreaView, up: bool) {
         .map(|(o, &i)| (i, o.position + Vec3::Z * by, o.rotation))
         .collect();
     let label = if up { "Raise to Surface" } else { "Lower to Surface" };
-    commit_moves(app, view, &moved, label);
+    commit_hand_moves(app, view, &moved, label);
 }
 
 /// Page Up and Page Down while placing: the blueprint about to be placed
@@ -8341,6 +9317,21 @@ fn editing_items(
     ui: &mut egui::Ui,
     single: Option<(ObjectKind, usize)>,
 ) {
+    // Opened on a corner of a selected outline: Remove Corner first, off
+    // at three corners (an outline keeps three).
+    let corner = view.menu_corner.and_then(|(object, corner)| {
+        let o = view.model.as_ref()?.objects.get(object)?;
+        (corner < o.outline.len()).then_some((object, corner, o.outline.len(), o.kind))
+    });
+    if let Some((object, corner, n, kind)) = corner {
+        let item = ui.add_enabled(n > 3, egui::Button::new("Remove Corner"));
+        let item = item.on_disabled_hover_text(least_corners(kind));
+        if item.clicked() {
+            remove_corner(app, view, object, corner, ui.input(|i| i.time));
+            ui.close();
+        }
+        mg_uikit::menu_separator(ui);
+    }
     // Opened on a tile, no object there: the tile's items first.
     if let Some(t) = view.menu_tile {
         crate::tile_select::ground_items(app, view, ui, t);
@@ -9019,28 +10010,30 @@ fn lights_of(table: &mg_2da::TwoDa, colors: &[Color32]) -> (Vec<StockLight>, Vec
 
 /// A light's row in a menu: its color and its name.
 fn light_button(ui: &mut egui::Ui, light: &StockLight) -> egui::Response {
-    light_row(ui, light, |ui| ui.button(&light.name))
+    light_row(ui, light, None)
 }
 
-/// A light's row: a dot of its color, then what `named` puts beside it
-/// (its name, as a button or as a choice).
-fn light_row(
-    ui: &mut egui::Ui,
-    light: &StockLight,
-    named: impl FnOnce(&mut egui::Ui) -> egui::Response,
-) -> egui::Response {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+/// A light's row: one button, a dot of its color inside its padding as an
+/// icon is (not at the menu's very edge), then its name; with `on`, a
+/// choice, filled while chosen. Its accessible name is the name alone.
+fn light_row(ui: &mut egui::Ui, light: &StockLight, on: Option<bool>) -> egui::Response {
+    let id = egui::IdSalt::new("mg-light-dot");
+    let atoms = (egui::Atom::custom(id, egui::vec2(12.0, 12.0)), light.name.as_str());
+    let button = match on {
+        Some(on) => egui::Button::selectable(on, atoms),
+        None => egui::Button::new(atoms),
+    };
+    let drawn = button.atom_ui(ui);
+    if let Some(rect) = drawn.rect(id) {
         ui.painter().circle_filled(rect.center(), 5.0, light.color);
-        named(ui)
-    })
-    .inner
+    }
+    drawn.response
 }
 
 /// A light's row in the palette: its color and its name, chosen (`on`)
 /// while it is about to be placed.
 pub(crate) fn light_toggle(ui: &mut egui::Ui, light: &StockLight, on: bool) -> egui::Response {
-    light_row(ui, light, |ui| ui.selectable_label(on, &light.name))
+    light_row(ui, light, Some(on))
 }
 
 /// Puts light `light` over the ground point `at`: a plain, static
@@ -9177,45 +10170,168 @@ fn add_spawn_point(app: &mut Moonglow, view: &AreaView, index: usize, at: Vec3) 
     app.actions.push(Action::Apply(Command::new("Add Spawn Point", vec![edit])));
 }
 
-/// An outline's points (X and Y relative to where the trigger stands) in
-/// the order Aurora saves a trigger's: counterclockwise from the point of
-/// smallest X ([`mg_module::instances::outline_order`]); the game draws an
-/// area transition whose points run clockwise not at all.
+/// An outline's points (X and Y relative to where the object stands) in
+/// the order Aurora saves a trigger's or an encounter's: counterclockwise
+/// from the point of smallest X, the earliest of equals
+/// ([`mg_module::instances::outline_order`]); the game draws an area
+/// transition whose points run clockwise not at all.
 fn in_aurora_order(points: &[[f32; 3]]) -> Vec<[f32; 3]> {
     let xy: Vec<[f32; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
     mg_module::instances::outline_order(&xy).into_iter().map(|i| points[i]).collect()
 }
 
-/// Replaces a trigger's or encounter's outline with `outline` (relative to
-/// where the object stands; each point on the ground plus Aurora's lift),
-/// as Aurora's Redraw Polygon does: a trigger's points in Aurora's order
-/// ([`in_aurora_order`]) and the trigger put at height 0 (its `ZPosition`,
-/// which the game adds to the points': a trigger lifted or pasted off the
-/// ground comes back down onto it), in the same step.
+/// Why a corner edit of an outline is refused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refused {
+    /// It would cross itself (`mg_module::instances::outline_crosses`):
+    /// the game takes an area transition's inside by the way its corners
+    /// run, which such an outline runs both ways.
+    Crosses,
+    /// Two neighboring corners would be within 5 cm, as drawing takes no
+    /// click so near the last.
+    Close,
+}
+
+impl Refused {
+    /// Why the outline `was` may not become `now`: what it would have
+    /// that it had not (an outline that crossed itself already takes the
+    /// edits that may untangle it).
+    fn of(was: &[Vec3], now: &[Vec3]) -> Option<Refused> {
+        let crosses = |o: &[Vec3]| {
+            let xy: Vec<[f32; 2]> = o.iter().map(|p| [p.x, p.y]).collect();
+            mg_module::instances::outline_crosses(&xy)
+        };
+        let close = |o: &[Vec3]| {
+            let n = o.len();
+            (0..n).any(|k| (o[k] - o[(k + 1) % n]).truncate().length() < 0.05)
+        };
+        if crosses(now) && !crosses(was) {
+            Some(Refused::Crosses)
+        } else if close(now) && !close(was) {
+            Some(Refused::Close)
+        } else {
+            None
+        }
+    }
+
+    /// Beside the corner while it is led there.
+    fn chip(self) -> &'static str {
+        match self {
+            Refused::Crosses => "Crosses itself",
+            Refused::Close => "On the next corner",
+        }
+    }
+
+    /// The Status Bar's reason.
+    fn why(self) -> &'static str {
+        match self {
+            Refused::Crosses => "the outline would cross itself",
+            Refused::Close => "it would be on the next corner",
+        }
+    }
+}
+
+/// The outline of the object at `object` (its place in the model) made
+/// `outline`, as [`redraw_outline`] makes it, in one step named
+/// `label` ("Move Corner", "Add Corner", "Remove Corner"); or refused
+/// ([`Refused`]), said in the Status Bar for four seconds as "Corner not
+/// {`done`}: why".
+fn reshape(
+    app: &mut Moonglow,
+    view: &mut AreaView,
+    object: usize,
+    outline: &[Vec3],
+    (label, done): (&str, &str),
+    now: f64,
+) {
+    let Some(o) = view.model.as_ref().and_then(|m| m.objects.get(object)) else { return };
+    let (kind, index) = (o.kind, o.index);
+    if let Some(refused) = Refused::of(&o.outline, outline) {
+        view.corner_refused = Some((format!("Corner not {done}: {}", refused.why()), now));
+        return;
+    }
+    view.corner_refused = None;
+    redraw_outline(app, view, (kind, index), outline, StandAt::FirstSaved, label);
+}
+
+/// Removes corner `corner` of the outline of the object at `object` (its
+/// place in the model), as [`reshape`] does; at three corners, refused
+/// and said why (an outline keeps three).
+fn remove_corner(app: &mut Moonglow, view: &mut AreaView, object: usize, corner: usize, now: f64) {
+    let Some(o) = view.model.as_ref().and_then(|m| m.objects.get(object)) else { return };
+    if corner >= o.outline.len() {
+        return;
+    }
+    if o.outline.len() <= 3 {
+        let why = least_corners(o.kind).replacen('A', "a", 1);
+        view.corner_refused = Some((format!("Corner not removed: {why}"), now));
+        return;
+    }
+    let mut outline = o.outline.clone();
+    outline.remove(corner);
+    reshape(app, view, object, &outline, ("Remove Corner", "removed"), now);
+}
+
+/// Why a trigger's or encounter's last three corners stay: Remove
+/// Corner's tooltip.
+fn least_corners(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Encounter => "An encounter keeps at least three corners",
+        _ => "A trigger keeps at least three corners",
+    }
+}
+
+/// Where a redrawn outline puts its object: at its first corner as given
+/// (Redraw Polygon's first click, as Aurora's puts it) or at its first
+/// corner as saved (the corner handles' edits, which have no click).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StandAt {
+    FirstClick,
+    FirstSaved,
+}
+
+/// Replaces a trigger's or encounter's outline with `outline` (world
+/// points; each put on the ground plus Aurora's lift), as Aurora's Redraw
+/// Polygon does, in one step named `label`: the object moved to the first
+/// corner (`at`, [`StandAt`]) at height 0, its `XPosition`, `YPosition`
+/// and `ZPosition` (which the game adds to the points': an object lifted or
+/// pasted off the ground comes back down onto it), and the points relative
+/// to it in Aurora's order ([`in_aurora_order`]: counterclockwise from the
+/// point of smallest X, the earliest of equals). Triggers and encounters alike: Aurora's captures
+/// `transition-triggers/36-r2-e-redraw.mod` (a trigger) and
+/// `encounter-redraw/01-redrawn.mod` (encounters raised 0.5 m and 2 m).
 fn redraw_outline(
     app: &mut Moonglow,
     view: &AreaView,
-    kind: ObjectKind,
-    index: usize,
+    (kind, index): (ObjectKind, usize),
     outline: &[Vec3],
+    at: StandAt,
+    label: &str,
 ) {
     let Some(o) = view.model.as_ref().and_then(|m| m.object(kind, index)) else { return };
+    let Some(&first) = outline.first() else { return };
     let (id, labels) = match kind {
         ObjectKind::Trigger => (3, ["PointX", "PointY", "PointZ"]),
         _ => (1, ["X", "Y", "Z"]),
     };
+    // (The first as saved stays first relative to itself: a difference
+    // rounds the same way as the values it is of.)
+    let stand = match at {
+        StandAt::FirstClick => first,
+        StandAt::FirstSaved => {
+            let xy: Vec<[f32; 2]> = outline.iter().map(|p| [p.x, p.y]).collect();
+            mg_module::instances::outline_order(&xy).first().map_or(first, |&i| outline[i])
+        }
+    };
     let lift = mg_module::instances::OUTLINE_LIFT;
-    let mut relative: Vec<[f32; 3]> = outline
+    let relative: Vec<[f32; 3]> = outline
         .iter()
         .map(|p| {
             let ground = view.ground.as_ref().and_then(|g| g.height(p.truncate(), p.z));
-            [p.x - o.position.x, p.y - o.position.y, ground.unwrap_or(p.z) + lift]
+            [p.x - stand.x, p.y - stand.y, ground.unwrap_or(p.z) + lift]
         })
         .collect();
-    if kind == ObjectKind::Trigger {
-        relative = in_aurora_order(&relative);
-    }
-    let points = relative
+    let points = in_aurora_order(&relative)
         .into_iter()
         .map(|c| {
             let mut s = mg_gff::Struct::new(id);
@@ -9227,14 +10343,17 @@ fn redraw_outline(
         .collect();
     let path = mg_edit::GffPath::root().item(kind.list(), index);
     let mut edits = Vec::new();
-    if kind == ObjectKind::Trigger && o.position.z != 0.0 {
-        let (key, path) = (view.git(), path.clone());
-        let value = Some(Value::Float(0.0));
-        edits.push(mg_edit::Edit::SetField { key, path, label: "ZPosition".into(), value });
+    let place = [("XPosition", o.position.x, stand.x), ("YPosition", o.position.y, stand.y)];
+    for (field, was, now) in place.into_iter().chain([("ZPosition", o.position.z, 0.0)]) {
+        if was != now {
+            let (key, path) = (view.git(), path.clone());
+            let value = Some(Value::Float(now));
+            edits.push(mg_edit::Edit::SetField { key, path, label: field.into(), value });
+        }
     }
     let value = Some(Value::List(points));
     edits.push(mg_edit::Edit::SetField { key: view.git(), path, label: "Geometry".into(), value });
-    app.actions.push(Action::Apply(Command::new("Redraw Polygon", edits)));
+    app.actions.push(Action::Apply(Command::new(label, edits)));
 }
 
 /// The waypoints' tags of the module's areas, kept area by area: an area
@@ -9386,12 +10505,42 @@ fn set_window(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView) {
 /// How high above `ground` an object stands (a creature always on it;
 /// on it where the ground isn't known).
 pub(crate) fn lift_on(ground: Option<&Ground>, o: &mg_area::AreaObject) -> f32 {
-    let at = ground.and_then(|g| g.height(o.position.truncate(), o.position.z));
-    match o.kind {
-        ObjectKind::Creature => 0.0,
-        _ => at.map_or(0.0, |z| o.position.z - z),
-    }
+    lift_over(ground, o).unwrap_or(0.0)
 }
+
+/// How far an object may be sunk into the floor under it and still stand
+/// on that floor ([`Ground::floor_under`]): a rock half buried.
+const SUNK: f32 = 1.0;
+
+/// How high above the floor it stands on an object stands
+/// ([`Ground::floor_under`]; creatures on it): `None` where the view has
+/// no ground, or where every face under its middle is higher than it, as
+/// the block of a building is over a planter set against its wall. (The
+/// face nearest its height was that block's, 3 to 9 m up on Medieval
+/// City 2, and a paste put the copy as far under the street.)
+///
+/// Up to [`ON_GROUND`] above that floor, it stands on it (0): a post put
+/// on the drawn treads of steps a little over their walkmesh's ramp, or
+/// left so by another program, otherwise floated as far over the gravel
+/// when copied there (the owner's report, 5.16.0). Not one whose height
+/// was set so by hand ([`mg_area::LIFTED`], [`hand_lift_edit`]): it keeps
+/// it (the owner's ruling on review 5.16's AV4).
+fn lift_over(ground: Option<&Ground>, o: &mg_area::AreaObject) -> Option<f32> {
+    let floor = ground?.floor_under(o.position.truncate(), o.position.z, SUNK)?;
+    let lift = o.position.z - floor;
+    Some(match o.kind {
+        ObjectKind::Creature => 0.0,
+        // (Unless its height was set so by hand: review 5.16 AV4.)
+        _ if lift > 0.0 && lift <= ON_GROUND && !o.lifted => 0.0,
+        _ => lift,
+    })
+}
+
+/// How high above the floor under it an object still stands on it, for
+/// a drag, a paste, the module tree's Copy and a prefab (the owner's
+/// rule, 5.16.0): higher, it keeps its height above the floor, as one
+/// raised with Alt does.
+pub(crate) const ON_GROUND: f32 = 0.25;
 
 /// An area's ground, read for an area whose view isn't open (the module
 /// tree's Copy, which carries an object's height above it): its tiles'
@@ -9492,7 +10641,7 @@ pub(crate) fn resources_used(view: &AreaView) -> Vec<(&'static str, String)> {
             ("Object models", u.object_models.to_string()),
             ("Meshes", u.meshes.to_string()),
             ("Triangles", u.triangles.to_string()),
-            ("Model memory", format!("{:.1} MB", u.buffer_bytes as f64 / 1048576.0)),
+            ("Model memory", crate::text::megabytes(u.buffer_bytes)),
             ("Textures", u.textures.to_string()),
         ]);
     }
@@ -9707,6 +10856,165 @@ fn clock_of(seconds: f64) -> f32 {
 mod tests {
     use super::*;
 
+    /// The grid as 5.18.0 drew it (its \`grid_lines\` copied, the tiles
+    /// given): what Subdivide at 10 m must still draw, line for line.
+    fn grid_before_subdivide(tiles: &[Vec3], pitch: f32) -> Vec<mg_render::Line> {
+        let low = ((GRID_FAINT_FROM - pitch) / (GRID_FAINT_FROM - GRID_RED_AT)).clamp(0.0, 1.0);
+        let mix = |faint: f32, red: f32| faint + (red - faint) * low;
+        let color = [1.0, mix(1.0, 0.0), mix(1.0, 0.0), mix(40.0 / 255.0, 0.9)];
+        let mut out = Vec::new();
+        for &c in tiles {
+            let h = TILE_SIZE / 2.0;
+            let corners =
+                [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, y)| c + Vec3::new(x, y, 0.0));
+            for k in 0..4 {
+                out.push(mg_render::Line { from: corners[k], to: corners[(k + 1) % 4], color });
+            }
+            if c.z.abs() > GRID_FOOT_APART {
+                let foot = corners.map(|p| p.truncate().extend(0.0));
+                for k in 0..4 {
+                    out.push(mg_render::Line { from: foot[k], to: foot[(k + 1) % 4], color });
+                }
+            }
+        }
+        out
+    }
+
+    /// Some tiles: flat, raised and sunk.
+    fn grid_tiles() -> Vec<Vec3> {
+        vec![
+            Vec3::new(5.0, 5.0, 0.0),
+            Vec3::new(15.0, 5.0, 5.0),
+            Vec3::new(5.0, 15.0, -2.5),
+            Vec3::new(15.0, 15.0, 0.01),
+        ]
+    }
+
+    /// A camera's screen over the tiles: \`distance\` meters from the
+    /// middle of the four, \`pitch\` radians above the ground, on a
+    /// 1920×1080 picture.
+    fn grid_screen(distance: f32, pitch: f32) -> GridScreen {
+        let o = Orbit { target: Vec3::new(10.0, 10.0, 0.0), distance, yaw: -2.2, pitch };
+        let camera = o.camera();
+        GridScreen {
+            matrix: camera.projection(1920.0 / 1080.0) * camera.view(),
+            near: camera.near,
+            size: Vec2::new(1920.0, 1080.0),
+        }
+    }
+
+    /// Subdivide at 10 m (one square a tile) draws the grid exactly as
+    /// before it was added, at every pitch and with or without a camera.
+    #[test]
+    fn the_grid_at_10_m_is_the_grid_as_it_was() {
+        let tiles = grid_tiles();
+        for pitch in [MAX_PITCH, 0.85, 0.6, 0.4, 0.2, 0.05] {
+            let before = grid_before_subdivide(&tiles, pitch);
+            let screen = grid_screen(30.0, pitch);
+            for s in [None, Some(&screen)] {
+                assert_eq!(tile_grid(tiles.iter().copied(), 1, pitch, s), before, "{pitch}");
+            }
+        }
+        assert_eq!(grid_before_subdivide(&tiles, MAX_PITCH).len(), 4 * 4 + 2 * 4, "the foot too");
+    }
+
+    /// At 2.5 m (four squares a tile), from above: the tiles' lines as
+    /// before but stronger, and three lines each way across each tile at
+    /// its own ground (none at the foot), faint.
+    #[test]
+    fn the_grid_at_2_5_m_adds_three_lines_each_way_a_tile() {
+        let tiles = grid_tiles();
+        let lines = tile_grid(tiles.iter().copied(), 4, MAX_PITCH, None);
+        let before = grid_before_subdivide(&tiles, MAX_PITCH);
+        let (outline, squares) = lines.split_at(before.len());
+        for (a, b) in outline.iter().zip(&before) {
+            assert_eq!((a.from, a.to), (b.from, b.to));
+            assert_eq!(a.color, [1.0, 1.0, 1.0, GRID_TILE_SUBDIVIDED], "stronger");
+        }
+        assert_eq!(squares.len(), tiles.len() * 2 * 3);
+        for (t, c) in tiles.iter().enumerate() {
+            let mine = &squares[t * 6..t * 6 + 6];
+            for l in mine {
+                assert_eq!(l.color, [1.0, 1.0, 1.0, GRID_TILE_SUBDIVIDED * GRID_SQUARE_SHARE]);
+                assert!(l.from.z == c.z && l.to.z == c.z, "at the tile's ground");
+                assert!((l.from.distance(l.to) - TILE_SIZE).abs() < 1e-4, "across the tile");
+            }
+            let mut xs: Vec<f32> = (mine.iter().step_by(2)).map(|l| l.from.x - c.x).collect();
+            xs.sort_by(f32::total_cmp);
+            assert_eq!(xs, [-2.5, 0.0, 2.5]);
+            let mut ys: Vec<f32> =
+                (mine.iter().skip(1).step_by(2)).map(|l| l.from.y - c.y).collect();
+            ys.sort_by(f32::total_cmp);
+            assert_eq!(ys, [-2.5, 0.0, 2.5]);
+        }
+        // (The other choices: so many lines.)
+        for (n, each) in [(2, 1), (5, 4), (10, 9)] {
+            let lines = tile_grid(tiles.iter().copied(), n, MAX_PITCH, None);
+            assert_eq!(lines.len() - before.len(), tiles.len() * 2 * each, "{n}");
+        }
+    }
+
+    /// The squares fade below 14 pixels apart and are gone below 6; low
+    /// enough to turn the grid red, they are gone too; a tile under the eye
+    /// (its middle behind the camera) keeps them whole.
+    #[test]
+    fn the_grid_s_squares_fade_when_dense_and_low() {
+        assert_eq!(grid_density(0.0), 0.0);
+        assert_eq!(grid_density(GRID_SPARSE_FROM), 0.0);
+        assert_eq!(grid_density(10.0), 0.5);
+        assert_eq!(grid_density(GRID_DENSE_UNTIL), 1.0);
+        assert_eq!(grid_density(100.0), 1.0);
+        let tiles = grid_tiles();
+        let squares = |n, distance, pitch| {
+            let screen = grid_screen(distance, pitch);
+            let lines = tile_grid(tiles.iter().copied(), n, pitch, Some(&screen));
+            lines.into_iter().skip(grid_before_subdivide(&tiles, pitch).len()).collect::<Vec<_>>()
+        };
+        // Close: all of them, whole.
+        let close = squares(4, 30.0, 0.85);
+        assert_eq!(close.len(), tiles.len() * 6);
+        assert!(close.iter().all(|l| l.color[3] == GRID_TILE_SUBDIVIDED * GRID_SQUARE_SHARE));
+        // Far: none (1 m squares 1,000 m away are a pixel or so apart).
+        assert!(squares(10, 1000.0, 0.85).is_empty());
+        // In between: some fainter.
+        let gap = |d| grid_screen(d, 0.85).gap(Vec3::new(5.0, 5.0, 0.0), 1.0).unwrap();
+        let d = (10..2000).map(|d| d as f32).find(|d| gap(*d) < 10.0).unwrap();
+        let mid = squares(10, d, 0.85);
+        assert!(mid.iter().any(|l| l.color[3] < GRID_TILE_SUBDIVIDED * GRID_SQUARE_SHARE));
+        // Red: none; halfway to red, half as strong.
+        assert!(squares(4, 30.0, GRID_RED_AT).is_empty());
+        let half = squares(4, 30.0, (GRID_FAINT_FROM + GRID_RED_AT) / 2.0);
+        assert!(
+            half.iter()
+                .all(|l| l.color[3] <= GRID_TILE_SUBDIVIDED * GRID_SQUARE_SHARE / 2.0 + 1e-6)
+        );
+        // A tile behind the camera: whole, not lost.
+        let screen = grid_screen(30.0, 0.85);
+        let eye =
+            Orbit { target: Vec3::new(10.0, 10.0, 0.0), distance: 30.0, yaw: -2.2, pitch: 0.85 }
+                .camera()
+                .eye;
+        // (A tile raised to the eye's height, behind it.)
+        let behind = eye + (eye - Vec3::new(10.0, 10.0, 0.0)).with_z(0.0).normalize() * 20.0;
+        assert_eq!(screen.gap(behind, 2.5), None);
+        let lines = tile_grid(std::iter::once(behind), 4, 0.85, Some(&screen));
+        assert_eq!(lines.len(), 4 + 4 + 6, "its lines, at the foot too, and its squares");
+    }
+
+    /// A kept Subdivide reads as one of its choices, anything else as the
+    /// tiles alone.
+    #[test]
+    fn a_kept_subdivide_reads_as_a_choice() {
+        assert_eq!(grid_squares_of(None), 1);
+        for n in GRID_SQUARES {
+            assert_eq!(grid_squares_of(Some(n)), n);
+        }
+        for n in [0, 3, 6, 11, 255] {
+            assert_eq!(grid_squares_of(Some(n)), 1, "{n}");
+        }
+        assert_eq!(GRID_SQUARES.map(grid_square_side), [10.0, 5.0, 2.5, 2.0, 1.0]);
+    }
+
     /// The view's clock kept for days steps as finely as in its first
     /// hour: a frame's step at 144 frames a second moves it a frame on
     /// (an `f32` of three days' seconds moved by a 64th of a second at
@@ -9879,8 +11187,9 @@ mod tests {
             (vec![(0, Vec3::new(1.0, 2.0, 3.0), 1.0), (2, Vec3::ONE, 2.0)], vec![], None),
             (vec![(2, Vec3::new(5.0, 5.0, 0.0), 0.2)], vec![(3, v(2.0))], None),
             (vec![(6, Vec3::new(40.0, 22.0, 1.0), 1.2)], vec![], None),
-            (vec![], vec![], Some((6, 1, Ok(Vec3::new(33.0, 20.0, 0.0))))),
-            (vec![], vec![(4, v(0.5)), (5, v(3.0))], Some((6, 0, Err(2.5)))),
+            (vec![], vec![], Some((6, 1, Led::Spawn(Vec3::new(33.0, 20.0, 0.0))))),
+            (vec![], vec![(4, v(0.5)), (5, v(3.0))], Some((6, 0, Led::Face(2.5)))),
+            (vec![], vec![], Some((6, 2, Led::Corner(Vec3::new(30.0, 23.0, 0.0))))),
             (vec![(1, Vec3::ZERO, 0.0)], vec![(1, v(1.5))], None),
             (vec![], vec![], None),
         ];

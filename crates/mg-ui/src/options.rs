@@ -5,6 +5,7 @@
 //! release).
 
 use mg_uikit::Controls as _;
+use mg_uikit::scrolling::NestedScroll as _;
 use std::path::{Path, PathBuf};
 
 use egui::Ui;
@@ -81,6 +82,7 @@ pub struct OptionsDraft {
     pub missing_feats: MissingFeats,
     pub ask_before_delete: bool,
     pub area_names: bool,
+    pub blueprint_names: bool,
     pub categories_by_name: bool,
     pub drag_windows_anywhere: bool,
     pub last_area: bool,
@@ -142,6 +144,9 @@ pub struct OptionsDraft {
     pub debug_info: bool,
     pub scripts_external: bool,
     pub scripts_external_only: bool,
+    /// Warn before editing a game's or a hak's script (Edit beside its
+    /// name), as Aurora does until its Never warn again.
+    pub game_script_warning: bool,
     pub scripts_together: bool,
     pub properties_together: bool,
     /// Open editors: as tabs, or as windows of their own.
@@ -181,6 +186,9 @@ pub struct OptionsDraft {
     pub verify_skip: Vec<String>,
     /// ...and the rest, as typed: haks, folders and resources.
     pub verify_more: String,
+    /// What the field's resource words and haks are found among, and the
+    /// project's own words (`[verify] skip`), for what each matched.
+    pub verify_found: VerifyFound,
     pub merchant_signs: bool,
     pub shadow_quality: crate::settings::ShadowQuality,
     pub texture_limit: Option<u16>,
@@ -223,14 +231,6 @@ pub struct OptionsDraft {
     pub detected: Option<GameInstall>,
 }
 
-/// Whether a word Verify leaves out is one of Options › Verify's
-/// checkboxes (a group, a check, a category of missing references, a
-/// plugin's check), not typed in its field. What only a player's own
-/// content has (`references:override`, `userpatch`, `workshop` and
-/// `local`, all three) is where a resource is found, as the field's
-/// `override` and haks are: kept in the field, where it is shown and can
-/// be taken out (it had no box, and vanished from the page while it still
-/// applied).
 /// Options › Test Module: what Test Module and Test From Here start (the
 /// game on the module, or a command of the builder's own and then the game
 /// joining the server it starts: GitHub issue 52).
@@ -354,6 +354,14 @@ fn choose_character_id() -> egui::Id {
     egui::Id::unique("options-choose-test-character")
 }
 
+/// Whether a word Verify leaves out is one of Options › Verify's
+/// checkboxes (a group, a check, a category of missing references, a
+/// plugin's check), not typed in its field. What only a player's own
+/// content has (`references:override`, `userpatch`, `workshop` and
+/// `local`, all three) is where a resource is found, as the field's
+/// `override` and haks are: kept in the field, where it is shown and can
+/// be taken out (it had no box, and vanished from the page while it still
+/// applied).
 fn verify_box(word: &str) -> bool {
     use mg_module::doctor::{Check, Group};
     use mg_module::verify::Category;
@@ -363,12 +371,96 @@ fn verify_box(word: &str) -> bool {
         || word.contains('/')
 }
 
-/// The words of Options › Verify's field: separated by commas or spaces.
+/// The words of Options › Verify's field: separated by commas or spaces
+/// (not within a glob's `{a,b}`).
 fn verify_words(text: &str) -> Vec<String> {
-    (text.split(|c: char| c == ',' || c.is_whitespace()))
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
+    mg_module::doctor::Skip::split(text)
+}
+
+/// What Options › Verify finds the words of Also leave out among: the
+/// open module's resources and custom layers (none without one), and the
+/// project's `[verify] skip`, which apply with them. What each word
+/// matched is worked out again only when the field changes. Not a
+/// setting: drafts compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyFound {
+    /// The module's and its custom content's resources, and the custom
+    /// layers' labels ([`mg_module::doctor::custom_keys`]); none: no
+    /// module open, nothing is said of matches.
+    pub resources: Option<std::sync::Arc<(Vec<mg_resman::ResKey>, Vec<String>)>>,
+    /// The project's `[verify] skip`.
+    pub project: Vec<String>,
+    /// The field's text the lines were worked out for, and the lines
+    /// (whether each warns).
+    shown: Option<(String, Vec<(bool, String)>)>,
+}
+
+impl PartialEq for VerifyFound {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifyFound {}
+
+impl VerifyFound {
+    /// The lines under the field: the words not kept (a glob that can't
+    /// be read with why), each glob with how many resources it matched, a word that leaves nothing out warned of, and the
+    /// project's other words.
+    fn lines(&mut self, text: &str) -> &[(bool, String)] {
+        use mg_module::doctor::{Given, Skip};
+        if self.shown.as_ref().is_none_or(|(t, _)| t != text) {
+            let mut lines = Vec::new();
+            // (A glob that can't be read says why; another word, which.)
+            let (mut wrong, mut globs) = (Vec::new(), Vec::new());
+            for w in verify_words(text) {
+                if let Err(why) = Skip::parse(&[&w]) {
+                    if w.contains(['*', '?', '[', '{']) { globs.push(why) } else { wrong.push(w) }
+                }
+            }
+            if !wrong.is_empty() {
+                let wrong = wrong.join(", ");
+                lines.push((
+                    true,
+                    format!("Not something Verify can leave out (not kept): {wrong}"),
+                ));
+            }
+            lines.extend(globs.into_iter().map(|why| (true, format!("Not kept: {why}"))));
+            let mut skip = Skip::default();
+            skip.extend(&self.project, Given::Project);
+            skip.extend(&verify_words(text), Given::Options);
+            if let Some(found) = &self.resources {
+                skip.resolve_in(&found.0, &found.1);
+                for w in skip.words() {
+                    let Some(m) = skip.matched(w) else { continue };
+                    let from = match skip.given(w) {
+                        [Given::Options] => String::new(),
+                        _ => format!(" ({})", skip.from(w)),
+                    };
+                    let n = match m.len() {
+                        1 => "1 resource".to_string(),
+                        n => format!("{n} resources"),
+                    };
+                    // (An exact name that is there needs no line: a
+                    // list of them would fill the page.)
+                    if !m.is_empty() && skip.is_glob(w) {
+                        lines.push((false, format!("{w}: {n}{from}")));
+                    }
+                }
+                lines.extend(skip.unmatched_warnings().into_iter().map(|w| (true, w)));
+            }
+            let theirs: Vec<&str> = (skip.words().iter())
+                .filter(|w| skip.given(w).contains(&Given::Project))
+                .filter(|w| skip.matched(w).is_none())
+                .map(String::as_str)
+                .collect();
+            if !theirs.is_empty() {
+                lines.push((false, format!("The project also leaves out: {}", theirs.join(", "))));
+            }
+            self.shown = Some((text.to_string(), lines));
+        }
+        &self.shown.as_ref().expect("worked out").1
+    }
 }
 
 fn text(p: &Option<PathBuf>) -> String {
@@ -389,6 +481,7 @@ impl OptionsDraft {
             plugin_commands: Vec::new(),
             project_commands: Vec::new(),
             plugin_checks: Vec::new(),
+            verify_found: VerifyFound::default(),
             recording: None,
             detected: None,
             game_root: text(&s.game_root),
@@ -402,6 +495,7 @@ impl OptionsDraft {
             missing_feats: s.missing_feats,
             ask_before_delete: !s.delete_without_asking,
             area_names: s.area_names,
+            blueprint_names: s.blueprints_by_name(),
             categories_by_name: s.categories_by_name,
             drag_windows_anywhere: s.drag_windows_anywhere,
             last_area: !s.no_last_area,
@@ -454,6 +548,7 @@ impl OptionsDraft {
             debug_info: s.debug_info,
             scripts_external: s.scripts_external,
             scripts_external_only: s.scripts_external_only,
+            game_script_warning: !s.no_game_script_warning,
             scripts_together: !s.scripts_own_windows,
             properties_together: !s.properties_own_windows,
             open_editors: s.open_editors,
@@ -546,6 +641,7 @@ impl OptionsDraft {
             missing_feats,
             delete_without_asking,
             area_names,
+            blueprint_names,
             categories_by_name,
             drag_windows_anywhere,
             no_last_area,
@@ -595,6 +691,7 @@ impl OptionsDraft {
             debug_info,
             scripts_external,
             scripts_external_only,
+            no_game_script_warning,
             scripts_own_windows,
             properties_own_windows,
             open_editors,
@@ -678,6 +775,9 @@ impl OptionsDraft {
             missing_feats: self.missing_feats,
             delete_without_asking: !self.ask_before_delete,
             area_names: self.area_names,
+            // (Unset while it matches the areas', as a file saved before.)
+            blueprint_names: (self.blueprint_names != self.area_names)
+                .then_some(self.blueprint_names),
             categories_by_name: self.categories_by_name,
             drag_windows_anywhere: self.drag_windows_anywhere,
             no_last_area: !self.last_area,
@@ -747,6 +847,7 @@ impl OptionsDraft {
             debug_info: self.debug_info,
             scripts_external: self.scripts_external,
             scripts_external_only: self.scripts_external_only,
+            no_game_script_warning: !self.game_script_warning,
             scripts_own_windows: !self.scripts_together,
             properties_own_windows: !self.properties_together,
             open_editors: self.open_editors,
@@ -1447,6 +1548,11 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                 }
                 ui.add_space(crate::widgets::SECTION_GAP);
                 crate::widgets::section_heading(ui, "Editing");
+                ui.check_box(&mut draft.game_script_warning, "Warn before editing a game script")
+                    .on_hover_text(
+                        "Edit beside a game's or a hak's script warns that the module's copy \
+                         takes its place",
+                    );
                 crate::widgets::field_label(ui, "Code Templates Directory");
                 path_row(ui, &mut draft.script_templates, &mut browse, Browse::Templates);
                 ui.weak("Listed with the game's (data/scr) and scripttemplates.");
@@ -1984,19 +2090,18 @@ fn verify(ui: &mut Ui, draft: &mut OptionsDraft) {
             .desired_width(f32::INFINITY),
     )
     .on_hover_text(
-        "Haks, override or development, resources (ttr01.set, a 2DA, a model) or \
-         references:override, separated by commas",
+        "Haks, override or development, resources by name or glob (ttr01.set, ashto_*.mdl), \
+         or references:override, separated by commas",
     );
-    let wrong: Vec<String> = (verify_words(&draft.verify_more).into_iter())
-        .filter(|w| mg_module::doctor::Skip::parse(&[w]).is_err())
-        .collect();
-    if !wrong.is_empty() {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!("Not something Verify can leave out (not kept): {}", wrong.join(", ")),
-        );
+    let warn = ui.visuals().warn_fg_color;
+    for (warns, line) in draft.verify_found.lines(&draft.verify_more) {
+        if *warns {
+            ui.colored_label(warn, line.as_str());
+        } else {
+            ui.label(line.as_str());
+        }
     }
-    ui.weak("What is left out isn't checked, which is quicker; the log's summary line names it.");
+    ui.weak("What is left out is not checked, which is quicker. The log's summary line names it.");
 }
 
 /// Options › Keyboard: each command's keys, to add to (the next key
@@ -2079,8 +2184,33 @@ fn keyboard(ui: &mut Ui, draft: &mut OptionsDraft) {
     rows.retain(|(group, _, name)| {
         needle.finds_in(&[&mg_core::text::fold(name), &mg_core::text::fold(group.name())])
     });
-    egui::ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+    // (The list takes the page's room down to its buttons, which stay at
+    // the page's foot: a taller window shows more commands. A short one
+    // still shows some, and the page scrolls to the buttons.)
+    let foot = ui.spacing().interact_size.y
+        + ui.spacing().item_spacing.y
+        + f32::from(mg_uikit::pages::PAGE_MARGIN.bottom);
+    let tall = (ui.clip_rect().bottom() - ui.cursor().top() - foot).max(200.0);
+    let list = egui::ScrollArea::vertical().max_height(tall).auto_shrink(false);
+    list.show_nested(ui, |ui| {
         mg_uikit::list_rows(ui);
+        // (The page's width too, the Reset column at its right edge: the
+        // names as wide as the widest, at most 45% of it (a longer one
+        // cut short), and the keys the rest. Nothing wider than the page,
+        // so it never scrolls sideways.)
+        let full = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let widest = |ui: &Ui, text: &str, style: egui::TextStyle| {
+            let font = style.resolve(ui.style());
+            ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE))
+                .size()
+                .x
+        };
+        let names = rows.iter().map(|(_, _, n)| widest(ui, n, egui::TextStyle::Body));
+        let name_w = names.fold(0.0, f32::max).min(full * 0.45).ceil();
+        let reset_w =
+            widest(ui, "Reset", egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+        let keys_w = (full - name_w - reset_w - 2.0 * gap).max(0.0);
         let mut group = None;
         egui::Grid::new("keys").num_columns(3).striped(true).show(ui, |ui| {
             for (in_group, id, name) in &rows {
@@ -2089,8 +2219,12 @@ fn keyboard(ui: &mut Ui, draft: &mut OptionsDraft) {
                     crate::widgets::table_heading(ui, in_group.name());
                     ui.end_row();
                 }
-                ui.label(name);
+                ui.scope(|ui| {
+                    ui.set_width(name_w);
+                    ui.add(egui::Label::new(name).truncate());
+                });
                 ui.horizontal(|ui| {
+                    ui.set_min_width(keys_w);
                     let mut keys = draft.keymap.keys_of(id);
                     let mut remove = None;
                     for (i, k) in keys.iter().enumerate() {
@@ -2426,8 +2560,11 @@ fn general_section(
             );
             ui.check_box(&mut draft.tree_follows_tabs, "Show the tab chosen in the module tree")
                 .on_hover_text("Mark the tab in front's resource in the module tree");
-            ui.check_box(&mut draft.area_names, "List areas and blueprints by name")
-                .on_hover_text("List them in the module tree by name rather than ResRef");
+            ui.check_box(&mut draft.area_names, "List areas by name").on_hover_text(
+                "List areas by name rather than ResRef in the module tree, tabs, and area lists",
+            );
+            ui.check_box(&mut draft.blueprint_names, "List blueprints by name")
+                .on_hover_text("List blueprints in the module tree by name rather than ResRef");
             ui.check_box(&mut draft.name_resrefs, "Show ResRefs beside names").on_hover_text(
                 "Show a ResRef after each name, dimmed in the module tree, Name (resref) in \
                      the palettes",
@@ -2511,7 +2648,7 @@ fn general_section(
             });
             under_label(ui, LABEL_W, |ui| {
                 ui.check_box(&mut draft.colored_icons, "Colored icons").on_hover_text(
-                    "Give each object kind its own color in the module tree, Outliner and palette.",
+                    "Give each object kind its own color in the module tree, Outliner, and palette.",
                 )
             });
             graphics_backend(ui, draft, drawing_with, passes_over);
@@ -2879,6 +3016,13 @@ mod tests {
         assert!(t.no_symbol_tips && !OptionsDraft::from_settings(&t).symbol_tips, "and kept");
         assert!(t.build_on_save && t.minimize_on_test && t.auto_compile && t.debug_info);
         assert!(t.area_names && !s.area_names, "areas by ResRef unless asked");
+        assert!(!t.blueprints_by_name() && !s.blueprints_by_name(), "areas alone");
+        // (Each alone: blueprints by name, areas by ResRef.)
+        let mut e = OptionsDraft::from_settings(&s);
+        e.blueprint_names = true;
+        let u = e.apply(&s);
+        assert!(!u.area_names && u.blueprints_by_name(), "blueprints alone");
+        assert!(OptionsDraft::from_settings(&u).blueprint_names, "and kept");
         assert!(t.categories_by_name && !s.categories_by_name, "the palette's order unless asked");
         assert!(t.drag_windows_anywhere && !s.drag_windows_anywhere, "by the tab bar unless asked");
         assert_eq!((t.ui_scale, s.ui_scale), (Some(125), None), "the usual size unless asked");

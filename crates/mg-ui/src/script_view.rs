@@ -237,6 +237,12 @@ impl ScriptUndo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptBuffer {
+    /// An untitled script's (`script_field`, Edit beside an empty field):
+    /// not the module's until its Save names it.
+    pub(crate) untitled: bool,
+    /// A game's or a hak's script opened to be edited (Edit beside its
+    /// name): the module's own once saved.
+    pub(crate) from_game: bool,
     pub(crate) text: String,
     /// The text as last loaded or saved.
     pub(crate) saved: String,
@@ -536,6 +542,8 @@ impl ScriptBuffer {
         let text = crate::text::to_editor(&raw).0;
         let indent = tools::Indent::guess(&text);
         ScriptBuffer {
+            untitled: false,
+            from_game: false,
             text: text.clone(),
             saved: text,
             raw,
@@ -573,6 +581,54 @@ impl ScriptBuffer {
         self.cached_dirty.set(None);
     }
 
+    /// The editor's Undo or Redo of its own history ([`ScriptUndo::step`]),
+    /// the bookmarks following their text ([`ScriptBuffer::follow_marks`]).
+    pub(crate) fn undo_step(
+        &mut self,
+        redo: bool,
+    ) -> Option<(egui::text::CCursorRange, usize, usize, usize)> {
+        let before = line_count(&self.text);
+        let stepped = self.undo.step(&mut self.text, redo)?;
+        self.follow_marks(stepped.1, stepped.3, before);
+        Some(stepped)
+    }
+
+    /// The bookmarks (and the numbered ones) moved with their lines' text
+    /// after the text changed at byte `at`, what was put there ending at
+    /// `new_end`, the text having had `before` lines (review 5.16 SC6). A
+    /// line before the change keeps its number, and so does the line it
+    /// begins in, unless it begins at that line's start and only puts text
+    /// in: then the line's text moves down. A line taken away goes to where
+    /// the change is; the lines after it move by the lines put in less
+    /// those taken away.
+    fn follow_marks(&mut self, at: usize, new_end: usize, before: usize) {
+        if self.bookmarks.is_empty() && self.numbered.iter().all(Option::is_none) {
+            return;
+        }
+        let after = line_count(&self.text);
+        let line = self.text[..at].matches('\n').count();
+        let at_start = at == 0 || self.text.as_bytes()[at - 1] == b'\n';
+        let put = self.text[at..new_end].matches('\n').count();
+        let delta = after as isize - before as isize;
+        let taken = (put as isize - delta).max(0) as usize;
+        let moved = |b: usize| -> usize {
+            let to = if b < line || (b == line && !at_start) {
+                b as isize
+            } else if b == line && taken == 0 {
+                b as isize + delta
+            } else if b <= line + taken {
+                line as isize
+            } else {
+                b as isize + delta
+            };
+            (to.max(0) as usize).min(after.saturating_sub(1))
+        };
+        self.bookmarks = self.bookmarks.iter().map(|&b| moved(b)).collect();
+        for n in self.numbered.iter_mut().flatten() {
+            *n = moved(*n);
+        }
+    }
+
     pub(crate) fn set_text(&mut self, text: String) {
         self.text = text;
         self.undo.clear();
@@ -591,8 +647,10 @@ impl ScriptBuffer {
         let removed = self.text[bytes.clone()].to_string();
         let at_byte = bytes.start;
         let old_end = bytes.end;
+        let lines = line_count(&self.text);
         self.text.replace_range(bytes, replacement);
         let new_end = at_byte + replacement.len();
+        self.follow_marks(at_byte, new_end, lines);
         self.invalidate_hash();
         self.undo.record_edit(
             at_byte,
@@ -619,7 +677,9 @@ impl ScriptBuffer {
         let removed = self.text[bytes.clone()].to_string();
         let at_byte = bytes.start;
         let old_end = bytes.end;
+        let lines = line_count(&self.text);
         self.text.replace_range(bytes, replacement);
+        self.follow_marks(at_byte, at_byte + replacement.len(), lines);
         self.invalidate_hash();
         let inserted = replacement.to_string();
         self.undo.record_composing(at_byte, removed, inserted, before, after, time);
@@ -666,7 +726,9 @@ impl ScriptBuffer {
         }
         let removed = self.text[p..old_end].to_string();
         let inserted = next[p..new_end].to_string();
+        let lines = line_count(&self.text);
         self.text = next;
+        self.follow_marks(p, new_end, lines);
         self.invalidate_hash();
         self.undo.record_edit(p, removed, inserted, before, after, time, false);
         (p, old_end, new_end)
@@ -723,6 +785,13 @@ impl ScriptBuffer {
                 self.follow(module_text);
             }
         }
+    }
+
+    /// Whether it has text that the module's Save puts into the module:
+    /// typed and not saved, and not an untitled script's (which has no
+    /// name to be saved under).
+    pub(crate) fn module_dirty(&self) -> bool {
+        !self.untitled && self.is_dirty()
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -1092,7 +1161,7 @@ fn step_history(
     redo: bool,
 ) {
     let was = buf.text_hash();
-    let Some((range, at, old_end, new_end)) = buf.undo.step(&mut buf.text, redo) else { return };
+    let Some((range, at, old_end, new_end)) = buf.undo_step(redo) else { return };
     buf.invalidate_hash();
     let h = buf.text_hash();
     buf.follow_conversion(h);
@@ -1147,16 +1216,23 @@ fn take_focus_left(ctx: &egui::Context, key: ResKey) -> bool {
 /// their editors (a script Find went to behind another tab, its tab closed
 /// and opened again later, took the keys and scrolled then).
 fn forget_closed(app: &mut Moonglow, ctx: &egui::Context) {
-    let Moonglow { laid_out, dock, scripts, ws, .. } = app;
+    let Moonglow { laid_out, dock, scripts, ws, untitled, .. } = app;
     let open = |k: &ResKey| dock.find_tab(&Tab::Script(*k)).is_some();
     if !laid_out.is_empty() {
         laid_out.retain(|k, _| open(k));
     }
     // (And the editor's state of a closed script the module no longer
     // has, with nothing unsaved: kept for the session to open it again.)
-    if let Some(ws) = ws {
-        scripts.retain(|k, b| b.is_dirty() || open(k) || ws.module.get(k).is_some());
+    // (An untitled script closed is gone, what its Save would fill with
+    // it; one whose tab is yet to open stays.)
+    for (k, u) in untitled.iter_mut() {
+        u.shown |= open(k);
     }
+    let waiting = |k: &ResKey| untitled.get(k).is_some_and(|u| !u.shown);
+    if let Some(ws) = ws {
+        scripts.retain(|k, b| b.is_dirty() || open(k) || ws.module.get(k).is_some() || waiting(k));
+    }
+    untitled.retain(|k, _| scripts.get(k).is_some_and(|b| b.untitled));
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<ResKey>>(focus_when_drawn()).retain(open));
 }
 
@@ -1292,23 +1368,28 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
     let Some(ws) = &app.ws else { return };
-    let Some(bytes) = ws.module.get(&key) else {
-        ui.label(format!("{key} is no longer in the module."));
-        return;
-    };
-    let source = crate::tree::stored_stamp(ws, &key, bytes);
-    app.scripts.entry(key).or_insert_with(|| ScriptBuffer::read(bytes, source));
-    if app.script_tools.open_externally.remove(&key)
-        && let Some(editor) = app.settings.external_editor.clone()
-    {
-        open_external(app, key, &editor);
+    // (An untitled script, and a game's or a hak's opened to be edited and
+    // not saved yet, are not the module's: their editor has them alone.)
+    let in_module = ws.module.contains(&key);
+    let outside = app.scripts.get(&key).is_some_and(|b| b.untitled || (b.from_game && !in_module));
+    if !outside {
+        let Some(bytes) = ws.module.get(&key) else {
+            ui.label(format!("{key} is no longer in the module."));
+            return;
+        };
+        let source = crate::tree::stored_stamp(ws, &key, bytes);
+        app.scripts.entry(key).or_insert_with(|| ScriptBuffer::read(bytes, source));
+        if app.script_tools.open_externally.remove(&key)
+            && let Some(editor) = app.settings.external_editor.clone()
+        {
+            open_external(app, key, &editor);
+        }
+        let Some(ws) = &app.ws else { return };
+        let Some(bytes) = ws.module.get(&key) else { return };
+        let buffer = app.scripts.get_mut(&key).expect("just inserted");
+        buffer.from_game = false;
+        buffer.follow_module(bytes, crate::tree::stored_stamp(ws, &key, bytes));
     }
-    let Some(ws) = &app.ws else { return };
-    let Some(bytes) = ws.module.get(&key) else { return };
-    app.scripts
-        .get_mut(&key)
-        .expect("just inserted")
-        .follow_module(bytes, crate::tree::stored_stamp(ws, &key, bytes));
     let ctx = ui.ctx().clone();
 
     // This script edited, or the module changed: what other scripts found
@@ -1386,6 +1467,8 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) {
     let mut open_replace = false;
     let mut find_next = false;
     let mut toggle_bookmark = false;
+    // (Next Bookmark: Some(true); Previous: Some(false).)
+    let mut step_bookmark = None;
     let mut complete = false;
     let mut set_numbered = None;
     let mut go_numbered = None;
@@ -1402,6 +1485,11 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) {
         open_replace = cmd(Cmd::Replace);
         find_next = cmd(Cmd::FindNext);
         toggle_bookmark = cmd(Cmd::Bookmark);
+        if cmd(Cmd::NextBookmark) {
+            step_bookmark = Some(true);
+        } else if cmd(Cmd::PreviousBookmark) {
+            step_bookmark = Some(false);
+        }
         complete = cmd(Cmd::Complete);
         references = cmd(Cmd::References);
         definition = cmd(Cmd::Definition);
@@ -1426,6 +1514,7 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) {
     } else if script_in_front(app, key)
         && !ctx.egui_wants_keyboard_input()
         && !crate::palette_view::a_list_has_the_keys(&ctx)
+        && !crate::problems::takes_find(&ctx)
     {
         // Find, Replace and Find Next from the script's tab whose text has
         // not the keys (just opened, its header or a panel of its pressed):
@@ -1520,6 +1609,17 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) {
         // Setting a number again on its line clears it.
         buf.numbered[n] = if buf.numbered[n] == Some(line) { None } else { Some(line) };
         app.script_tools.ask_forward(Some(key), InfoTab::Bookmarks, false);
+    }
+    if let Some(forward) = step_bookmark {
+        let at = cursor(&ctx, key).map_or(0, |c| c.0);
+        let buf = &app.scripts[&key];
+        let line = tools::line_of(&buf.text, at);
+        // (The lines the gutter marks: bookmarked, and numbered.)
+        let marked: std::collections::BTreeSet<usize> =
+            buf.bookmarks.iter().chain(buf.numbered.iter().flatten()).copied().collect();
+        if let Some(to) = crate::widgets::next_mark(&marked, line, forward) {
+            app.script_tools.jump = Some((key, tools::line_start(&buf.text, to)));
+        }
     }
     if let Some(line) = go_numbered.and_then(|n| app.scripts[&key].numbered[n]) {
         let at = tools::line_start(&app.scripts[&key].text, line);
@@ -2650,6 +2750,12 @@ pub(crate) fn save_script(app: &mut Moonglow, key: ResKey, how: ScriptSave) {
     if save && !buf.is_dirty() {
         return;
     }
+    // (An untitled script's: Save Resource asks its name first.)
+    if buf.untitled {
+        let purpose = crate::script_field::Purpose::Save { untitled: key, then: how, close: false };
+        app.open_script_picker(purpose, "");
+        return;
+    }
     {
         let text = buf.text.clone();
         // Saved alone (compiling on save is off): the Compiler tab says
@@ -3366,6 +3472,11 @@ fn compile_one(app: &mut Moonglow, key: ResKey, text: &str) -> Option<bool> {
     }
 }
 
+/// How many lines `text` has (one more than its line ends).
+fn line_count(text: &str) -> usize {
+    text.matches('\n').count() + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3591,6 +3702,43 @@ mod tests {
         assert_eq!(job.text, src);
         assert!(job.sections.len() > 10);
     }
+
+    /// Bookmarks follow their lines' text (review 5.16 SC6): lines put in
+    /// above move them down, lines taken away above move them up, a line
+    /// put in at a bookmarked line's start moves it down, one taken away
+    /// takes its bookmark to where the change is, and Undo puts them back.
+    #[test]
+    fn bookmarks_follow_their_text() {
+        use egui::text::{CCursor, CCursorRange};
+        let one = CCursorRange::one(CCursor::new(0));
+        let mut buf = ScriptBuffer::read(b"a\nb\nc\nd\ne\n", (0, 0, 0));
+        buf.bookmarks = [2, 4].into();
+        buf.numbered[1] = Some(3);
+        let marks =
+            |b: &ScriptBuffer| (b.bookmarks.iter().copied().collect::<Vec<_>>(), b.numbered[1]);
+        // Two lines put in at the top: down by two.
+        buf.replace_range_undo(0..0, "x\ny\n", one, one, 0.0, false);
+        assert_eq!(marks(&buf), (vec![4, 6], Some(5)));
+        // Typed within a bookmarked line (c, line 4): it stays.
+        let c = buf.text.find("c\n").unwrap();
+        buf.replace_range_undo(c + 1..c + 1, "cc", one, one, 0.0, false);
+        assert_eq!(marks(&buf), (vec![4, 6], Some(5)));
+        // A line put in at its start: its text moves down, and so does it.
+        buf.replace_range_undo(c..c, "new\n", one, one, 0.0, false);
+        assert_eq!(marks(&buf), (vec![5, 7], Some(6)));
+        // Two lines taken away above (x and y): up by two.
+        buf.replace_range_undo(0..4, "", one, one, 0.0, false);
+        assert_eq!(marks(&buf), (vec![3, 5], Some(4)));
+        // Undo puts each back where its text is.
+        buf.undo_step(false);
+        assert_eq!(marks(&buf), (vec![5, 7], Some(6)));
+        // The bookmarked line taken away whole: its bookmark goes to where
+        // the change is.
+        let d = buf.text.find("d\n").unwrap();
+        buf.replace_range_undo(d..d + 2, "", one, one, 0.0, false);
+        assert_eq!(marks(&buf), (vec![5, 6], Some(6)));
+        assert_eq!(buf.text.lines().nth(6), Some("e"), "{:?}", buf.text);
+    }
 }
 
 #[cfg(test)]
@@ -3652,7 +3800,18 @@ mod perf {
 /// Opens the Open Script window, with every script there is to open: the
 /// module's, and what the game would load besides (its haks' and its own).
 pub(crate) fn open_script_window(app: &mut Moonglow) {
-    use crate::script_tools::{OpenScript, ScriptFrom};
+    use crate::script_tools::OpenScript;
+    let scripts = every_script(app);
+    let shown = app.script_tools.open_script.take().map(|o| o.shown).unwrap_or_default();
+    app.script_tools.open_script =
+        Some(OpenScript { filter: String::new(), shown, scripts, ..Default::default() });
+}
+
+/// Every script there is to open, sorted by name: the module's, and what
+/// the game would load besides (its haks' and its own), each with where
+/// it is from (the Open Script window's and Select Resource's lists).
+pub(crate) fn every_script(app: &Moonglow) -> Vec<(ResKey, crate::script_tools::ScriptFrom)> {
+    use crate::script_tools::ScriptFrom;
     let mut scripts: Vec<(ResKey, ScriptFrom)> = Vec::new();
     if let Some(ws) = &app.ws {
         scripts.extend(ws.module.keys_of(ResType::NSS).map(|k| (*k, ScriptFrom::Module)));
@@ -3676,9 +3835,7 @@ pub(crate) fn open_script_window(app: &mut Moonglow) {
         }
     }
     scripts.sort_by_key(|(k, _)| k.resref.to_string());
-    let shown = app.script_tools.open_script.take().map(|o| o.shown).unwrap_or_default();
-    app.script_tools.open_script =
-        Some(OpenScript { filter: String::new(), shown, scripts, ..Default::default() });
+    scripts
 }
 
 /// The Open Script window: a name to find, which scripts to show (as
@@ -3709,12 +3866,15 @@ fn open_script_ui(app: &mut Moonglow, ctx: &egui::Context) {
             let typing = !w.filter.is_empty() && ui.memory(|m| m.has_focus(name_id));
             let (mut moved, mut widen): (isize, bool) = (0, false);
             let far = isize::MAX / 4;
+            // (A page: the rows in sight as the list was last drawn.)
+            let page_id = egui::Id::unique("open-script-list");
+            let page = crate::list_keys::kept_page(ui.ctx(), page_id, 10) as isize;
             let mut keys = vec![
                 (egui::Key::ArrowDown, 1),
                 (egui::Key::ArrowUp, -1),
-                (egui::Key::PageDown, 10),
+                (egui::Key::PageDown, page),
             ];
-            keys.push((egui::Key::PageUp, -10));
+            keys.push((egui::Key::PageUp, -page));
             if !typing {
                 keys.extend([(egui::Key::End, far), (egui::Key::Home, -far)]);
             }
@@ -3749,9 +3909,9 @@ fn open_script_ui(app: &mut Moonglow, ctx: &egui::Context) {
             }
             ui.horizontal_wrapped(|ui| {
                 for (shown, label) in [
-                    (ScriptsShown::All, "All Resources"),
-                    (ScriptsShown::Module, "Module Resources Only"),
-                    (ScriptsShown::Haks, "Hak Pak Resources Only"),
+                    (ScriptsShown::All, "All resources"),
+                    (ScriptsShown::Module, "Module only"),
+                    (ScriptsShown::Haks, "Haks only"),
                 ] {
                     ui.radio_choice(&mut w.shown, shown, label);
                 }
@@ -3814,6 +3974,7 @@ fn open_script_ui(app: &mut Moonglow, ctx: &egui::Context) {
             };
             let (row, pitch) = mg_uikit::row_metrics(ui);
             let height = ui.available_height().max(3.0 * row);
+            crate::list_keys::keep_page(ui.ctx(), page_id, height, pitch);
             let mut list = egui::ScrollArea::vertical().auto_shrink(false).max_height(height);
             if moved != 0 {
                 let above = (height / 2.0 - pitch).max(0.0);
@@ -3933,6 +4094,7 @@ pub(crate) fn windows(app: &mut Moonglow, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     forget_closed(app, &ctx);
     open_script_ui(app, &ctx);
+    crate::script_field::windows(app, &ctx);
     if app.script_tools.search.open {
         let mut s = app.script_tools.search.clone();
         let mut find_next = false;
@@ -4202,7 +4364,9 @@ impl Moonglow {
             // editor, where Options has scripts open there.)
             self.actions.push(Action::OpenResource(key));
         } else if self.game.as_deref().is_some_and(|g| g.resman.contains(&key)) {
-            self.actions.push(Action::OpenTab(Tab::Resource(key)));
+            // (As Aurora: warned that the module's copy takes its place,
+            // then opened to be edited.)
+            self.edit_game_script(key);
         } else if self.ws.is_some() {
             let text = if condition { NEW_CONDITION } else { NEW_SCRIPT };
             let edit = Edit::SetResource { key, data: Some(text.as_bytes().to_vec()) };

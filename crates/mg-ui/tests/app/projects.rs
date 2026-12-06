@@ -2594,6 +2594,67 @@ fn allow_and_run_asks_about_what_was_edited_behind_the_question() {
     assert!(!dir.join("again.txt").exists());
 }
 
+/// `[commands] on_open` (plugin API 0.13's request): the project's command
+/// runs once its module has opened, through the same trust as any
+/// command. Asked the first time, as it opens; refused, it is not run,
+/// and the next opening asks again; allowed, it runs once (what it writes
+/// into the module, read again after it, never runs it again), and the
+/// next opening runs it without asking. The opening itself is done
+/// either way.
+#[test]
+fn a_project_s_on_open_command_is_asked_about_and_runs_once_per_opening() {
+    let update = if cfg!(windows) {
+        "echo x>> ran.txt && echo void main() {}> made.nss"
+    } else {
+        "echo x >> ran.txt && printf 'void main() {}\\n' > made.nss"
+    };
+    let rules = format!("[commands]\non_open = \"update\"\nupdate = {update:?}\n");
+    let dir = project_folder("ui-project-on-open", &[("moonglow.toml", &rules)]);
+    let runs = || std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default().lines().count();
+    let mut app = app_with(Vec::new());
+    app.settings.no_last_area = true;
+    app.open_module(&dir);
+    let mut h = harness(app, 1000.0, 700.0);
+    settle(&mut h);
+    h.get_by_label("Run a Project Command?");
+    h.get_by_label_contains("asks to run Update as its module opens (on_open)");
+    h.get_by_label(update);
+    assert!(h.state().ws.is_some(), "the module is open, asked or not");
+    assert_eq!(runs(), 0, "not run before it is allowed");
+    // Refused: not run, and nothing kept.
+    h.get_all_by_label("Cancel").last().unwrap().click();
+    settle(&mut h);
+    assert_eq!(runs(), 0);
+    assert!(logged(
+        &h,
+        "Update was not run (the project asks again the next time its module opens)"
+    ));
+    assert!(h.state().settings.allowed_commands.is_empty());
+    // Opened again: asked again; allowed, it runs once.
+    h.state_mut().open_module(&dir);
+    settle(&mut h);
+    h.get_by_label("Allow and Run").click();
+    settle(&mut h);
+    settle(&mut h);
+    assert_eq!(runs(), 1, "{:?}", h.state().log.entries);
+    let made = ResKey::parse("made", ResType::NSS).unwrap();
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&made), "read again after it");
+    settle(&mut h);
+    assert_eq!(runs(), 1, "the files read again do not run it again");
+    // Allowed as it reads: the next opening runs it without asking.
+    h.state_mut().open_module(&dir);
+    settle(&mut h);
+    settle(&mut h);
+    assert!(h.query_by_label("Run a Project Command?").is_none());
+    assert_eq!(runs(), 2);
+    // Its text changed in the checkout: asked again, not run.
+    std::fs::write(dir.join("moonglow.toml"), rules.replace("ran.txt", "other.txt")).unwrap();
+    h.state_mut().open_module(&dir);
+    settle(&mut h);
+    h.get_by_label("Run a Project Command?");
+    assert!(!dir.join("other.txt").exists());
+}
+
 /// A trust decision is never read from the checkout: a repository that
 /// committed a `.moonglow/user.toml` allowing its own command is still
 /// asked about it (and the log says the file's `[allowed_commands]` is not
@@ -2770,6 +2831,65 @@ fn a_project_s_command_that_writes_nothing_keeps_the_haks_open() {
     // (And open again after.)
     let ws = h.state().ws.as_ref().unwrap();
     assert_eq!(ws.module.haks().unwrap(), ["mg_cmd_writes"]);
+}
+
+/// A command that keeps the haks open (`releases_haks = false`, an update
+/// by git that merges others' work into the module's files) still writes
+/// the module's files: they are read again after it, and the haks follow a
+/// hak list it changed. Seen from the command: the hak open while it ran.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_that_keeps_the_haks_open_has_the_module_read_again() {
+    let root = mg_testkit::corpus!();
+    let text = "ls -l /proc/$PPID/fd | grep -c mg_cmd_keep.hak; cp ../next.ifo module.ifo";
+    let rules = format!("[commands]\nupdate = {{ run = \"{text}\", releases_haks = false }}\n");
+    let dir = project_folder("ui-project-commands-keep-haks", &[("moonglow.toml", &rules)]);
+    let user = dir.parent().unwrap().join("user");
+    std::fs::create_dir_all(user.join("hak")).unwrap();
+    for (hak, label) in [("mg_cmd_keep", "one"), ("mg_cmd_next", "two")] {
+        let mut erf = mg_erf::ErfWriter::new(*b"HAK ");
+        let table = format!("2DA V2.0\n\n   Label\n0  {label}\n").into_bytes();
+        erf.add(mg_core::ResRef::from_str("mg_cmd").unwrap(), ResType::TWODA, table).unwrap();
+        std::fs::write(user.join(format!("hak/{hak}.hak")), erf.to_bytes().unwrap()).unwrap();
+    }
+    let listing = |hak: &str| {
+        let mut listed = mg_gff::Struct::new(8);
+        listed.set("Mod_Hak", mg_gff::Value::String(hak.as_bytes().to_vec()));
+        mg_gff::Value::List(vec![listed])
+    };
+    let mut m = Module::open(&dir).unwrap();
+    let mut ifo = m.info().unwrap();
+    // (What the command writes: the hak list a merge brought.)
+    ifo.root.set("Mod_HakList", listing("mg_cmd_next"));
+    std::fs::write(dir.parent().unwrap().join("next.ifo"), ifo.to_bytes().unwrap()).unwrap();
+    ifo.root.set("Mod_HakList", listing("mg_cmd_keep"));
+    m.set_info(&ifo).unwrap();
+    m.save().unwrap();
+    let mut app = game_app(&root, Some(user));
+    app.settings.no_last_area = true;
+    let project = std::fs::canonicalize(&dir).unwrap().display().to_string();
+    app.settings.allowed_commands.push((project, "update".into(), text.into()));
+    app.open_module(&dir);
+    let mut h = harness(app, 1000.0, 700.0);
+    h.run();
+    let label = |h: &Harness<'_, Moonglow>| {
+        let key = ResKey::parse("mg_cmd", ResType::TWODA).unwrap();
+        let game = h.state().game.as_ref().unwrap();
+        let text = String::from_utf8_lossy(&game.resman.get(&key).unwrap()).into_owned();
+        ["one", "two"].into_iter().find(|l| text.contains(&format!("0  {l}")))
+    };
+    assert_eq!(label(&h), Some("one"));
+    h.state_mut().actions.push(mg_ui::Action::ProjectCommand("update".into()));
+    h.run();
+    h.run();
+    assert!(logged(&h, "Update: done"), "{:?}", h.state().log.entries);
+    let seen: Vec<&str> =
+        h.state().log.entries.iter().filter_map(|(_, m)| m.strip_prefix("  ")).collect();
+    assert_eq!(seen.last().copied(), Some("1"), "the hak open while it ran: {seen:?}");
+    // The module read again, and the game data has the haks it lists now.
+    let ws = h.state().ws.as_ref().unwrap();
+    assert_eq!(ws.module.haks().unwrap(), ["mg_cmd_next"]);
+    assert_eq!(label(&h), Some("two"), "{:?}", h.state().log.entries);
 }
 
 /// Frames until the job running is over (or a test has hung). (Its

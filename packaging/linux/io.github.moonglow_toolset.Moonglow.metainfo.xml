@@ -45,6 +45,85 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="5.19.0" date="2026-12-06">
+      <description>
+        <p>The palette can be narrowed by groups of several groupings at
+        once. The area grid can be divided into smaller squares. Verify's
+        leave-outs take wildcards, and a project can list them in
+        moonglow.toml. The title bars of dialogs and floating windows are
+        a step lighter than their bodies. The Textures list no longer
+        shows the textures of a model's supermodels.</p>
+      </description>
+    </release>
+    <release version="5.18.0" date="2026-12-05">
+      <description>
+        <p>The Appearance Gallery lists the textures of a model and hides
+        rows that have no model. You can delete a category of your own
+        from the Custom palette.</p>
+      </description>
+    </release>
+    <release version="5.17.0" date="2026-12-05">
+      <description>
+        <p>Corner handles change the shape of triggers and encounters in
+        the area view. A Sky button shows or hides the area's skybox.
+        Areas and blueprints have separate options to list them by name.
+        This release also has the fixes from a full review of the code.</p>
+      </description>
+    </release>
+    <release version="5.16.0" date="2026-12-04">
+      <description>
+        <p>A Traps overlay shows trapped doors and placeables, and Problems
+        has a filter. Challenge ratings agree with Aurora's for all stock
+        creatures, and the creature editor shows the calculated value.
+        Objects a little above the ground stay on the ground when you drag
+        or paste them.</p>
+      </description>
+    </release>
+    <release version="5.15.2" date="2026-12-04">
+      <description>
+        <p>Hold V, not F, during a drag to turn snapping on or off. It also
+        works with Shift held. F is Focus Selection again.</p>
+      </description>
+    </release>
+    <release version="5.15.1" date="2026-12-04">
+      <description>
+        <p>Hold F, not Ctrl, during a drag to turn snapping on or off. Ctrl
+        moves the camera again. The Ruler measures with a click-drag. The
+        color dots of the light lists have a margin.</p>
+      </description>
+    </release>
+    <release version="5.15.0" date="2026-12-04">
+      <description>
+        <p>A Ruler measures between two points in an area, and alignment
+        guides show when a moved object lines up with another. A held Ctrl
+        key turns snapping on or off during a drag. A hak can be linked to
+        its source folder. Plugins can set a cell of the claims table.
+        Page Up and Page Down choose among door hooks stacked one above
+        another. Pasted objects stand at the correct height, and pasted
+        doors go on door hooks.</p>
+      </description>
+    </release>
+    <release version="5.14.0" date="2026-12-03">
+      <description>
+        <p>Plugin API 0.13 gives plugins the claims table, the module's
+        haks, and a line in the status bar. A project can run a command as
+        its module opens. Texture replacements on meshes with materials
+        show as the game shows them. The hak editor's right-click menu
+        extracts and removes all the selected rows. The manual is
+        rewritten in simple, short sentences.</p>
+      </description>
+    </release>
+    <release version="5.13.0" date="2026-12-02">
+      <description>
+        <p>Script fields as Aurora's, with Select Resource and Edit; the
+        palette's Delete can take a blueprint's placed instances with it;
+        the 2DA editor bands the current row and bookmarks rows; the
+        Outliner lists the start location; properties forms with a rail of
+        icons, an Inventory page with its palette beside the contents,
+        inner lists that keep the wheel, and lists that are one Tab stop
+        each; the area view draws faster.</p>
+      </description>
+    </release>
     <release version="5.12.20" date="2026-12-04">
       <description>
         <p>Resume a queued Sinfar save with the saved login after a

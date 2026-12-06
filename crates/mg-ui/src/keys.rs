@@ -25,6 +25,9 @@ pub enum Group {
     Script,
     /// In the conversation editor, with the pointer over it.
     Conversation,
+    /// In the 2DA editor and a table's read-only view, while its grid has
+    /// the keys.
+    Table,
     /// In the NUI designer, outside text fields and menus.
     Nui,
     /// In the module tree or a palette, while it has the keys.
@@ -43,6 +46,7 @@ impl Group {
             Group::Area => "Area",
             Group::Script => "Script Editor",
             Group::Conversation => "Conversation Editor",
+            Group::Table => "2DA Editor",
             Group::Nui => "NUI Creator",
             Group::Panes => "Module Tree and Palettes",
             Group::Plugins => "Plugins",
@@ -91,6 +95,9 @@ pub enum Cmd {
     SelectTiles,
     /// The area view's placeable brush, on or off (its tool shelf's Paint).
     PaintPlaceables,
+    /// The area view's Ruler, on or off: the distance, height and angle
+    /// between two points.
+    Ruler,
     /// The tiles palette's tile tools: chosen as brushes, or with tiles
     /// selected in Select Tiles, at once on them
     /// (`terrain_mode::tool_keys`).
@@ -124,6 +131,10 @@ pub enum Cmd {
     Replace,
     FindNext,
     Bookmark,
+    /// The script's next bookmarked line after the cursor's, or the one
+    /// before it, round from the end.
+    NextBookmark,
+    PreviousBookmark,
     Complete,
     Definition,
     References,
@@ -137,6 +148,16 @@ pub enum Cmd {
     /// A bookmark put on the conversation's line chosen, or taken off (the
     /// Node section's Bookmark; F5, as the script's Toggle Bookmark).
     DialogBookmark,
+    /// The conversation's next bookmark after the line chosen, or the one
+    /// before it (in the bookmarks' order in the Outliner), round from the end.
+    DialogNextBookmark,
+    DialogPreviousBookmark,
+    /// A bookmark put on the 2DA grid's current row, or taken off.
+    TableBookmark,
+    /// The grid's next bookmarked row after the current one, or the one
+    /// before it, round from the end.
+    TableNextBookmark,
+    TablePreviousBookmark,
     /// File › Close.
     Close,
     /// File › Exit.
@@ -179,7 +200,7 @@ const SHIFT: Modifiers = Modifiers::SHIFT;
 const NONE: Modifiers = Modifiers::NONE;
 
 impl Cmd {
-    pub const ALL: [Cmd; 89] = [
+    pub const ALL: [Cmd; 97] = [
         Cmd::NewModule,
         Cmd::OpenModule,
         Cmd::Save,
@@ -203,6 +224,7 @@ impl Cmd {
         Cmd::ReorientCamera,
         Cmd::SelectTiles,
         Cmd::PaintPlaceables,
+        Cmd::Ruler,
         Cmd::Eraser,
         Cmd::RefineTile,
         Cmd::NextTileAppearance,
@@ -233,6 +255,8 @@ impl Cmd {
         Cmd::Replace,
         Cmd::FindNext,
         Cmd::Bookmark,
+        Cmd::NextBookmark,
+        Cmd::PreviousBookmark,
         Cmd::Complete,
         Cmd::Definition,
         Cmd::References,
@@ -242,6 +266,11 @@ impl Cmd {
         Cmd::DialogFind,
         Cmd::DialogFindNext,
         Cmd::DialogBookmark,
+        Cmd::DialogNextBookmark,
+        Cmd::DialogPreviousBookmark,
+        Cmd::TableBookmark,
+        Cmd::TableNextBookmark,
+        Cmd::TablePreviousBookmark,
         Cmd::Close,
         Cmd::Exit,
         Cmd::CloseTab,
@@ -302,6 +331,7 @@ impl Cmd {
             Cmd::ReorientCamera => ("reorient-camera", None, General),
             Cmd::SelectTiles => ("select-tiles", Some("Select Tiles or Objects"), Area),
             Cmd::PaintPlaceables => ("paint-placeables", Some("Paint Placeables"), Area),
+            Cmd::Ruler => ("ruler", Some("Ruler"), Area),
             Cmd::Eraser => ("tile-eraser", Some("Eraser (Tiles)"), Area),
             Cmd::RefineTile => ("refine-tile", Some("Refine Tile"), Area),
             Cmd::NextTileAppearance => ("next-tile-appearance", Some("Next Tile Appearance"), Area),
@@ -336,6 +366,8 @@ impl Cmd {
             Cmd::Replace => ("replace", Some("Replace"), Script),
             Cmd::FindNext => ("find-next", Some("Find Next"), Script),
             Cmd::Bookmark => ("bookmark", Some("Toggle Bookmark"), Script),
+            Cmd::NextBookmark => ("next-bookmark", Some("Next Bookmark"), Script),
+            Cmd::PreviousBookmark => ("previous-bookmark", Some("Previous Bookmark"), Script),
             Cmd::Complete => ("complete", Some("Complete"), Script),
             Cmd::Definition => ("definition", Some("Go to Definition"), Script),
             Cmd::References => ("references", Some("Find References"), Script),
@@ -345,6 +377,17 @@ impl Cmd {
             Cmd::DialogFind => ("dialog-find", Some("Find and Replace"), Conversation),
             Cmd::DialogFindNext => ("dialog-find-next", Some("Find Next"), Conversation),
             Cmd::DialogBookmark => ("dialog-bookmark", Some("Toggle Bookmark"), Conversation),
+            Cmd::DialogNextBookmark => {
+                ("dialog-next-bookmark", Some("Next Bookmark"), Conversation)
+            }
+            Cmd::DialogPreviousBookmark => {
+                ("dialog-previous-bookmark", Some("Previous Bookmark"), Conversation)
+            }
+            Cmd::TableBookmark => ("table-bookmark", Some("Toggle Bookmark"), Table),
+            Cmd::TableNextBookmark => ("table-next-bookmark", Some("Next Bookmark"), Table),
+            Cmd::TablePreviousBookmark => {
+                ("table-previous-bookmark", Some("Previous Bookmark"), Table)
+            }
             Cmd::Close => ("close", None, General),
             Cmd::Exit => ("exit", None, General),
             Cmd::CloseTab => ("close-tab", None, General),
@@ -420,6 +463,9 @@ impl Cmd {
             Cmd::ReorientCamera => vec![k(CTRL | Modifiers::ALT, Key::R)],
             Cmd::SelectTiles => vec![k(NONE, Key::F10)],
             Cmd::PaintPlaceables => vec![k(NONE, Key::B)],
+            // (The owner's request of 3 December 2026: given after builders
+            // had given keys of their own, it gives way too.)
+            Cmd::Ruler => vec![k(NONE, Key::M)],
             // (Moonglow's tools: Aurora has none of them but the Eraser,
             // which has no key there.)
             Cmd::Eraser => vec![k(NONE, Key::X)],
@@ -456,6 +502,11 @@ impl Cmd {
             Cmd::Replace => vec![k(CTRL, Key::R)],
             Cmd::FindNext => vec![k(NONE, Key::F3)],
             Cmd::Bookmark => vec![k(NONE, Key::F5)],
+            // (Notepad++'s bookmark keys with Ctrl: F2 alone is Complete
+            // here, and types into a 2DA's cell. The same in the three
+            // editors with bookmarks.)
+            Cmd::NextBookmark => vec![k(CTRL, Key::F2)],
+            Cmd::PreviousBookmark => vec![k(CTRL | SHIFT, Key::F2)],
             Cmd::Complete => vec![k(NONE, Key::F2), k(CTRL, Key::Space)],
             Cmd::Definition => vec![k(NONE, Key::F12)],
             Cmd::References => vec![k(SHIFT, Key::F12)],
@@ -474,6 +525,12 @@ impl Cmd {
             // (The script's Toggle Bookmark's: Aurora's conversation editor
             // gives its Bookmark no key. M5's W4, the owner's ruling 28.)
             Cmd::DialogBookmark => vec![k(NONE, Key::F5)],
+            Cmd::DialogNextBookmark => vec![k(CTRL, Key::F2)],
+            Cmd::DialogPreviousBookmark => vec![k(CTRL | SHIFT, Key::F2)],
+            // (The script's and the conversation's.)
+            Cmd::TableBookmark => vec![k(NONE, Key::F5)],
+            Cmd::TableNextBookmark => vec![k(CTRL, Key::F2)],
+            Cmd::TablePreviousBookmark => vec![k(CTRL | SHIFT, Key::F2)],
             // (No key at first: Ctrl+F4, Aurora's for it, closes a tab.)
             Cmd::Close => Vec::new(),
             // Aurora's.
@@ -655,8 +712,22 @@ impl Eq for Keymap {}
 /// keys to other commands: where a command that works at the same moment
 /// was given one of them (by the user, a plugin's manifest or a project's
 /// file), the key stays that command's and this one goes without it
-/// ([`Keymap::give_way`]). Quick Open's Ctrl+P.
-const GIVES_WAY: [Cmd; 3] = [Cmd::QuickOpen, Cmd::ReorientCamera, Cmd::FocusSelection];
+/// ([`Keymap::give_way`]). Quick Open's Ctrl+P; the bookmarks' Next and
+/// Previous (Ctrl+F2, Ctrl+Shift+F2) and the 2DA editor's Toggle Bookmark
+/// (F5), of 5.13.0; the area view's Ruler (M).
+const GIVES_WAY: [Cmd; 11] = [
+    Cmd::QuickOpen,
+    Cmd::Ruler,
+    Cmd::ReorientCamera,
+    Cmd::FocusSelection,
+    Cmd::NextBookmark,
+    Cmd::PreviousBookmark,
+    Cmd::DialogNextBookmark,
+    Cmd::DialogPreviousBookmark,
+    Cmd::TableBookmark,
+    Cmd::TableNextBookmark,
+    Cmd::TablePreviousBookmark,
+];
 
 impl Default for Keymap {
     fn default() -> Keymap {

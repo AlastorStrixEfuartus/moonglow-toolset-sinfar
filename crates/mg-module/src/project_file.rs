@@ -42,6 +42,10 @@
 //! name = "Tables"
 //! names = ["table", "desk"]           # whole words of a name, case and accents ignored
 //! resrefs = ["dd_*_tbl*"]             # or ResRef patterns
+//!
+//! [fields.door]                       # Properties' fields of doors, by GFF label
+//! Fort = { label = "Armor class", tooltip = "The door's armor class." }
+//! Hardness = { hidden = true }        # not drawn (the value is kept)
 //! ```
 //!
 //! And in `.moonglow/user.toml`, the builder's own:
@@ -80,6 +84,10 @@ use crate::ModuleLocation;
 /// The team's file, in the project's root (beside a `.mod`, the
 /// module's name before it: `krezk.moonglow.toml`).
 pub const FILE_NAME: &str = "moonglow.toml";
+
+/// The key of `[commands]` that names the command run as the module opens
+/// ([`ProjectFile::on_open`]), never a command of its own.
+pub const ON_OPEN: &str = "on_open";
 
 /// Where a module's project files are: a project's root (a nasher
 /// project's or a module folder's) and the files' names in it, or, for a
@@ -145,11 +153,18 @@ pub const USER_DIR: &str = ".moonglow";
 pub const USER_FILE: &str = "user.toml";
 
 /// Names matched by globs (`TDOD_START_*`, `lamp_[0-9]*`, `{a,b}_*`),
-/// whatever their case.
+/// whatever their case: `*` any run, `?` one character, `[abc]`, `[a-z]`
+/// and `[!...]` sets, `{a,b}` alternatives, each on the whole name. The one
+/// glob rule of `[used]`, `[make_static]`, `[tilesets] hidden` and what
+/// Verify leaves out ([`crate::doctor::Skip`]).
 #[derive(Debug, Clone, Default)]
 pub struct Patterns {
     pub globs: Vec<String>,
     regexes: Vec<Regex>,
+    /// All of them in one: a name most match none of is tried once, not
+    /// once a glob (Verify's leave-outs over a module's tens of thousands
+    /// of resources).
+    any: Option<Regex>,
 }
 
 impl PartialEq for Patterns {
@@ -163,10 +178,16 @@ impl Patterns {
     /// said, and left out.
     pub fn new(globs: &[&str]) -> Result<Patterns, String> {
         let mut p = Patterns::default();
+        let mut bodies = Vec::new();
         for g in globs {
             let rx = crate::nasher::glob::to_regex(g, true)?;
             p.regexes.push(Regex::new(&rx).map_err(|e| format!("{g}: {e}"))?);
             p.globs.push(g.to_string());
+            // (Each is `^(?i)...$`: the parts between, joined.)
+            bodies.push(format!("(?:{})", &rx["^(?i)".len()..rx.len() - 1]));
+        }
+        if p.globs.len() > 1 {
+            p.any = Regex::new(&format!("^(?i)(?:{})$", bodies.join("|"))).ok();
         }
         Ok(p)
     }
@@ -177,7 +198,15 @@ impl Patterns {
 
     /// The glob a name matches first.
     pub fn matching(&self, name: &str) -> Option<&str> {
-        self.regexes.iter().position(|r| r.is_match(name)).map(|i| self.globs[i].as_str())
+        self.hits(name).next().map(|i| self.globs[i].as_str())
+    }
+
+    /// The indices of the globs a name matches, in their order.
+    pub fn hits<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let maybe = self.any.as_ref().is_none_or(|any| any.is_match(name));
+        (self.regexes.iter().enumerate())
+            .filter(move |(_, r)| maybe && r.is_match(name))
+            .map(|(i, _)| i)
     }
 
     pub fn matches(&self, name: &str) -> bool {
@@ -416,7 +445,14 @@ pub struct ProjectCommand {
     pub run: Option<String>,
     /// Whether it may write the module's files (`writes = false`: it
     /// writes none, as a submit, so the haks stay open while it runs).
+    /// The module's files are read again after it either way.
     pub writes: bool,
+    /// Whether the module's haks are closed while it runs, so that it may
+    /// write over them (`releases_haks = false`: kept open, as a command
+    /// that changes the module's files but no hak, an update by git, has
+    /// them). The module's files are read again after it either way, and
+    /// the haks follow a changed hak list then.
+    pub releases_haks: bool,
     /// The keys it asks for (`key = "Ctrl+Shift+U"`), as a plugin's
     /// command does: the builder's own in Options › Keyboard win.
     pub key: Option<String>,
@@ -425,6 +461,19 @@ pub struct ProjectCommand {
     /// question it asks answered there). Else its input is closed, so a
     /// question it asks has its answer empty at once rather than waiting.
     pub input: bool,
+    /// Whether it is given a picture of the area view (`view_picture =
+    /// true`): Moonglow writes the view shown last to a PNG before it
+    /// runs, and names the file in `MOONGLOW_VIEW_PNG`.
+    pub view_picture: bool,
+}
+
+impl ProjectCommand {
+    /// Whether the module's haks are closed while it runs: not for one
+    /// that writes none of the module's files (`writes = false`) nor one
+    /// that keeps them open (`releases_haks = false`).
+    pub fn lets_haks_go(&self) -> bool {
+        self.writes && self.releases_haks
+    }
 }
 
 /// `[nwsync] upload`: the command Build › Publish to NWSync runs to send
@@ -650,6 +699,18 @@ pub fn kind_of(t: ResType) -> Option<&'static str> {
     KINDS.iter().find(|(_, types)| types.contains(&t)).map(|(k, _)| *k)
 }
 
+/// A hak's source, as `[haks]` names it: `name = "path"`, or
+/// `name = { path = "path", target = "target" }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HakLink {
+    /// The nasher project's folder, from the project file's folder (`""`
+    /// or `"."`: that folder itself).
+    pub path: String,
+    /// The target that packs the hak, where it is not the one whose file
+    /// is the hak's.
+    pub target: Option<String>,
+}
+
 /// A project's rules, as its files say them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProjectFile {
@@ -662,6 +723,10 @@ pub struct ProjectFile {
     pub store: Option<StoreRules>,
     /// `[used]`: what the Unused report counts as used.
     pub used: UsedRules,
+    /// `[verify] skip`: what Verify leaves out for the whole team, the
+    /// words of Options › Verify's Also leave out and `mg verify --skip`
+    /// ([`crate::doctor::Skip`]), in lower case; besides the builder's own.
+    pub verify_skip: Vec<String>,
     /// `[tilesets] hidden`: the tilesets (resrefs, globs) the Area Wizard
     /// and Change Tileset leave out of their lists, unless the builder
     /// shows them; they stay in the game's load order, and an area on one
@@ -693,8 +758,15 @@ pub struct ProjectFile {
     /// The claims table as read (none without `[claims] file`; empty
     /// where the file isn't there yet).
     pub claim_table: Option<crate::claims::Claims>,
+    /// `[haks]`: each hak's source (a nasher project), by the hak's name
+    /// in lower case. The hak editor's Save updates it (GitHub issue 60).
+    pub haks: std::collections::BTreeMap<String, HakLink>,
     /// `[commands]`, in the file's order.
     pub commands: Vec<ProjectCommand>,
+    /// `[commands] on_open`: the name of the command (one of
+    /// [`ProjectFile::commands`]) the window runs when the project's
+    /// module opens, as the builder allows it.
+    pub on_open: Option<String>,
     /// `[nwsync] upload`, the builder's own file's over the team's.
     pub nwsync_upload: Option<UploadCommand>,
     /// `[nwsync] source`: the NWSync server the module's haks' content is
@@ -736,6 +808,9 @@ pub struct ProjectFile {
     /// `[palette.*]`: the palettes' groupings of Moonglow's own, with
     /// their `from` files' lists ([`crate::palette_groups`]).
     pub palette: std::sync::Arc<crate::palette_groups::Groupings>,
+    /// `[fields.*]`: the project's names, tips, and hidden fields of the
+    /// door, placeable, and creature Properties ([`FieldRules`]).
+    pub fields: std::sync::Arc<FieldRules>,
     /// What was not understood, which leaves the rest as it reads:
     /// `moonglow.toml:12: "colour" is not a key of [store]`.
     pub warnings: Vec<String>,
@@ -901,6 +976,31 @@ impl<'a> Reader<'a> {
         Some(Patterns::new(&globs).expect("each read"))
     }
 
+    /// `[verify] skip`: a list of what Verify leaves out
+    /// ([`crate::doctor::Skip`]'s words and globs); a word Verify can't
+    /// read is said, with its line, and left out.
+    fn skip_words(&mut self, (key, value): Entry) -> Vec<String> {
+        let DeValue::Array(items) = value.get_ref() else {
+            let message = format!(
+                "{} is to be a list of what Verify leaves out: [\"tilesets\", \"ashto_*.mdl\"]",
+                key.get_ref()
+            );
+            self.warn(value.span().start, message);
+            return Vec::new();
+        };
+        let mut words = Vec::new();
+        for item in items.iter() {
+            match item.get_ref() {
+                DeValue::String(s) => match crate::doctor::Skip::parse(&[s.as_ref()]) {
+                    Ok(skip) => words.extend(skip.words().iter().cloned()),
+                    Err(e) => self.warn(item.span().start, e),
+                },
+                _ => self.warn(item.span().start, format!("{}: not text", key.get_ref())),
+            }
+        }
+        words
+    }
+
     /// A command's table: its `run` for this system (`windows` or `unix`
     /// before `run`), `input` set from its key, and each other key given
     /// to `other`, in the file's order.
@@ -937,12 +1037,21 @@ impl<'a> Reader<'a> {
             return None;
         }
         let label = label_of(&name);
-        let mut c =
-            ProjectCommand { label, name, run: None, writes: true, key: None, input: false };
+        let mut c = ProjectCommand {
+            label,
+            name,
+            run: None,
+            writes: true,
+            releases_haks: true,
+            key: None,
+            input: false,
+            view_picture: false,
+        };
         match value.get_ref() {
             DeValue::String(s) => c.run = Some(s.to_string()),
             DeValue::Table(t) => {
                 let (label, writes, key, name) = (&mut c.label, &mut c.writes, &mut c.key, &c.name);
+                let (view_picture, releases_haks) = (&mut c.view_picture, &mut c.releases_haks);
                 c.run = self.run_table(t, &mut c.input, |r, e| match e.0.get_ref().as_ref() {
                     "label" => {
                         if let Some(l) = r.text(e).filter(|l| !l.trim().is_empty()) {
@@ -954,6 +1063,14 @@ impl<'a> Reader<'a> {
                         _ => r.warn(e.1.span().start, "writes is true or false"),
                     },
                     "key" => *key = r.text(e).filter(|k| !k.trim().is_empty()),
+                    "releases_haks" => match e.1.get_ref() {
+                        DeValue::Boolean(b) => *releases_haks = *b,
+                        _ => r.warn(e.1.span().start, "releases_haks is true or false"),
+                    },
+                    "view_picture" => match e.1.get_ref() {
+                        DeValue::Boolean(b) => *view_picture = *b,
+                        _ => r.warn(e.1.span().start, "view_picture is true or false"),
+                    },
                     _ => r.unknown(&format!("commands.{name}"), e),
                 });
             }
@@ -1364,7 +1481,7 @@ impl ProjectFile {
             // (A .mod's folder holds other modules: what is a checkout's,
             // and the builder's own file, are a project folder's. Its
             // `[nwsync]` server is read, but not what runs a command.)
-            if beside && matches!(section, "claims" | "commands" | "plugins" | "builder") {
+            if beside && matches!(section, "claims" | "commands" | "plugins" | "builder" | "haks") {
                 r.warn(
                     key.span().start,
                     format!(
@@ -1570,6 +1687,14 @@ impl ProjectFile {
                         }
                     }
                 }
+                ("verify", false) => {
+                    for e in r.section(entry) {
+                        match e.0.get_ref().as_ref() {
+                            "skip" => self.verify_skip = r.skip_words(e),
+                            _ => r.unknown(section, e),
+                        }
+                    }
+                }
                 ("tilesets", false) => {
                     for e in r.section(entry) {
                         match e.0.get_ref().as_ref() {
@@ -1583,16 +1708,41 @@ impl ProjectFile {
                     }
                 }
                 ("claims", false) => self.read_claim_rules(&mut r, entry),
+                ("haks", false) => self.read_hak_links(&mut r, entry),
                 ("talk", false) => self.read_talk_rules(&mut r, entry),
                 ("bake", false) => self.read_bake_rules(&mut r, entry),
                 ("palette", false) => {
                     std::sync::Arc::make_mut(&mut self.palette).read(&mut r, entry)
                 }
+                ("fields", false) => std::sync::Arc::make_mut(&mut self.fields).read(&mut r, entry),
                 ("commands", false) => {
+                    let mut on_open = None;
                     for e in r.section(entry) {
+                        // (Which command runs as the module opens: a
+                        // command's name, never a command itself.)
+                        if e.0.get_ref() == ON_OPEN {
+                            let at = e.1.span().start;
+                            match e.1.get_ref() {
+                                DeValue::String(s) if !s.trim().is_empty() => {
+                                    on_open = Some((s.trim().to_string(), at));
+                                }
+                                _ => r.warn(at, "on_open is the name of one of [commands]"),
+                            }
+                            continue;
+                        }
                         if let Some(c) = r.command(e) {
                             self.commands.retain(|o| o.name != c.name);
                             self.commands.push(c);
+                        }
+                    }
+                    self.on_open = None;
+                    if let Some((name, at)) = on_open {
+                        match self.commands.iter().any(|c| c.name == name) {
+                            true => self.on_open = Some(name),
+                            false => r.warn(
+                                at,
+                                format!("on_open names {name}, which is none of [commands]"),
+                            ),
                         }
                     }
                 }
@@ -1753,7 +1903,8 @@ impl ProjectFile {
                 }
                 (
                     "make_static" | "tags" | "store" | "resrefs" | "used" | "claims" | "commands"
-                    | "pack" | "talk" | "palette" | "bake" | "tilesets",
+                    | "pack" | "talk" | "palette" | "bake" | "tilesets" | "haks" | "verify"
+                    | "fields",
                     true,
                 ) => r.warn(
                     key.span().start,
@@ -1905,6 +2056,49 @@ impl ProjectFile {
         }
     }
 
+    /// Reads `[haks]`: each hak's source folder, and its target.
+    fn read_hak_links(&mut self, r: &mut Reader, entry: Entry) {
+        for e in r.section(entry) {
+            let name = e.0.get_ref().trim().to_ascii_lowercase();
+            if crate::hak_edit::key_for(&format!("{name}.hak")).is_err() {
+                r.warn(e.0.span().start, format!("\"{name}\" is not a hak's name"));
+                continue;
+            }
+            let link = match e.1.get_ref() {
+                DeValue::String(_) => r.file_inside(e).map(|path| HakLink { path, target: None }),
+                DeValue::Table(t) => {
+                    let (mut path, mut target) = (None, None);
+                    for f in in_order(t) {
+                        match f.0.get_ref().as_ref() {
+                            "path" => path = r.file_inside(f),
+                            "target" => target = r.text(f).map(|t| t.trim().to_string()),
+                            _ => r.unknown("haks", f),
+                        }
+                    }
+                    match path {
+                        Some(path) => {
+                            Some(HakLink { path, target: target.filter(|t| !t.is_empty()) })
+                        }
+                        None => {
+                            r.warn(e.0.span().start, format!("{name}: its path is missing"));
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    let said = format!(
+                        "{name} is to be a folder in quotes, or {{ path = \"…\", target = \"…\" }}"
+                    );
+                    r.warn(e.1.span().start, said);
+                    None
+                }
+            };
+            if let Some(link) = link {
+                self.haks.insert(name, link);
+            }
+        }
+    }
+
     /// Reads `[claims]`.
     fn read_claim_rules(&mut self, r: &mut Reader, entry: Entry) {
         use crate::claims::{ClaimRules, Others, Unclaimed};
@@ -2024,6 +2218,54 @@ impl ProjectFile {
                 }
             })
             .collect()
+    }
+
+    /// The source folder of the hak named `hak` (its file name, `.hak`
+    /// or not; any case), and the target that packs it where `[haks]`
+    /// names one: `None` where the project does not link the hak.
+    pub fn hak_source(&self, hak: &str) -> Option<(PathBuf, Option<String>)> {
+        let root = self.path.as_deref()?.parent()?;
+        let name = mg_core::text::strip_suffix_ascii_ci(hak.trim(), ".hak");
+        let link = self.haks.get(&name.to_ascii_lowercase())?;
+        let dir = match link.path.as_str() {
+            "" | "." => root.to_path_buf(),
+            path => root.join(path),
+        };
+        Some((dir, link.target.clone()))
+    }
+
+    /// Links the hak `hak` to its source in the team's file (`[haks]`):
+    /// `path` from the file's folder, with `target` where given; the
+    /// rest of the file kept as written.
+    pub fn set_hak_source(
+        place: &Place,
+        hak: &str,
+        path: &str,
+        target: Option<&str>,
+    ) -> std::io::Result<()> {
+        let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+        let name = hak.trim().to_ascii_lowercase();
+        crate::hak_edit::key_for(&format!("{name}.hak"))
+            .map_err(|e| invalid(format!("\"{name}\": {e}")))?;
+        let path = match path.trim() {
+            "" | "." => ".",
+            path => path,
+        };
+        if let Some(problem) =
+            crate::project_plugins::inside_problem(path, "file").filter(|_| path != ".")
+        {
+            return Err(invalid(format!("\"{path}\": {problem}")));
+        }
+        let quoted = |s: &str| toml_edit::Value::from(s).to_string().trim().to_string();
+        let value = match target {
+            Some(t) => format!("{{ path = {}, target = {} }}", quoted(path), quoted(t)),
+            None => quoted(path),
+        };
+        let file = place.team();
+        let text = text_to_rewrite(&file, &place.team_name())?;
+        let text = with_value_in(&place.team_name(), &text, "haks", &name, Some(&value))
+            .map_err(invalid)?;
+        crate::write_replacing(&file, text.as_bytes())
     }
 
     /// The claims table's file, where the project names one.
@@ -2446,6 +2688,279 @@ fn tag_pattern_problem(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The object types `[fields.<type>]` names, with their blueprints'
+/// resource types: each applies to the blueprint and to an object of it
+/// placed in an area, which have the same Properties.
+pub const FIELD_TYPES: [(&str, ResType); 3] =
+    [("door", ResType::UTD), ("placeable", ResType::UTP), ("creature", ResType::UTC)];
+
+/// What the project says of one Properties field (`Fort = { label =
+/// "Armor class", tooltip = "…", hidden = true }`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FieldRule {
+    /// The name shown for the field (and the name of a change to it).
+    pub label: Option<String>,
+    /// A tip shown on the field's name.
+    pub tooltip: Option<String>,
+    /// Not drawn in Properties. Its value stays in the file.
+    pub hidden: bool,
+}
+
+/// `[fields.<type>]`: what the project says of the door, placeable, and
+/// creature Properties' fields, by type and GFF label.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FieldRules {
+    by_type: std::collections::BTreeMap<ResType, std::collections::BTreeMap<String, FieldRule>>,
+}
+
+impl FieldRules {
+    /// What the project says of the field `label` of an object of type
+    /// `restype` (a blueprint's resource type), if anything.
+    pub fn get(&self, restype: ResType, label: &str) -> Option<&FieldRule> {
+        self.by_type.get(&restype)?.get(label)
+    }
+
+    /// The name the project gives the field `label` of a `restype`, if any.
+    pub fn label(&self, restype: ResType, label: &str) -> Option<&str> {
+        self.get(restype, label)?.label.as_deref()
+    }
+
+    /// Whether the project hides the field `label` of a `restype`.
+    pub fn is_hidden(&self, restype: ResType, label: &str) -> bool {
+        self.get(restype, label).is_some_and(|r| r.hidden)
+    }
+
+    /// Whether the project says nothing of any field.
+    pub fn is_empty(&self) -> bool {
+        self.by_type.is_empty()
+    }
+
+    /// Sets what is said of a field.
+    pub fn set(&mut self, restype: ResType, label: &str, rule: FieldRule) {
+        self.by_type.entry(restype).or_default().insert(label.to_string(), rule);
+    }
+
+    /// Reads `[fields]`: a table for each type, of a table for each field.
+    pub(crate) fn read(&mut self, r: &mut Reader, entry: Entry) {
+        let types = FIELD_TYPES.map(|(n, _)| n).join(", ");
+        for t in r.section(entry) {
+            let name = t.0.get_ref().as_ref();
+            let Some(&(_, restype)) = FIELD_TYPES.iter().find(|(n, _)| *n == name) else {
+                r.warn(t.0.span().start, format!("[fields.{name}]: the types are {types}"));
+                continue;
+            };
+            let known = known_fields(restype);
+            for e in r.section(t) {
+                let label = e.0.get_ref().as_ref();
+                if !known.contains(&label) {
+                    let message = match known.iter().find(|k| k.eq_ignore_ascii_case(label)) {
+                        Some(k) => format!(
+                            "[fields.{name}] {label}: the field is {k} (GFF labels are \
+                             case-sensitive)"
+                        ),
+                        None => format!(
+                            "[fields.{name}] {label} is not a field that Properties shows for a \
+                             {name}"
+                        ),
+                    };
+                    r.warn(e.0.span().start, message);
+                    continue;
+                }
+                let DeValue::Table(keys) = e.1.get_ref() else {
+                    let message = format!(
+                        "[fields.{name}] {label} is to be a table: {{ label = \"…\", tooltip = \
+                         \"…\", hidden = true }}"
+                    );
+                    r.warn(e.1.span().start, message);
+                    continue;
+                };
+                let mut rule = FieldRule::default();
+                for k in in_order(keys) {
+                    let at = k.1.span().start;
+                    let what = k.0.get_ref().as_ref();
+                    match what {
+                        "label" | "tooltip" => {
+                            let Some(text) = r.text(k) else { continue };
+                            let text = text.trim().to_string();
+                            if text.is_empty() {
+                                r.warn(at, format!("[fields.{name}] {label}: {what} is empty"));
+                            } else if what == "label" {
+                                rule.label = Some(text);
+                            } else {
+                                rule.tooltip = Some(text);
+                            }
+                        }
+                        "hidden" => match k.1.get_ref() {
+                            DeValue::Boolean(b) => rule.hidden = *b,
+                            _ => r.warn(
+                                at,
+                                format!("[fields.{name}] {label}: hidden is true or false"),
+                            ),
+                        },
+                        _ => r.warn(
+                            k.0.span().start,
+                            format!(
+                                "[fields.{name}] {label}: \"{what}\" is not a key (label, \
+                                 tooltip, hidden)"
+                            ),
+                        ),
+                    }
+                }
+                self.set(restype, label, rule);
+            }
+        }
+    }
+}
+
+/// The fields a door's, a placeable's or a creature's Properties show, by
+/// GFF label: those `[fields.<type>]` can name. Each is a row the form
+/// draws with the project's name (Moonglow's UI tests hold the forms to
+/// these lists, both ways).
+pub fn known_fields(restype: ResType) -> &'static [&'static str] {
+    match restype {
+        ResType::UTD => DOOR_FIELDS,
+        ResType::UTP => PLACEABLE_FIELDS,
+        ResType::UTC => CREATURE_FIELDS,
+        _ => &[],
+    }
+}
+
+/// A door's and a placeable's Lock and Trap pages, durability and
+/// Advanced rows (`situated.rs` in Moonglow's UI).
+macro_rules! situated_fields {
+    ($($own:literal),* $(,)?) => {
+        &[
+            "LocName", "Tag", "Appearance", "PaletteID",
+            "HP", "Hardness", "Fort", "Ref", "Will", "Plot",
+            "Locked", "Lockable", "KeyRequired", "AutoRemoveKey", "OpenLockDC", "CloseLockDC",
+            "KeyName",
+            "TrapFlag", "TrapType", "TrapDisarmable", "TrapDetectable", "TrapOneShot", "DisarmDC",
+            "TrapDetectDC", "OnDisarm", "OnTrapTriggered",
+            "OnClosed", "OnDamaged", "OnDeath", "OnHeartbeat", "OnLock", "OnOpen",
+            "OnMeleeAttacked", "OnSpellCastAt", "OnUnlock", "OnUserDefined",
+            "TemplateResRef", "Faction", "Conversation", "PortraitId", "AnimationState",
+            "Interruptable", "VarTable", "Description", "Comment",
+            $($own),*
+        ]
+    };
+}
+
+const DOOR_FIELDS: &[&str] = situated_fields!(
+    "GenericType_New",
+    "LinkedTo",
+    "LinkedToFlags",
+    "LoadScreenID",
+    "OnClick",
+    "OnFailToOpen",
+);
+
+const PLACEABLE_FIELDS: &[&str] = situated_fields!(
+    "Static",
+    "Useable",
+    "HasInventory",
+    "BodyBag",
+    "LightState",
+    "OnClick",
+    "OnInvDisturbed",
+    "OnUsed",
+);
+
+const CREATURE_FIELDS: &[&str] = &[
+    // Basic
+    "FirstName",
+    "LastName",
+    "Tag",
+    "Race",
+    "Appearance_Type",
+    "Phenotype",
+    "Gender",
+    "SoundSetFile",
+    "ChallengeRating",
+    "PaletteID",
+    "FactionID",
+    "PortraitId",
+    "Conversation",
+    "Interruptable",
+    "Description",
+    // Statistics
+    "Str",
+    "Dex",
+    "Con",
+    "Int",
+    "Wis",
+    "Cha",
+    "NaturalAC",
+    "HitPoints",
+    "WalkRate",
+    "fortbonus",
+    "refbonus",
+    "willbonus",
+    // Appearance
+    "Wings_New",
+    "Tail_New",
+    "Color_Skin",
+    "Color_Hair",
+    "Color_Tattoo1",
+    "Color_Tattoo2",
+    "Appearance_Head",
+    "BodyPart_Neck",
+    "BodyPart_Torso",
+    "BodyPart_Pelvis",
+    "BodyPart_Belt",
+    "BodyPart_RShoul",
+    "BodyPart_LShoul",
+    "BodyPart_RBicep",
+    "BodyPart_LBicep",
+    "BodyPart_RFArm",
+    "BodyPart_LFArm",
+    "BodyPart_RHand",
+    "BodyPart_LHand",
+    "BodyPart_RThigh",
+    "BodyPart_LThigh",
+    "BodyPart_RShin",
+    "BodyPart_LShin",
+    "ArmorPart_RFoot",
+    "BodyPart_LFoot",
+    // Classes
+    "GoodEvil",
+    "LawfulChaotic",
+    "FamiliarType",
+    "FamiliarName",
+    "CompanionType",
+    "CompanionName",
+    "StartingPackage",
+    // Scripts
+    "ScriptOnBlocked",
+    "ScriptEndRound",
+    "ScriptDialogue",
+    "ScriptDamaged",
+    "ScriptDeath",
+    "ScriptDisturbed",
+    "ScriptHeartbeat",
+    "ScriptOnNotice",
+    "ScriptAttacked",
+    "ScriptRested",
+    "ScriptSpawn",
+    "ScriptSpellAt",
+    "ScriptUserDefine",
+    // Advanced
+    "TemplateResRef",
+    "BodyBag",
+    "DecayTime",
+    "PerceptionRange",
+    "Subrace",
+    "Deity",
+    "VarTable",
+    "Lootable",
+    "Disarmable",
+    "Plot",
+    "NoPermDeath",
+    "IsImmortal",
+    "CRAdjust",
+    // Comments
+    "Comment",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2477,6 +2992,67 @@ keeper_variable = "tdod_store"
     /// `[lights]`: the team's word on lights made as content wins over the
     /// builder's option; the hak and the first row are read, and what
     /// isn't understood said.
+    /// `[haks]` links a hak to its source: a folder, or a folder and a
+    /// target; found by the hak's name in any case, with or without
+    /// `.hak`. A path out of the project, a name that is no hak's, and a
+    /// value of another kind are warnings; the section is the team's.
+    #[test]
+    fn haks_link_each_hak_to_its_source() {
+        let dir = mg_testkit::scratch_dir("project-file-haks");
+        std::fs::write(
+            dir.join(FILE_NAME),
+            "[haks]\ncep_custom = \"source/cep\"\ntdod_top = { path = \".\", target = \"top\" }\n\
+             far = \"../elsewhere\"\n\"not a hak name at all\" = \"x\"\nodd = 3\n",
+        )
+        .unwrap();
+        let p = ProjectFile::read(&dir);
+        assert_eq!(p.hak_source("CEP_Custom.hak"), Some((dir.join("source/cep"), None)));
+        assert_eq!(p.hak_source("tdod_top"), Some((dir.clone(), Some("top".into()))));
+        assert_eq!(p.hak_source("far"), None);
+        assert_eq!(p.hak_source("odd"), None);
+        let warned = p.warnings.join("\n");
+        assert!(warned.contains("inside the project"), "{warned}");
+        assert!(warned.contains("is not a hak's name"), "{warned}");
+        assert!(warned.contains("odd is to be a folder in quotes"), "{warned}");
+        // (The builder's own file cannot link one.)
+        ProjectFile::write_user(&dir, "[haks]\nmine = \"x\"\n").unwrap();
+        let p = ProjectFile::read(&dir);
+        assert_eq!(p.hak_source("mine"), None);
+        assert!(p.warnings.join("\n").contains("[haks] is the team's"), "{:?}", p.warnings);
+    }
+
+    /// Link to Source writes `[haks]` into the team's file, keeping the
+    /// rest as written, and replaces a link that is there.
+    #[test]
+    fn a_hak_s_link_is_written_into_the_team_s_file() {
+        let dir = mg_testkit::scratch_dir("project-file-set-hak");
+        let place = Place::folder(&dir);
+        ProjectFile::set_hak_source(&place, "CEP_Custom", "source/cep", None).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert_eq!(text, "[haks]\ncep_custom = \"source/cep\"\n");
+        std::fs::write(
+            dir.join(FILE_NAME),
+            format!("# The team's rules.\n[tilesets]\nhidden = [\"tdm01\"]\n\n{text}"),
+        )
+        .unwrap();
+        ProjectFile::set_hak_source(&place, "tdod_top", "", Some("top")).unwrap();
+        ProjectFile::set_hak_source(&place, "cep_custom", "hak/cep", None).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(
+            text.starts_with("# The team's rules.\n[tilesets]\nhidden = [\"tdm01\"]\n"),
+            "{text}"
+        );
+        let p = ProjectFile::read(&dir);
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.hak_source("cep_custom"), Some((dir.join("hak/cep"), None)));
+        assert_eq!(p.hak_source("tdod_top"), Some((dir.clone(), Some("top".into()))));
+        let e = ProjectFile::set_hak_source(&place, "cep_custom", "../x", None).unwrap_err();
+        assert!(e.to_string().contains("no .."), "{e}");
+        assert!(
+            ProjectFile::set_hak_source(&place, "much_too_long_a_hak_name", "x", None).is_err()
+        );
+    }
+
     #[test]
     fn lights_are_the_team_s_word() {
         let p = read("[lights]\ngenerated = true\nhak = \"tdod_lights.hak\"\nfirst_row = 20000\n");
@@ -2623,6 +3199,15 @@ keeper_variable = "tdod_store"
         assert_eq!((p.warnings.len(), p.errors.len()), (0, 0), "{:?} {:?}", p.warnings, p.errors);
         assert!(p.store.is_some() && !p.tags.unique.is_empty());
         assert!(!p.tags.unique_in_area.is_empty());
+        assert_eq!(p.fields.label(ResType::UTD, "Fort"), Some("Armor class"));
+        // And its Field names' example.
+        let section = &text[text.find("### Field names").expect("the section")..];
+        let start = section.find("```toml\n").expect("its example") + 8;
+        let example = &section[start..start + section[start..].find("```").unwrap()];
+        let p = read(example);
+        assert_eq!((p.warnings.len(), p.errors.len()), (0, 0), "{:?} {:?}", p.warnings, p.errors);
+        assert!(p.fields.is_hidden(ResType::UTD, "Will"));
+        assert_eq!(p.fields.label(ResType::UTC, "Subrace"), Some("Bloodline"));
     }
 
     #[test]
@@ -3149,7 +3734,9 @@ keeper_variable = "tdod_store"
              only_windows = { windows = \"x.cmd\" }\n\"two words\" = \"x\"\nbad = 3\nempty = \"\"\n\
              review = { run = \"bin/review\", writes = false, key = \"Ctrl+Shift+R\" }\n\
              odd = { run = \"x\", writes = \"no\" }\n\
-             ask = { run = \"bin/ask\", input = true }\nodder = { run = \"x\", input = 1 }\n",
+             ask = { run = \"bin/ask\", input = true }\nodder = { run = \"x\", input = 1 }\n\
+             shot = { run = \"bin/shot\", view_picture = true }\n\
+             blurry = { run = \"x\", view_picture = \"yes\" }\n",
         );
         assert_eq!(
             p.warnings,
@@ -3159,8 +3746,12 @@ keeper_variable = "tdod_store"
                  label = \"…\" }",
                 "moonglow.toml:10: writes is true or false",
                 "moonglow.toml:12: input is true or false",
+                "moonglow.toml:14: view_picture is true or false",
             ]
         );
+        let shot = p.commands.iter().find(|c| c.name == "shot").unwrap();
+        assert!(shot.view_picture);
+        assert!(p.commands.iter().filter(|c| c.name != "shot").all(|c| !c.view_picture));
         let ask = p.commands.iter().find(|c| c.name == "ask").unwrap();
         assert!(ask.input);
         assert!(p.commands.iter().filter(|c| c.name != "ask").all(|c| !c.input), "closed");
@@ -3186,6 +3777,8 @@ keeper_variable = "tdod_store"
                 ("odd", "Odd", Some("x")),
                 ("ask", "Ask", Some("bin/ask")),
                 ("odder", "Odder", Some("x")),
+                ("shot", "Shot", Some("bin/shot")),
+                ("blurry", "Blurry", Some("x")),
             ]
         );
         // What was allowed is never read from the project's files, the
@@ -3202,6 +3795,54 @@ keeper_variable = "tdod_store"
                 p.warnings
             );
         }
+    }
+
+    /// `releases_haks = false` keeps the haks open for a command that
+    /// still writes the module's files; `writes = false` keeps them open
+    /// too; a bad value is warned of and leaves the default.
+    #[test]
+    fn releases_haks_is_read_apart_from_writes() {
+        let p = read(
+            "[commands]\nupdate = \"bin/update\"\n\
+             merge = { run = \"bin/update\", releases_haks = false }\n\
+             submit = { run = \"bin/submit\", writes = false }\n\
+             library = { run = \"bin/library\", releases_haks = true }\n\
+             odd = { run = \"x\", releases_haks = \"no\" }\n",
+        );
+        assert_eq!(p.warnings, ["moonglow.toml:6: releases_haks is true or false"]);
+        let got: Vec<(&str, bool, bool)> =
+            p.commands.iter().map(|c| (&*c.name, c.writes, c.lets_haks_go())).collect();
+        assert_eq!(
+            got,
+            [
+                ("update", true, true),
+                ("merge", true, false),
+                ("submit", false, false),
+                ("library", true, true),
+                ("odd", true, true),
+            ]
+        );
+    }
+
+    /// `[commands] on_open` (plugin API 0.13's request) names a command;
+    /// it is never a command itself, whatever it says, and names one of
+    /// the section's, before or after it.
+    #[test]
+    fn on_open_names_one_of_the_commands() {
+        let p = read("[commands]\non_open = \"update\"\nupdate = \"bin/update\"\n");
+        assert_eq!(p.on_open.as_deref(), Some("update"));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["update"]);
+        let p = read("[commands]\nupdate = \"bin/update\"\non_open = \"rm -rf /\"\n");
+        assert_eq!(p.on_open, None);
+        assert_eq!(p.commands.len(), 1, "on_open is no command");
+        assert_eq!(
+            p.warnings,
+            ["moonglow.toml:3: on_open names rm -rf /, which is none of [commands]"]
+        );
+        let p = read("[commands]\nupdate = \"bin/update\"\non_open = { run = \"x\" }\n");
+        assert_eq!((p.on_open, p.commands.len()), (None, 1));
+        assert_eq!(p.warnings, ["moonglow.toml:3: on_open is the name of one of [commands]"]);
     }
 
     /// `[nwsync] source` and `manifest`: the server the module's content
@@ -3586,6 +4227,56 @@ keeper_variable = "tdod_store"
         );
     }
 
+    /// `[used]` takes the glob rule Verify's leave-outs take: sets, ranges,
+    /// `[!...]` and `{a,b}` too.
+    #[test]
+    fn used_takes_sets_and_alternatives() {
+        let p =
+            read("[used]\nscripts = [\"{ai,on}_[a-c]*\", \"x_[!0-9]\"]\nblueprints = [\"[\"]\n");
+        assert_eq!(p.warnings, ["moonglow.toml:3: [: missing ']'"]);
+        let rr = |s| ResRef::from_str(s).unwrap();
+        let u = &p.used;
+        assert_eq!(u.marking(rr("AI_Bash"), ResType::NCS), Some("{ai,on}_[a-c]*"));
+        assert_eq!(u.marking(rr("on_combat"), ResType::NSS), Some("{ai,on}_[a-c]*"));
+        assert_eq!(u.marking(rr("ai_fight"), ResType::NSS), None);
+        assert_eq!(u.marking(rr("x_a"), ResType::NSS), Some("x_[!0-9]"));
+        assert_eq!(u.marking(rr("x_1"), ResType::NSS), None);
+        assert!(u.blueprints.is_empty());
+    }
+
+    /// `[verify] skip`: Verify's words and globs, in lower case; a word it
+    /// can't read is said with its line, the rest kept; the team's file
+    /// alone.
+    #[test]
+    fn verify_skip_reads_words_and_globs() {
+        let p = read(
+            "[verify]\nskip = [\n  \"Tilesets\",\n  \"ashto_*.mdl\",\n  \"[tz\",\n  \"tiles\",\n  \
+             \"{a,b}.2da\",\n  3,\n]\nother = 1\n",
+        );
+        assert_eq!(p.verify_skip, ["tilesets", "ashto_*.mdl", "{a,b}.2da"]);
+        assert_eq!(p.warnings.len(), 4, "{:?}", p.warnings);
+        assert!(
+            p.warnings[0].starts_with("moonglow.toml:5: [tz: a glob is matched"),
+            "{:?}",
+            p.warnings
+        );
+        assert!(
+            p.warnings[1].starts_with("moonglow.toml:6: not something Verify can leave out: tiles")
+        );
+        assert_eq!(p.warnings[2], "moonglow.toml:8: skip: not text");
+        assert_eq!(p.warnings[3], "moonglow.toml:10: \"other\" is not a key of [verify]");
+        let p = read("[verify]\nskip = \"tilesets\"\n");
+        assert!(p.verify_skip.is_empty());
+        assert!(p.warnings[0].contains("skip is to be a list"), "{:?}", p.warnings);
+        let mut p = ProjectFile::default();
+        p.apply(".moonglow/user.toml", "[verify]\nskip = [\"tilesets\"]\n", true);
+        assert!(p.verify_skip.is_empty());
+        assert_eq!(
+            p.warnings,
+            [".moonglow/user.toml:1: [verify] is the team's: it goes in moonglow.toml"]
+        );
+    }
+
     /// Mark as Used writes `[used]` into the team's file, the rest kept as
     /// written; beside a `.mod` it makes `NAME.moonglow.toml`, which the
     /// module reads from then on, through a save and opening it again.
@@ -3770,5 +4461,121 @@ keeper_variable = "tdod_store"
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert_eq!(p.lights.hak.as_deref(), Some("TDOD"));
         assert_eq!(p.bake.hak.as_deref(), Some("BAKE"));
+    }
+
+    /// `[fields.<type>]`: a door's fields renamed, explained, or hidden,
+    /// by GFF label, for the blueprint and the placed object alike; the
+    /// other types' fields are their own.
+    #[test]
+    fn fields_rename_explain_and_hide_by_gff_label() {
+        let mut p = ProjectFile::default();
+        p.apply(
+            FILE_NAME,
+            "[fields.door]\n\
+             Fort = { label = \" Armor class \", tooltip = \"The door's armor class.\" }\n\
+             Ref = { label = \"Damage class\" }\n\
+             Hardness = { hidden = true }\n\
+             [fields.creature.Plot]\n\
+             hidden = true\n",
+            false,
+        );
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let fields = &p.fields;
+        let fort = fields.get(ResType::UTD, "Fort").unwrap();
+        assert_eq!(fort.label.as_deref(), Some("Armor class"));
+        assert_eq!(fort.tooltip.as_deref(), Some("The door's armor class."));
+        assert!(!fort.hidden);
+        assert_eq!(fields.label(ResType::UTD, "Ref"), Some("Damage class"));
+        assert_eq!(fields.get(ResType::UTD, "Ref").unwrap().tooltip, None);
+        assert!(fields.is_hidden(ResType::UTD, "Hardness"));
+        assert!(fields.is_hidden(ResType::UTC, "Plot"));
+        // (A door's rules are not a placeable's, nor its Plot a creature's.)
+        assert_eq!(fields.get(ResType::UTP, "Fort"), None);
+        assert!(!fields.is_hidden(ResType::UTD, "Plot"));
+        assert_eq!(fields.label(ResType::UTD, "Will"), None);
+        assert!(!fields.is_empty());
+        assert!(ProjectFile::default().fields.is_empty());
+    }
+
+    /// What `[fields]` cannot use is a note with its line, and the rest is
+    /// read: a type that is none of the three, a field the type's
+    /// Properties do not show (a label's case told), a key it does not
+    /// know, a value of the wrong kind, an empty name; and the section in
+    /// the builder's own file, as every team section.
+    #[test]
+    fn fields_that_cannot_be_used_are_notes() {
+        let mut p = ProjectFile::default();
+        p.apply(
+            FILE_NAME,
+            "[fields.item]\n\
+             Cost = { hidden = true }\n\
+             [fields.door]\n\
+             fort = { hidden = true }\n\
+             Cost = { hidden = true }\n\
+             Ref = { colour = \"red\", hidden = \"yes\" }\n\
+             Will = \"Armor class\"\n\
+             Hardness = { label = \" \", tooltip = 3 }\n\
+             Plot = { hidden = true }\n",
+            false,
+        );
+        let said = p.warnings.join("\n");
+        for line in [
+            format!("{FILE_NAME}:1: [fields.item]: the types are door, placeable, creature"),
+            format!("{FILE_NAME}:4: [fields.door] fort: the field is Fort (GFF labels are"),
+            format!(
+                "{FILE_NAME}:5: [fields.door] Cost is not a field that Properties shows for a door"
+            ),
+            format!(
+                "{FILE_NAME}:6: [fields.door] Ref: \"colour\" is not a key (label, tooltip, hidden)"
+            ),
+            format!("{FILE_NAME}:6: [fields.door] Ref: hidden is true or false"),
+            format!("{FILE_NAME}:7: [fields.door] Will is to be a table"),
+            format!("{FILE_NAME}:8: [fields.door] Hardness: label is empty"),
+            format!("{FILE_NAME}:8: tooltip is to be text in quotes"),
+        ] {
+            assert!(said.contains(&line), "{line}\n{said}");
+        }
+        assert_eq!(p.warnings.len(), 8, "{said}");
+        // (What could be read is.)
+        assert!(p.fields.is_hidden(ResType::UTD, "Plot"));
+        assert_eq!(p.fields.get(ResType::UTD, "Hardness"), Some(&FieldRule::default()));
+        assert_eq!(p.fields.get(ResType::UTD, "Fort"), None);
+        // The builder's own file is not the team's.
+        let mut p = ProjectFile::default();
+        p.apply(USER_FILE, "[fields.door]\nFort = { hidden = true }\n", true);
+        assert!(p.fields.is_empty());
+        assert!(p.warnings[0].contains("[fields] is the team's"), "{:?}", p.warnings);
+    }
+
+    /// Beside a module kept in one file (`krezk.mod`), its own
+    /// `krezk.moonglow.toml` names its fields too, as it groups its
+    /// palettes: they are the team's words, which run nothing.
+    #[test]
+    fn fields_are_read_beside_a_mod() {
+        let dir = mg_testkit::scratch_dir("mg-pf-fields-beside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("krezk.moonglow.toml"),
+            "[fields.placeable]\nUseable = { label = \"Can be used\" }\n",
+        )
+        .unwrap();
+        let p = ProjectFile::read_at(&Place::beside(&dir.join("krezk.mod")).unwrap());
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.fields.label(ResType::UTP, "Useable"), Some("Can be used"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The fields each type's Properties show are named once each, and the
+    /// three types' lists are their own.
+    #[test]
+    fn the_known_fields_are_each_named_once() {
+        for (name, restype) in FIELD_TYPES {
+            let known = known_fields(restype);
+            let mut sorted = known.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), known.len(), "{name}: a field named twice");
+        }
+        assert!(known_fields(ResType::UTI).is_empty());
     }
 }

@@ -423,7 +423,9 @@ impl crate::GameData {
     /// through every layer of the load order.
     pub fn appearance_problems(&self, kind: ObjectKind, object: &Struct) -> Vec<ModelProblem> {
         let key = judged_key(kind, object);
-        {
+        // (Judged again while a recording is under way: it notes what is
+        // looked for.)
+        if !self.resman.recording() {
             let judged = self.judged.read().expect("judged cache poisoned");
             if let Some(said) = judged.current.get(&key) {
                 return said.to_vec();
@@ -443,6 +445,21 @@ impl crate::GameData {
         let mut judged = self.judged.write().expect("judged cache poisoned");
         judged.insert_current(key, std::sync::Arc::new(said.clone()));
         said
+    }
+
+    /// Why the object's appearance row has no model of its own
+    /// ([`AppearanceRow::model`]): a row the table lacks, one that names
+    /// none or is reserved (`USER`), or a model the load order lacks. Its
+    /// parts' models are not looked at (a body of parts has a row's
+    /// model): what the Appearance Gallery and the Properties' lists hide.
+    pub fn appearance_row_problem(
+        &self,
+        kind: ObjectKind,
+        object: &Struct,
+    ) -> Option<ModelProblem> {
+        let at = AppearanceRow::of(kind, object)?;
+        let table = self.table(at.table).ok();
+        at.model(table.as_deref(), &self.resman).err()
     }
 
     fn judge_appearance(&self, kind: ObjectKind, object: &Struct) -> Vec<ModelProblem> {
@@ -479,7 +496,9 @@ impl crate::GameData {
         // are not each other's.)
         let key = (kind, choices.len(), rows_hash(choices));
         let cache = &self.marked;
-        if let Some(made) = cache.read().expect("marked cache poisoned").get(&key) {
+        if let Some(made) = cache.read().expect("marked cache poisoned").get(&key)
+            && !self.resman.recording()
+        {
             return made.clone();
         }
         let marked: Vec<crate::Choice> = choices
@@ -762,6 +781,35 @@ mod tests {
 
     fn problem(kind: ObjectKind, fields: &[(&str, i64)]) -> String {
         check(kind, fields).expect_err("a problem").to_string()
+    }
+
+    /// A row's own model is judged alone (what the Appearance Gallery and
+    /// the Properties' lists hide): a reserved, empty, missing or absent
+    /// row has none; a row whose model is there has one, whatever its
+    /// label; a creature of parts has its row's, its parts not looked at.
+    #[test]
+    fn a_row_without_a_model_of_its_own_is_found() {
+        let game = crate::GameData::new(resman(), mg_tlk::Tlk::new(mg_core::Language::ENGLISH));
+        let row = |kind: ObjectKind, fields: &[(&str, i64)]| {
+            let mut s = Struct::default();
+            for (label, v) in fields {
+                s.set(label, Value::Dword(*v as u32));
+            }
+            game.appearance_row_problem(kind, &s).map(|p| p.problem)
+        };
+        let placeable = |r| row(ObjectKind::Placeable, &[("Appearance", r)]);
+        assert_eq!(placeable(0), None, "its model is there");
+        assert_eq!(placeable(1), Some(Problem::Missing("plc_x99".into())));
+        assert_eq!(placeable(2), Some(Problem::NamesNone));
+        assert_eq!(placeable(3), Some(Problem::Reserved));
+        assert_eq!(placeable(9), Some(Problem::NotARow));
+        let creature = |r| row(ObjectKind::Creature, &[("Appearance_Type", r)]);
+        assert_eq!(creature(0), None, "a body of parts: its parts are not looked at");
+        assert_eq!(creature(1), None);
+        assert_eq!(creature(2), Some(Problem::Missing("c_ghost99".into())));
+        let generic = |r| row(ObjectKind::Door, &[("Appearance", 0), ("GenericType_New", r)]);
+        assert_eq!(generic(0), Some(Problem::Missing("door_x".into())));
+        assert_eq!(generic(1), Some(Problem::NotARow));
     }
 
     /// The Properties' Appearance lists mark the rows with no model to

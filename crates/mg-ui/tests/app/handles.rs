@@ -465,7 +465,11 @@ fn a_chip_names_the_handle_under_the_pointer() {
 
 /// Presses at the first of `path` (window points) and leads the pointer
 /// along the rest, `modifiers` held: a drag under way, not let go.
-fn drag_along(h: &mut Harness<'_, Moonglow>, path: &[egui::Pos2], modifiers: egui::Modifiers) {
+pub(crate) fn drag_along(
+    h: &mut Harness<'_, Moonglow>,
+    path: &[egui::Pos2],
+    modifiers: egui::Modifiers,
+) {
     h.event(egui::Event::ModifiersChanged(modifiers));
     h.hover_at(path[0]);
     h.run_steps(1);
@@ -495,7 +499,7 @@ fn drop_drag(h: &mut Harness<'_, Moonglow>, at: egui::Pos2) {
 
 /// The readout chips over the view: each its words, its chip's fill and
 /// its strip's color.
-fn chips(h: &Harness<'_, Moonglow>) -> Vec<(String, egui::Color32, egui::Color32)> {
+pub(crate) fn chips(h: &Harness<'_, Moonglow>) -> Vec<(String, egui::Color32, egui::Color32)> {
     let shapes = over_view(h);
     let rects: Vec<(egui::Rect, egui::Color32)> = shapes
         .iter()
@@ -563,8 +567,8 @@ fn chip_corner(h: &Harness<'_, Moonglow>, words: &str) -> egui::Pos2 {
 #[test]
 fn each_handle_s_readout_is_a_chip() {
     let Some((mut h, area)) = chest_harness("handles-chips") else { return };
-    h.state_mut().settings.snap_angle = Some(15);
-    h.state_mut().settings.snap_grid = Some(100);
+    h.state_mut().settings.snapping.set_angle(Some(15));
+    h.state_mut().settings.snapping.set_grid(Some(100));
     h.run_steps(2);
     let radius = h.state().area_views[&area].handle_radius_at(CHEST).unwrap();
     let (none, shifted) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
@@ -693,7 +697,8 @@ fn each_handle_s_readout_is_a_chip() {
 
 /// A turn of the ring draws a wedge from where it began, and with the
 /// Turn snap set ticks on the ring at its steps (18 at 20 degrees, at the
-/// facings a snapped turn lands on); without it, none.
+/// facings a snapped turn lands on); without it, none, but while Ctrl is
+/// held after the drag began.
 #[test]
 fn a_turn_s_wedge_and_the_snap_s_ticks() {
     let Some((mut h, area)) = chest_harness("handles-ticks") else { return };
@@ -721,7 +726,7 @@ fn a_turn_s_wedge_and_the_snap_s_ticks() {
     // multiples of the step from east, as at 15; at 25, a step that does
     // not divide 360, 15 of them within half a turn either way.)
     for snap in [Some(20u16), Some(25), None] {
-        h.state_mut().settings.snap_angle = snap;
+        h.state_mut().settings.snapping.set_angle(snap);
         h.run_steps(2);
         assert!(ticks(&h).is_empty(), "no ticks before the turn");
         let path: Vec<_> =
@@ -747,7 +752,29 @@ fn a_turn_s_wedge_and_the_snap_s_ticks() {
                     );
                 }
             }
-            None => assert!(at.is_empty(), "no snap, no ticks: {at:?}"),
+            None => {
+                assert!(at.is_empty(), "no snap, no ticks: {at:?}");
+                // V held during the drag, Shift held too (the handles'):
+                // it snaps, to the angle kept (25°), and the ticks show
+                // for as long.
+                let v = |pressed, modifiers| egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: Some(egui::Key::V),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+                    h.event(egui::Event::ModifiersChanged(modifiers));
+                    h.event(v(true, modifiers));
+                    h.run_steps(2);
+                    assert_eq!(ticks(&h).len(), 15, "with V ({modifiers:?}), the ticks of 25°");
+                    h.event(v(false, modifiers));
+                    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                    h.run_steps(2);
+                    assert!(ticks(&h).is_empty(), "V let go: none");
+                }
+            }
         }
         drop_drag(&mut h, path[6]);
     }
@@ -824,7 +851,7 @@ fn a_ring_stays_lit_while_e_turns_it() {
 fn each_ring_s_ticks_are_its_own() {
     let Some((mut h, area)) = two_chests("handles-ticks-two") else { return };
     let t = tokens();
-    h.state_mut().settings.snap_angle = Some(20);
+    h.state_mut().settings.snapping.set_angle(Some(20));
     h.run_steps(2);
     let radius = h.state().area_views[&area].handle_radius_at(CHEST).unwrap();
     let ring = |a: f32| CHEST + Vec3::new(a.cos(), a.sin(), 0.0) * radius;
@@ -855,7 +882,7 @@ fn each_ring_s_ticks_are_its_own() {
 fn a_tilt_across_half_a_turn_goes_the_short_way() {
     let Some((mut h, area)) = chest_harness("handles-tilt-across") else { return };
     let t = tokens();
-    h.state_mut().settings.snap_angle = Some(10);
+    h.state_mut().settings.snapping.set_angle(Some(10));
     h.run_steps(2);
     let radius = h.state().area_views[&area].handle_radius_at(CHEST).unwrap();
     let red = |a: f32| CHEST + Vec3::new(0.0, -a.sin(), a.cos()) * radius;
@@ -1020,7 +1047,7 @@ fn the_spawn_point_and_the_start_location_answer_as_handles() {
     assert_eq!(ring(&h, t.handle_start_ring_lit, 4.0), 1, "its ring lit");
     assert_eq!(ring(&h, t.handle_start_ring, 3.0), 0, "not idle");
     // Its tip turned with the Turn snap: the Status Bar says the snap.
-    h.state_mut().settings.snap_angle = Some(15);
+    h.state_mut().settings.snapping.set_angle(Some(15));
     h.run_steps(2);
     let at = screen(&h, area, start_tip);
     let path: Vec<_> = (0..=5).map(|k| at + egui::vec2(-8.0 * k as f32, 4.0 * k as f32)).collect();

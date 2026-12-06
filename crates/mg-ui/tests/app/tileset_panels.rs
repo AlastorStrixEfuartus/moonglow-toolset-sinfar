@@ -136,6 +136,13 @@ fn check_s_findings_are_problems_with_the_badge_s_count() {
     assert!(found.iter().any(|p| p.at == "Tile 1, Model" && p.message.contains("zzt01_a02_01")));
     assert!(found.iter().any(|p| p.at.starts_with("Group 0") && p.message.contains("-1")));
     assert!(found.iter().any(|p| p.at == "General, Transition"), "{found:?}");
+    // (Each with its check's id, which Problems' filter finds: BR57.)
+    assert!(found.iter().all(|p| !p.check.is_empty()), "{found:?}");
+    h.state_mut().problems.filter.text = found[0].check.clone();
+    assert!(
+        found.iter().filter(|p| p.check == found[0].check).all(|p| h.state().problems.shows(p))
+    );
+    h.state_mut().problems.filter.text.clear();
     let first_warning = found.iter().position(|p| p.severity != mg_module::doctor::Severity::Error);
     assert_eq!(first_warning, Some(errors), "errors first");
     assert_eq!(badge(&h), Some((found.len().to_string(), BadgeKind::Error)), "Check's own count");
@@ -509,6 +516,17 @@ fn the_outliner_lays_out_its_rows_in_sight_alone() {
     settle(&mut h);
     let rows = h.get_by_label(tv::TILES_TABLE).query_all_by_label_contains("Tile ").count();
     assert!(rows > 5 && rows < 60, "{rows} of the table's rows laid out");
+    // Page Down and Page Up: the rows in sight less one (review 5.16 WG1).
+    click_pos(&h, tile_row(&h, 0).center());
+    settle(&mut h);
+    assert_eq!(doc(&h).tile, Some(0));
+    h.key_press(egui::Key::PageDown);
+    settle(&mut h);
+    let page = doc(&h).tile.unwrap();
+    assert!(page >= 5 && page < rows, "a page down: tile {page} of {rows} in sight");
+    h.key_press(egui::Key::PageUp);
+    settle(&mut h);
+    assert_eq!(doc(&h).tile, Some(0), "and a page back up");
 }
 
 /// The tile table's keys are the active editor's: a click on a row gives

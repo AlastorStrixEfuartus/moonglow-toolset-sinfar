@@ -412,20 +412,10 @@ fn choice_list(
         let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
         use egui::Key;
-        let page = LIST_ROWS as usize;
-        let keys = [Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp, Key::Home, Key::End];
-        let pressed =
-            ui.input_mut(|i| keys.into_iter().find(|k| i.consume_key(egui::Modifiers::NONE, *k)));
-        let last = rows.len() - 1;
-        let to = match pressed {
-            Some(Key::ArrowDown) => Some((cursor + 1).min(last)),
-            Some(Key::ArrowUp) => Some(cursor.saturating_sub(1)),
-            Some(Key::PageDown) => Some((cursor + page).min(last)),
-            Some(Key::PageUp) => Some(cursor.saturating_sub(page)),
-            Some(Key::Home) => Some(0),
-            Some(Key::End) => Some(last),
-            _ => None,
-        };
+        // (A page: the rows in sight less one, `list_keys::page_rows`.)
+        let page = crate::list_keys::page_rows(LIST_ROWS, 1.0);
+        let to = crate::list_keys::take_move(ui)
+            .and_then(|m| crate::list_keys::step(Some(cursor), rows.len(), m, page));
         let choose = ui.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, Key::Space)
                 || i.consume_key(egui::Modifiers::NONE, Key::Enter)
@@ -944,30 +934,10 @@ pub(crate) fn references(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) 
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(egui::RichText::new(words).color(t.text_2)).truncate());
             };
-            let line = |ui: &mut Ui, icon: Icon, words: &str, link: bool| -> egui::Response {
-                ui.horizontal(|ui| {
-                    let size = egui::Vec2::splat(mg_uikit::metrics::ICON);
-                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                    icon.paint(ui.painter(), rect, t.text_3);
-                    match link {
-                        true => {
-                            let text = egui::RichText::new(words).color(t.accent);
-                            let label = egui::Label::new(text).truncate().sense(egui::Sense::click());
-                            let r = ui.add(label);
-                            r.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Link, true, words)
-                            });
-                            r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        }
-                        false => ui.add(egui::Label::new(words).truncate()),
-                    }
-                })
-                .inner
-            };
             if !found.is_empty() {
                 group(ui, format!("In the game's tables ({})", found.len()));
                 for r in found.iter().take(LISTED) {
-                    line(ui, Icon::Table, &format!("{}.2da row {}, {}", r.table, r.row, r.column), false);
+                    crate::widgets::icon_line(ui, &t, Icon::Table, &format!("{}.2da row {}, {}", r.table, r.row, r.column), false);
                 }
                 if found.len() > LISTED {
                     note(ui, format!("and {} more", found.len() - LISTED));
@@ -983,7 +953,7 @@ pub(crate) fn references(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) 
                             .map_or(Icon::Area, crate::icons::object),
                         None => crate::browser::kind_icon(u.from.restype),
                     };
-                    if line(ui, icon, &u.place, true).on_hover_text("Go there").clicked() {
+                    if crate::widgets::icon_line(ui, &t, icon, &u.place, true).on_hover_text("Go there").clicked() {
                         go = Some(u.clone());
                     }
                 }
@@ -1007,7 +977,8 @@ pub(crate) fn references(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) 
 /// and columns and where it is kept ("840 rows, 59 columns, in the
 /// module"; in a hak, in a file); and the grid's keys, fixed today: Enter
 /// Type, Shift + Click Select to, Delete Empty, Ctrl + C Copy (Cmd on
-/// macOS), Ctrl + V Paste, Tab Next column, Esc Leave grid. The keys only
+/// macOS), Ctrl + V Paste, Tab Next column, F5 Bookmark (Toggle Bookmark's
+/// key), Esc Leave grid. The keys only
 /// while the grid has them and nothing is typed in it (Shift + Click
 /// always), none while a modal, a dialog or a menu is in front.
 pub(crate) fn shown(
@@ -1054,6 +1025,7 @@ pub(crate) fn shown(
         hints.push(Hint::keys([ctrl, "C"], "Copy"));
         hints.push(Hint::keys([ctrl, "V"], "Paste"));
         hints.push(Hint::keys(["Tab"], "Next column"));
+        hints.extend(k.hint(crate::keys::Cmd::TableBookmark, "Bookmark"));
         hints.push(Hint::keys(["Esc"], "Leave grid"));
     }
     Shown { hints, counts, note: None }
@@ -1062,7 +1034,8 @@ pub(crate) fn shown(
 /// What the Status Bar shows beside a table only looked at (the resource
 /// browser's view of the game's or a hak's copy): its rows and columns and
 /// whose it is, and the keys it has (Shift + Click Select to; with the
-/// keys, Ctrl + C Copy, Tab Next column, Esc Leave grid), none of those
+/// keys, Ctrl + C Copy, Tab Next column, F5 Bookmark, Esc Leave grid),
+/// none of those
 /// that change a table.
 pub(crate) fn shown_read_only(
     k: &crate::shell::HintKeys<'_>,
@@ -1090,6 +1063,7 @@ pub(crate) fn shown_read_only(
     if keys {
         hints.push(Hint::keys([k.ctrl(), "C"], "Copy"));
         hints.push(Hint::keys(["Tab"], "Next column"));
+        hints.extend(k.hint(crate::keys::Cmd::TableBookmark, "Bookmark"));
         hints.push(Hint::keys(["Esc"], "Leave grid"));
     }
     Shown { hints, counts, note: None }

@@ -2181,7 +2181,7 @@ pub(crate) fn window_panes(app: &mut Moonglow, ui: &mut Ui, tab: &crate::Tab) {
                     own => own,
                 };
                 let window = Brings { shares, ..brings };
-                let stack = Stack { kind, brings: &window };
+                let stack = Stack { kind, brings: &window, editor: Some(tab) };
                 let places = section_rects(app, whole, &right, stack);
                 let mut chosen = None;
                 for (i, (place, section)) in places.iter().copied().zip(&right).enumerate() {
@@ -4147,6 +4147,10 @@ impl<'a> HintKeys<'a> {
     }
 }
 
+/// The most characters of a plugin's Status Bar line shown, its name
+/// included (`ctx.ui:status`): the rest is in its tip.
+const PLUGIN_STATUS_SHOWN: usize = 60;
+
 /// What the Status Bar shows from the next frame on ([`shown`]), made
 /// once a frame after the editor area is drawn, from the state it left
 /// (the Escape a docked tab would take, none where the pointer is over a
@@ -4186,8 +4190,22 @@ pub(crate) fn update_shown(app: &mut Moonglow, ctx: &egui::Context) {
         escape = Some(w.clone());
     }
     let named = escape.as_ref().map(|t| (t.clone(), crate::tabs::name(app, t)));
-    let next =
+    let mut next =
         shown(app, ctx, named.as_ref().map(|(t, n)| (t, n.as_str())), hovered, window.as_ref());
+    // (The plugins' own lines, `ctx.ui:status`, after the editor's
+    // counts: they give way first where the bar is narrow.)
+    let statuses = app.plugins.statuses.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // (A count is shown whole or not at all: a long line is cut to
+    // `PLUGIN_STATUS_SHOWN` characters, whole in its tip.)
+    for (name, line) in statuses.into_values() {
+        let whole = format!("{name}: {line}");
+        let text = match whole.chars().count() > PLUGIN_STATUS_SHOWN {
+            true => format!("{}…", whole.chars().take(PLUGIN_STATUS_SHOWN - 1).collect::<String>()),
+            false => whole.clone(),
+        };
+        let tip = Some(format!("{whole}\nSet by the plugin {name}."));
+        next.counts.push(Count { text, tip, warn: false });
+    }
     if next.said() != app.bar_shown.said() {
         ctx.request_repaint();
     }
@@ -5303,7 +5321,8 @@ pub(crate) fn right_dock(app: &mut Moonglow, ui: &mut Ui) {
         let (mut pressed, mut chosen, mut folded) = (None, None, false);
         let mut index = 0;
         let brings = editor_brings(app);
-        let stack = Stack { kind: editor_kind(app), brings: &brings };
+        let editor = app.active_editor().cloned();
+        let stack = Stack { kind: editor_kind(app), brings: &brings, editor: editor.as_ref() };
         for (c, (rect, column)) in rects.iter().zip(&layout).enumerate() {
             let last_column = c + 1 == layout.len();
             let places = section_rects(app, *rect, column, stack);
@@ -5818,6 +5837,9 @@ pub(crate) const SECTION_LEAST: f32 = mg_uikit::stack::SECTION_LEAST;
 struct Stack<'a> {
     kind: Option<&'static str>,
     brings: &'a Brings,
+    /// The editor whose panels they are (a conversation's Conversation
+    /// panel's least height is its own).
+    editor: Option<&'a crate::Tab>,
 }
 
 /// The panels the area's arrangement puts in `section`'s place, shown or
@@ -5876,7 +5898,7 @@ fn section_rects(
         return vec![column];
     }
     let shares: Vec<f32> = sections.iter().map(|s| stack.share(app, s)).collect();
-    let leasts: Vec<f32> = sections.iter().map(|s| section_least(app, s)).collect();
+    let leasts: Vec<f32> = sections.iter().map(|s| section_least(app, s, stack.editor)).collect();
     let room = column.height() - (count - 1) as f32;
     let heights = tools_heights(app, room, sections, &shares, &leasts)
         .unwrap_or_else(|| section_heights_with(room, &shares, &leasts));
@@ -5945,7 +5967,12 @@ fn section_seams(
     // shown while nothing is selected.)
     let fixed =
         |i: usize| crate::tool_sections::is_tools(&sections[i + 1]) && shut(app, &sections[i]);
-    let Some(drag) = mg_uikit::stack::stack_seams(ui, rects, salt, fixed) else { return };
+    // (Each section's own least, as `section_rects` lays them out: a drag
+    // stops where the section is drawn, and the share kept is that.)
+    let leasts: Vec<f32> = sections.iter().map(|s| section_least(app, s, stack.editor)).collect();
+    let Some(drag) = mg_uikit::stack::stack_seams_least(ui, rects, &leasts, salt, fixed) else {
+        return;
+    };
     let (i, now) = (drag.index, drag.heights);
     // (The seam over a tool's section: its share of the column, kept for
     // the run, as the Properties sections' seams keep theirs.)
@@ -5981,9 +6008,15 @@ const FACTION_LEAST: f32 = 132.0;
 /// The Reaction panel's: its header, sentence, slider and scale (148).
 const REACTION_LEAST: f32 = 148.0;
 
-fn section_least(app: &Moonglow, section: &[Panel]) -> f32 {
+fn section_least(app: &Moonglow, section: &[Panel], editor: Option<&crate::Tab>) -> f32 {
     match section {
-        [Panel::Conversation] => crate::dialog_view::conversation_least(app),
+        [Panel::Conversation] => {
+            let key = match editor {
+                Some(crate::Tab::Dialog(key)) => Some(*key),
+                _ => None,
+            };
+            crate::dialog_view::conversation_least(app, key)
+        }
         // (The faction editor's Faction and Reaction, their rows whole: the
         // board's 132 and 148, M4's U22.)
         [Panel::Faction] => FACTION_LEAST,

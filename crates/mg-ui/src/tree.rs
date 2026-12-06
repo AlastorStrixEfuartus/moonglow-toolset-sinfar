@@ -75,9 +75,9 @@ pub(crate) struct AreaNames {
 }
 
 /// What the groups' lists were made for ([`Groups::shape`]): the
-/// workspace's revision, how many resources the module has, areas and
-/// blueprints by name, and how their rows say what they are.
-type Shape = (u64, usize, bool, Says);
+/// workspace's revision, how many resources the module has, areas by
+/// name and blueprints by name, and how their rows say what they are.
+type Shape = (u64, usize, (bool, bool), Says);
 
 /// What the Filter finds, kept from frame to frame: it was looked for
 /// again every frame (each resource's name lowered, every placed object of
@@ -772,7 +772,8 @@ pub(crate) fn previewable(kind: mg_area::ObjectKind) -> bool {
 }
 
 /// An area's placed objects under its row of the module tree, kind by
-/// kind as Aurora lists them. A click goes to the object in the area's
+/// kind as Aurora lists them, after the module's start location's row
+/// where the area holds it (`start`: [`StartRow`]). A click goes to the object in the area's
 /// view; a double click opens its Properties; a right click has both, and
 /// Adjust Location…, Find in Palette, Copy, Delete, Export as Blueprint… and the plugins' commands for its
 /// kind. Ctrl and Shift with a click choose several (`chosen`, marked),
@@ -799,6 +800,8 @@ pub(crate) fn contents_ui(
     // Whether the area is read-only here (another builder holds it): its
     // menu leaves out Adjust Location…, as the area view's does.
     read_only: bool,
+    // The Start Location row, where the module starts in this area.
+    start: Option<StartRow>,
 ) -> bool {
     let outliner = matches!(look, Look::Outliner { .. });
     let hide_empty = matches!(look, Look::Tree { hide_empty: true, .. });
@@ -820,6 +823,11 @@ pub(crate) fn contents_ui(
                 d.remove_temp::<bool>(egui::Id::unique(("tree-area-kinds-closed", area))).is_some()
             });
     let mut body = |ui: &mut Ui| {
+        // (Not under the Filter, which lists what it finds among the
+        // objects by name and tag.)
+        if let Some(start) = start.filter(|_| !filtered) {
+            start_row(ui, area, start, keys, outliner, read_only);
+        }
         for (at, KindContents { kind, rows, order, tagged_order }) in contents.iter().enumerate() {
             // (By their places in the area's list, in the order listed:
             // borrowed, not copied every frame for each kind.)
@@ -1110,6 +1118,84 @@ pub(crate) fn contents_ui(
     went
 }
 
+/// The Start Location row's name (the palette's type, the view's marker).
+pub(crate) const START_LOCATION: &str = "Start Location";
+
+/// The Outliner's Start Location row's accessible name, apart from the
+/// module tree's row beside it (as its kinds' and objects' are).
+pub(crate) const START_LOCATION_OUTLINED: &str = "Start Location, where players start";
+
+/// The module's start location's row, first among an area's contents
+/// ([`contents_ui`]) where the module starts in the area: a click selects
+/// it in the area's view, as a click on its marker there does; a double
+/// click (or Enter) goes to it; its menu has Go To and Adjust Location…
+/// (not in a read-only area, as the view's). The Outliner's has an eye,
+/// the area header's Show Start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StartRow {
+    /// Selected in the area's view ([`crate::area_view::AreaView::start_is_selected`]).
+    pub(crate) marked: bool,
+    /// Whether the area's view shows its marker (the Outliner's eye).
+    pub(crate) shown: bool,
+    /// Brought into sight this frame (selected in the view since).
+    pub(crate) reveal: bool,
+}
+
+/// Lays out the Start Location row ([`StartRow`]), what it was asked put
+/// in `keys` (`start_asked`, `start_eye`, `clicked`).
+fn start_row(
+    ui: &mut Ui,
+    area: ResRef,
+    start: StartRow,
+    keys: &mut ContentKeys,
+    outliner: bool,
+    read_only: bool,
+) {
+    let at = TreeAt::Start(area);
+    let marked = start.marked || keys.cursor == Some(at);
+    let mut row = mg_uikit::TreeRow::new(START_LOCATION).icon(crate::icons::START).selected(marked);
+    if outliner {
+        let (name, tip) = ("Show Start", crate::area_view::START_TIP);
+        row = row.label(START_LOCATION_OUTLINED).quiet(!start.shown).eye(start.shown, name, tip);
+    }
+    let shown = row.show_parts(ui);
+    let r = shown.response.on_hover_text(
+        "Where players start the module\nClick to select, double-click to go to it.",
+    );
+    if shown.eye.is_some_and(|e| e.clicked()) {
+        keys.start_eye = true;
+    } else if r.double_clicked() || r.triple_clicked() {
+        keys.start_asked = Some(Asked::Go);
+    } else if r.clicked()
+        && !ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift)
+    {
+        // (Not with Ctrl or Shift, which choose objects together: the
+        // start location is selected alone, and a click on its marker
+        // with them leaves the selection as it is.)
+        keys.start_asked = Some(Asked::Select);
+    }
+    if r.clicked() {
+        keys.clicked = Some(at);
+    }
+    if start.reveal {
+        reveal_into_view(ui, r.rect);
+    }
+    if keys.cursor == Some(at) && keys.moved {
+        bring_into_view(ui, r.rect);
+    }
+    mg_uikit::context_menu(&r, |ui| {
+        if ui.button("Go To").clicked() {
+            keys.start_asked = Some(Asked::Go);
+            ui.close();
+        }
+        if !read_only && ui.button("Adjust Location…").clicked() {
+            keys.start_asked = Some(Asked::Adjust);
+            ui.close();
+        }
+    });
+    keys.start_listed = true;
+}
+
 /// Whose rows [`contents_ui`] lays out, and how.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Look {
@@ -1119,7 +1205,8 @@ pub(crate) enum Look {
     /// name (a waypoint's tag), or with `tags` (Options › General) its
     /// name and its tag, `Name (tag)`; a click going to it.
     Tree { hide_empty: bool, tags: bool },
-    /// The Outliner's (`outliner.rs`), the area's alone: each kind with an
+    /// The Outliner's (`outliner.rs`), the area's alone (the Start
+    /// Location row's eye too, [`StartRow`]): each kind with an
     /// eye at its right (`shown`: what the area's view shows, by
     /// [`mg_area::ObjectKind::index`]), quiet where hidden; a kind with
     /// nothing placed a row with its count and eye, without an arrow; an
@@ -1178,6 +1265,13 @@ pub(crate) struct ContentKeys {
     pub(crate) listed: Vec<(mg_area::ObjectKind, bool, Order)>,
     /// The kind whose eye was clicked (the Outliner's).
     pub(crate) eye: Option<mg_area::ObjectKind>,
+    /// What the Start Location row asked ([`StartRow`]): Select, Go or
+    /// Adjust.
+    pub(crate) start_asked: Option<Asked>,
+    /// Whether the Start Location row's eye was clicked (the Outliner's).
+    pub(crate) start_eye: bool,
+    /// Whether the Start Location row was listed.
+    pub(crate) start_listed: bool,
 }
 
 /// The gap between rows (taken off a block of rows left out, which is
@@ -1511,6 +1605,8 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         well_handle(app, ui, foot, seen, (!filter.is_empty(), view));
     }
     crate::palette_view::keys_outline(ui, rows.inner_rect, crate::palette_view::Keys::Tree);
+    let pitch = mg_uikit::row_pitch(ui);
+    crate::list_keys::keep_page(ui.ctx(), page_id("module-tree"), rows.inner_rect.height(), pitch);
 }
 
 /// `add` in the Areas group's well ([`areas_well`]) where `well`, else as
@@ -1944,6 +2040,10 @@ fn follow_selection(app: &mut Moonglow) {
         let view = app.area_views.get(&area)?;
         Some((area, view.selection.clone()))
     });
+    // (The area whose start location is what is selected there.)
+    let start = app.palette.area.filter(|a| {
+        app.area_views.get(a).is_some_and(crate::area_view::AreaView::start_is_selected)
+    });
     // Several selected there: chosen in the tree too, each row marked
     // (as the selection changes: those chosen in the tree of an area not
     // shown stay).
@@ -1963,14 +2063,30 @@ fn follow_selection(app: &mut Moonglow) {
         app.tree_object_pending = selected.is_some() && !outliner;
         // The keys' cursor on an object's row (a row clicked) goes to the
         // one selected now: one row marked, the one selected last, however
-        // it was selected (it stayed marked too, a builder's report).
-        if matches!(app.tree_cursor, Some(TreeAt::Object(..))) {
-            app.tree_cursor = selected.map(|(area, kind, index)| TreeAt::Object(area, kind, index));
+        // it was selected (it stayed marked too, a builder's report). (At
+        // the Start Location row too, when an object is selected; at an
+        // object's, to the Start Location row where the start location is
+        // what is selected now.)
+        let at_start = matches!(app.tree_cursor, Some(TreeAt::Start(_)));
+        if matches!(app.tree_cursor, Some(TreeAt::Object(..))) || at_start && selected.is_some() {
+            let object = selected.map(|(area, kind, index)| TreeAt::Object(area, kind, index));
+            app.tree_cursor = object.or(start.map(TreeAt::Start));
         }
         if let Some((area, ..)) =
             selected.filter(|_| !app.settings.tree_keeps_areas_closed && !outliner)
         {
             app.tree_reveal = Some((ResKey::new(area, ResType::ARE), true));
+        }
+    }
+    // The start location selected there (with no object selected since
+    // it was): the keys' cursor at an object's row goes to the Start
+    // Location row, as to an object selected.
+    if start != app.tree_seen_start {
+        app.tree_seen_start = start;
+        if let Some(area) = start
+            && matches!(app.tree_cursor, Some(TreeAt::Object(..) | TreeAt::Start(_)))
+        {
+            app.tree_cursor = Some(TreeAt::Start(area));
         }
     }
 }
@@ -2065,40 +2181,63 @@ pub(crate) fn follow_front_tab(app: &mut Moonglow) {
         fronts.iter().find(|t| !was.contains(t)).cloned()
     };
     app.tree_front = (focused, fronts, open);
+    // A tab closed: the mark goes with the last tab of what it marks
+    // (an area's stayed marked after its tab closed, and a row chosen
+    // then made two: GitHub issue 57).
+    if open < were_open
+        && let Some(marked) = app.tree_marked
+    {
+        let held = app.dock.iter_all_tabs().any(|(_, t)| match t {
+            Tab::ModuleProperties => marked == module_row(),
+            t => t.tree_keys().contains(&marked),
+        });
+        if !held {
+            app.tree_marked = None;
+        }
+    }
     if let Some(tab) = chosen {
         reveal_tab(app, &tab);
     }
 }
 
 /// A row of the module tree the arrow keys can be at: a group's, a
-/// resource's, and under an area opened out a kind of object's and a
-/// placed object's (by its place in the kind's list).
+/// resource's, and under an area opened out the module's start
+/// location's (in the area it is in), a kind of object's and a placed
+/// object's (by its place in the kind's list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeAt {
     Group(&'static str),
     Resource(ResKey),
+    /// The Start Location row, of the area the module starts in.
+    Start(ResRef),
     Kind(ResRef, mg_area::ObjectKind),
     Object(ResRef, mg_area::ObjectKind, usize),
 }
 
-/// The areas opened out, for the keys: each one's kinds as listed, whether
-/// a kind is open, and its objects as listed.
-type Outs = HashMap<ResRef, Vec<(mg_area::ObjectKind, bool, Order)>>;
+/// The areas opened out, for the keys: whether each lists the Start
+/// Location row, its kinds as listed, whether a kind is open, and its
+/// objects as listed.
+type Outs = HashMap<ResRef, (bool, Vec<(mg_area::ObjectKind, bool, Order)>)>;
 
 /// A row the keys go through ([`key_rows`]): where it is, how deep, and,
 /// if it opens, whether it is open.
 pub(crate) type KeyRow = (TreeAt, usize, Option<bool>);
 
-/// What an area holds as listed ([`contents_ui`]: each kind listed,
-/// whether it is open, its objects in order), as rows for the keys, the
-/// kinds `depth` deep and their objects one deeper: under the module
-/// tree's area row, or the Outliner's own.
+/// What an area holds as listed ([`contents_ui`]: the Start Location
+/// row where `start`, each kind listed, whether it is open, its objects
+/// in order), as rows for the keys, the start location and the kinds
+/// `depth` deep and the objects one deeper: under the module tree's area
+/// row, or the Outliner's own.
 pub(crate) fn area_key_rows(
     rows: &mut Vec<KeyRow>,
     area: ResRef,
+    start: bool,
     listed: &[(mg_area::ObjectKind, bool, Order)],
     depth: usize,
 ) {
+    if start {
+        rows.push((TreeAt::Start(area), depth, None));
+    }
     for (kind, kind_open, objects) in listed {
         rows.push((TreeAt::Kind(area, *kind), depth, Some(*kind_open)));
         let inside = objects.iter().filter(|_| *kind_open);
@@ -2116,7 +2255,8 @@ fn key_rows(shown: &Shown<'_>, outs: &Outs) -> Vec<KeyRow> {
             let out = outs.get(&k.resref).filter(|_| k.restype == ResType::ARE);
             let opens = (k.restype == ResType::ARE).then_some(out.is_some());
             rows.push((TreeAt::Resource(*k), 1, opens));
-            area_key_rows(&mut rows, k.resref, out.map_or(&[], |o| o.as_slice()), 2);
+            let (start, listed) = out.map_or((false, &[][..]), |o| (o.0, o.1.as_slice()));
+            area_key_rows(&mut rows, k.resref, start, listed, 2);
         }
     }
     rows
@@ -2133,6 +2273,8 @@ pub(crate) enum Step {
     Open(ResKey),
     /// Go to a placed object in its area's view.
     Go(ResRef, mg_area::ObjectKind, usize),
+    /// Go to the start location in its area's view.
+    GoStart(ResRef),
     None,
 }
 
@@ -2198,6 +2340,7 @@ pub(crate) fn row_text(
     match at {
         TreeAt::Group(name) => name.to_string(),
         TreeAt::Resource(k) => named(&k).unwrap_or_else(|| k.resref.to_string()),
+        TreeAt::Start(_) => START_LOCATION.to_string(),
         TreeAt::Kind(_, kind) => kind.label().to_string(),
         TreeAt::Object(area, kind, index) => {
             let row = (contents.get(&area).into_iter())
@@ -2231,6 +2374,7 @@ const NO_NAME: &str = "(no name)";
 /// its tag), `(no name)` where it has none.
 pub(crate) fn outliner_text(at: TreeAt, contents: &AreaContents) -> String {
     match at {
+        TreeAt::Start(_) => START_LOCATION.to_string(),
         TreeAt::Kind(_, kind) => kind.label().to_string(),
         TreeAt::Object(_, kind, index) => {
             let row = contents.iter().find(|c| c.kind == kind).and_then(|c| c.rows.get(index));
@@ -2244,13 +2388,19 @@ pub(crate) fn outliner_text(at: TreeAt, contents: &AreaContents) -> String {
     }
 }
 
-fn step(shown: &Shown<'_>, outs: &Outs, at: Option<TreeAt>, key: egui::Key) -> Step {
-    step_in(&key_rows(shown, outs), at, key)
+fn step(shown: &Shown<'_>, outs: &Outs, at: Option<TreeAt>, key: egui::Key, page: usize) -> Step {
+    step_in(&key_rows(shown, outs), at, key, page)
+}
+
+/// Where a tree `name` keeps its page as last drawn (`list_keys::keep_page`).
+pub(crate) fn page_id(name: &str) -> egui::Id {
+    egui::Id::unique(("tree-page", name))
 }
 
 /// [`step`] among `rows` ([`KeyRow`]s, in order): the module tree's or the
-/// Outliner's.
-pub(crate) fn step_in(rows: &[KeyRow], at: Option<TreeAt>, key: egui::Key) -> Step {
+/// Outliner's. Page Up and Page Down go `page` rows (the rows in sight
+/// less one, as every list's: `list_keys::page_rows`).
+pub(crate) fn step_in(rows: &[KeyRow], at: Option<TreeAt>, key: egui::Key, page: usize) -> Step {
     use egui::Key;
     let Some(first) = rows.first().map(|r| r.0) else { return Step::None };
     let last = rows[rows.len() - 1].0;
@@ -2263,9 +2413,10 @@ pub(crate) fn step_in(rows: &[KeyRow], at: Option<TreeAt>, key: egui::Key) -> St
     match (key, index.map(|i| (i, rows[i]))) {
         (Key::ArrowDown, _) => by(1),
         (Key::ArrowUp, _) => by(-1),
-        (Key::PageDown, _) => by(10),
-        (Key::PageUp, _) => by(-10),
+        (Key::PageDown, _) => by(page.max(1) as isize),
+        (Key::PageUp, _) => by(-(page.max(1) as isize)),
         (Key::Home, _) => Step::To(first),
+        // (End with no row yet: the last, as in every list.)
         (Key::End, _) => Step::To(last),
         // Right opens a row that opens, then goes to the first row in it;
         // Left closes one that is open, else goes to the row it is in.
@@ -2279,6 +2430,7 @@ pub(crate) fn step_in(rows: &[KeyRow], at: Option<TreeAt>, key: egui::Key) -> St
         }
         (Key::Enter, Some((_, (TreeAt::Resource(k), ..)))) => Step::Open(k),
         (Key::Enter, Some((_, (TreeAt::Object(area, kind, i), ..)))) => Step::Go(area, kind, i),
+        (Key::Enter, Some((_, (TreeAt::Start(area), ..)))) => Step::GoStart(area),
         (Key::Enter, Some((_, (at, _, Some(open))))) => Step::Fold(at, !open),
         _ => Step::None,
     }
@@ -2354,6 +2506,10 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     let mut plugin_several: Option<usize> = None;
     // (A group's: the command, and the group's resources.)
     let mut plugin_group: Option<(usize, Vec<ResKey>)> = None;
+    // The area the module starts in (its Start Location row), and what
+    // that row asked.
+    let start_area = crate::area_view::start_area(app);
+    let mut start_asked = None;
     let Some(ws) = &app.ws else { return };
     let revision = ws.revision();
     // Areas opened out whose contents are to be read (after the tree is
@@ -2363,6 +2519,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     // The object selected is still to be gone to, next frame.
     let mut object_waits = false;
     let by_name = app.settings.area_names;
+    let blueprints_by_name = app.settings.blueprints_by_name();
     let tags = app.settings.tree_tags;
     let says =
         Says { resrefs: app.settings.name_resrefs, tags, extensions: app.settings.tree_extensions };
@@ -2391,7 +2548,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     // What the groups list: made when the module or the options that
     // shape the lists change (a module can hold thousands of a kind, and
     // every group was gathered, named and sorted each frame, open or not).
-    let shape = (revision, ws.module.len(), by_name, says);
+    let shape = (revision, ws.module.len(), (by_name, blueprints_by_name), says);
     if app.area_names.groups.as_ref().is_none_or(|g| g.shape != shape) {
         let game = app.game.as_deref();
         let mut lists = Vec::with_capacity(GROUPS.len());
@@ -2402,7 +2559,9 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             // Areas and blueprints by name (Options › General): named, and
             // in the names' order (one without a name by its ResRef).
             let blueprints = types.iter().all(|t| mg_area::ObjectKind::from_restype(*t).is_some());
-            let named = types == &[ResType::ARE] || blueprints;
+            // (Areas by Options › General's List areas by name, blueprints
+            // by its List blueprints by name: issue 61.)
+            let named = (types == &[ResType::ARE] && by_name) || (blueprints && blueprints_by_name);
             // (A ResRef two of the group's files share: theirs said with
             // their extensions, whatever is shown.)
             let mut refs: HashMap<ResRef, usize> = HashMap::new();
@@ -2414,9 +2573,9 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             // (What the rows are made from: their words are made when first
             // wanted, [`Rows`].)
             let mut read: HashMap<ResKey, (Option<String>, Option<String>)> = HashMap::new();
-            if (by_name && named) || (tags && blueprints) {
+            if named || (tags && blueprints) {
                 for k in &keys {
-                    let name = (by_name && named).then(|| {
+                    let name = named.then(|| {
                         if k.restype == ResType::ARE {
                             app.area_names.name(ws, game, k.resref)
                         } else {
@@ -2434,7 +2593,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                     }
                 }
             }
-            if by_name && named {
+            if named {
                 // (By the name drawn: tags and extensions leave the order.
                 // A space it begins with is kept, as Aurora sorts: builders
                 // put one there to have an area listed first, #54.)
@@ -2493,7 +2652,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     let gone = match app.tree_cursor {
         Some(TreeAt::Resource(k)) => Some(k),
         // (In an area gone: as the area's row.)
-        Some(TreeAt::Kind(area, _) | TreeAt::Object(area, ..)) => {
+        Some(TreeAt::Start(area) | TreeAt::Kind(area, _) | TreeAt::Object(area, ..)) => {
             Some(ResKey::new(area, ResType::ARE))
         }
         _ => None,
@@ -2886,9 +3045,15 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                                     picked: None,
                                     together: false,
                                     listed: Vec::new(),
-                                    eye: None,
+                                    ..Default::default()
                                 };
                                 let found = found_of(k.resref);
+                                let start = (start_area == Some(k.resref)).then(|| StartRow {
+                                    marked: (app.area_views.get(&k.resref))
+                                        .is_some_and(|v| v.start_is_selected()),
+                                    shown: true,
+                                    reveal: false,
+                                });
                                 let went = contents_ui(
                                     ui,
                                     k.resref,
@@ -2901,7 +3066,11 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                                     &menu_commands,
                                     Look::Tree { hide_empty, tags },
                                     read_only,
+                                    start,
                                 );
+                                if let Some(asked) = keys.start_asked {
+                                    start_asked = Some((k.resref, asked));
+                                }
                                 picked = keys.picked.or(picked);
                                 together |= keys.together;
                                 if went {
@@ -2914,11 +3083,11 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
                                 }
                                 clicked = keys.clicked.or(clicked);
                                 pointed_object = keys.hovered.or(pointed_object);
-                                outs.insert(k.resref, keys.listed);
+                                outs.insert(k.resref, (keys.start_listed, keys.listed));
                             }
                             None => {
                                 read.push(k.resref);
-                                outs.insert(k.resref, Vec::new());
+                                outs.insert(k.resref, (false, Vec::new()));
                             }
                         }
                     }
@@ -3320,7 +3489,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     }
     // A click in the tree gives it the arrow keys (as the palette's),
     // wherever the pointer goes after until it is in an area's view: Up
-    // and Down go from row to row (Page Up and Down by ten, Home and End
+    // and Down go from row to row (Page Up and Down by a page, Home and End
     // to the ends), Right opens a group and goes into it, Left goes back
     // to the group and closes it, Enter opens the row's resource, Escape
     // hands the keys back.
@@ -3393,7 +3562,8 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             }
             _ => {}
         }
-        match pressed.map_or(Step::None, |key| step(&shown, &outs, app.tree_cursor, key)) {
+        let page = crate::list_keys::kept_page(ui.ctx(), page_id("module-tree"), 10);
+        match pressed.map_or(Step::None, |key| step(&shown, &outs, app.tree_cursor, key, page)) {
             Step::To(at) => {
                 app.tree_cursor = Some(at);
                 app.tree_cursor_moved = true;
@@ -3405,8 +3575,13 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             }
             Step::Open(k) => open = Some(k),
             Step::Go(area, kind, index) => go = Some((area, kind, index, Asked::Go)),
+            Step::GoStart(area) => start_asked = Some((area, Asked::Go)),
             Step::None => {}
         }
+    }
+    // The Start Location row clicked, or asked of by its menu or the keys.
+    if let Some((area, asked)) = start_asked {
+        act_on_start(app, area, asked, true);
     }
     if let Some(k) = open {
         app.actions.push(Action::OpenResource(k));
@@ -3543,6 +3718,14 @@ pub(crate) fn typed_row<T: Copy>(
         ui.data_mut(|d| d.insert_temp(typed_id, (typed, typed_at)));
     }
     to
+}
+
+/// Whether letters are being typed into the list or tree `typed_id`
+/// ([`typed_row`]'s): some were, the last within the type-ahead's pause.
+pub(crate) fn typing_ahead(ui: &Ui, typed_id: egui::Id) -> bool {
+    let now = ui.input(|i| i.time);
+    let kept = ui.data(|d| d.get_temp::<(String, f64)>(typed_id));
+    kept.is_some_and(|(t, at)| !t.is_empty() && now - at <= crate::dialog_view::TYPE_AHEAD)
 }
 
 /// What was asked of a placed object's row (`go`: its area, kind, place in
@@ -3717,6 +3900,43 @@ pub(crate) fn act_on_object(
                 app.actions.push(Action::Apply(mg_edit::Command::new("Delete", edits)));
             }
         }
+    }
+}
+
+/// What the Start Location row of `area` asked ([`StartRow`]): Select
+/// (the start location selected in the area's view, as a click on its
+/// marker there; from the module tree, the area's tab opened), Go (and
+/// the view brought to it, as Go to Start Location) or Adjust (and
+/// Adjust Location opened for it). Its marker shown where it is hidden,
+/// as an object's kind is.
+pub(crate) fn act_on_start(app: &mut Moonglow, area: ResRef, asked: Asked, in_tree: bool) {
+    if !crate::area_view::start_marker_shown(app, area) {
+        crate::area_view::show_start_marker(app, area, true);
+    }
+    let adjust = asked == Asked::Adjust;
+    // (An object asked for before, its tab not yet open: not selected over
+    // it.)
+    app.area_select.take_if(|s| s.0 == area);
+    app.area_focus.take_if(|f| f.0 == area);
+    app.area_adjust.take_if(|a| *a == area);
+    match app.area_views.get_mut(&area) {
+        Some(view) => {
+            view.tile_mode = false;
+            view.tile_selection.clear();
+            view.selection.clear();
+            view.start_selected = true;
+            if adjust && let Some(at) = crate::area_view::start_location(app, area) {
+                app.adjust = Some(crate::area_tools::adjust_start(area, at));
+            }
+        }
+        // (Selected as its view opens, and Adjust Location opened then.)
+        None => app.start_pick = Some((area, adjust)),
+    }
+    if asked == Asked::Go {
+        app.start_focus = Some(area);
+    }
+    if asked != Asked::Select || in_tree {
+        app.actions.push(Action::OpenTab(Tab::Area(area)));
     }
 }
 
@@ -3923,26 +4143,36 @@ mod tests {
         let at = |r| Some(TreeAt::Resource(r));
         let outs = Outs::new();
         // Down and up, row by row, past a closed group's resources.
-        assert_eq!(step(&shown, &outs, Some(areas), Key::ArrowDown), Step::To(TreeAt::Resource(a)));
         assert_eq!(
-            step(&shown, &outs, at(b), Key::ArrowDown),
-            Step::To(TreeAt::Group("Conversations"))
-        );
-        assert_eq!(step(&shown, &outs, Some(scripts), Key::ArrowDown), Step::To(scripts));
-        assert_eq!(step(&shown, &outs, Some(areas), Key::ArrowUp), Step::To(areas));
-        assert_eq!(step(&shown, &outs, at(a), Key::End), Step::To(scripts));
-        assert_eq!(step(&shown, &outs, at(b), Key::Home), Step::To(areas));
-        assert_eq!(step(&shown, &outs, Some(areas), Key::PageDown), Step::To(scripts));
-        // Right opens a group, then goes into it; Left the other way.
-        assert_eq!(step(&shown, &outs, Some(scripts), Key::ArrowRight), Step::Fold(scripts, true));
-        assert_eq!(
-            step(&shown, &outs, Some(areas), Key::ArrowRight),
+            step(&shown, &outs, Some(areas), Key::ArrowDown, 10),
             Step::To(TreeAt::Resource(a))
         );
-        assert_eq!(step(&shown, &outs, at(b), Key::ArrowLeft), Step::To(areas));
-        assert_eq!(step(&shown, &outs, Some(areas), Key::ArrowLeft), Step::Fold(areas, false));
+        assert_eq!(
+            step(&shown, &outs, at(b), Key::ArrowDown, 10),
+            Step::To(TreeAt::Group("Conversations"))
+        );
+        assert_eq!(step(&shown, &outs, Some(scripts), Key::ArrowDown, 10), Step::To(scripts));
+        assert_eq!(step(&shown, &outs, Some(areas), Key::ArrowUp, 10), Step::To(areas));
+        assert_eq!(step(&shown, &outs, at(a), Key::End, 10), Step::To(scripts));
+        assert_eq!(step(&shown, &outs, at(b), Key::Home, 10), Step::To(areas));
+        assert_eq!(step(&shown, &outs, Some(areas), Key::PageDown, 10), Step::To(scripts));
+        // (A page of one row: as Down; the page is the rows in sight.)
+        let one = step(&shown, &outs, Some(areas), Key::PageDown, 1);
+        assert_eq!(one, Step::To(TreeAt::Resource(a)));
+        assert_eq!(step(&shown, &outs, None, Key::End, 10), Step::To(scripts), "End: the last");
+        // Right opens a group, then goes into it; Left the other way.
+        assert_eq!(
+            step(&shown, &outs, Some(scripts), Key::ArrowRight, 10),
+            Step::Fold(scripts, true)
+        );
+        assert_eq!(
+            step(&shown, &outs, Some(areas), Key::ArrowRight, 10),
+            Step::To(TreeAt::Resource(a))
+        );
+        assert_eq!(step(&shown, &outs, at(b), Key::ArrowLeft, 10), Step::To(areas));
+        assert_eq!(step(&shown, &outs, Some(areas), Key::ArrowLeft, 10), Step::Fold(areas, false));
         // Enter opens a resource, and opens or closes a group.
-        assert_eq!(step(&shown, &outs, at(a), Key::Enter), Step::Open(a));
+        assert_eq!(step(&shown, &outs, at(a), Key::Enter, 10), Step::Open(a));
         // A letter: the next row that begins with it, round the end.
         let contents = HashMap::new();
         let by = |named: &dyn Fn(&ResKey) -> Option<String>, at, typed: &str| {
@@ -3968,10 +4198,10 @@ mod tests {
         assert_eq!(by(&names, Some(areas), "shop thing, arb"), at(b));
         assert_eq!(by(&names, at(a), "shop"), at(a));
         assert_eq!(by(&names, at(a), "ss"), at(b), "the same letter: the next");
-        assert_eq!(step(&shown, &outs, Some(scripts), Key::Enter), Step::Fold(scripts, true));
+        assert_eq!(step(&shown, &outs, Some(scripts), Key::Enter, 10), Step::Fold(scripts, true));
         // A row that is gone (its group closed, a filter typed): the first.
-        assert_eq!(step(&shown, &outs, at(c), Key::ArrowDown), Step::To(areas));
-        assert_eq!(step(&Vec::new(), &outs, None, Key::ArrowDown), Step::None);
+        assert_eq!(step(&shown, &outs, at(c), Key::ArrowDown, 10), Step::To(areas));
+        assert_eq!(step(&Vec::new(), &outs, None, Key::ArrowDown, 10), Step::None);
     }
 
     /// Right opens an area out and goes into it, to a kind and to its
@@ -3988,48 +4218,59 @@ mod tests {
         let object = |i| TreeAt::Object(a.resref, Creature, i);
         // Closed: Right opens it out; Left goes to its group.
         let mut outs = Outs::new();
-        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowRight), Step::Fold(area, true));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowRight, 10), Step::Fold(area, true));
         assert_eq!(
-            step(&shown, &outs, Some(area), Key::ArrowLeft),
+            step(&shown, &outs, Some(area), Key::ArrowLeft, 10),
             Step::To(TreeAt::Group("Areas"))
         );
-        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowDown), Step::To(next));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowDown, 10), Step::To(next));
         // Opened out, its kinds closed.
         outs.insert(
             a.resref,
-            vec![(Creature, false, Arc::from([0, 2])), (Door, false, Arc::from([0]))],
+            (false, vec![(Creature, false, Arc::from([0, 2])), (Door, false, Arc::from([0]))]),
         );
-        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowRight), Step::To(creatures));
-        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowDown), Step::To(creatures));
-        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowDown), Step::To(doors));
-        assert_eq!(step(&shown, &outs, Some(doors), Key::ArrowDown), Step::To(next));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowRight, 10), Step::To(creatures));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowDown, 10), Step::To(creatures));
+        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowDown, 10), Step::To(doors));
+        assert_eq!(step(&shown, &outs, Some(doors), Key::ArrowDown, 10), Step::To(next));
         assert_eq!(
-            step(&shown, &outs, Some(creatures), Key::ArrowRight),
+            step(&shown, &outs, Some(creatures), Key::ArrowRight, 10),
             Step::Fold(creatures, true)
         );
-        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowLeft), Step::To(area));
-        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowLeft), Step::Fold(area, false));
+        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowLeft, 10), Step::To(area));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowLeft, 10), Step::Fold(area, false));
         // A kind open: into its objects (those listed), and back.
         outs.insert(
             a.resref,
-            vec![(Creature, true, Arc::from([0, 2])), (Door, false, Arc::from([0]))],
+            (false, vec![(Creature, true, Arc::from([0, 2])), (Door, false, Arc::from([0]))]),
         );
-        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowRight), Step::To(object(0)));
-        assert_eq!(step(&shown, &outs, Some(object(0)), Key::ArrowDown), Step::To(object(2)));
-        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowDown), Step::To(doors));
-        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowRight), Step::None);
-        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowLeft), Step::To(creatures));
+        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowRight, 10), Step::To(object(0)));
+        assert_eq!(step(&shown, &outs, Some(object(0)), Key::ArrowDown, 10), Step::To(object(2)));
+        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowDown, 10), Step::To(doors));
+        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowRight, 10), Step::None);
+        assert_eq!(step(&shown, &outs, Some(object(2)), Key::ArrowLeft, 10), Step::To(creatures));
         assert_eq!(
-            step(&shown, &outs, Some(creatures), Key::ArrowLeft),
+            step(&shown, &outs, Some(creatures), Key::ArrowLeft, 10),
             Step::Fold(creatures, false)
         );
         // Enter goes to an object in its area, and opens or closes a kind.
         assert_eq!(
-            step(&shown, &outs, Some(object(2)), Key::Enter),
+            step(&shown, &outs, Some(object(2)), Key::Enter, 10),
             Step::Go(a.resref, Creature, 2)
         );
-        assert_eq!(step(&shown, &outs, Some(doors), Key::Enter), Step::Fold(doors, true));
-        assert_eq!(step(&shown, &outs, Some(area), Key::Enter), Step::Open(a));
+        assert_eq!(step(&shown, &outs, Some(doors), Key::Enter, 10), Step::Fold(doors, true));
+        assert_eq!(step(&shown, &outs, Some(area), Key::Enter, 10), Step::Open(a));
+        // The area the module starts in: its Start Location row first, a
+        // row the keys go through as a kind's, Enter going to it.
+        let start = TreeAt::Start(a.resref);
+        outs.get_mut(&a.resref).unwrap().0 = true;
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowRight, 10), Step::To(start));
+        assert_eq!(step(&shown, &outs, Some(area), Key::ArrowDown, 10), Step::To(start));
+        assert_eq!(step(&shown, &outs, Some(start), Key::ArrowDown, 10), Step::To(creatures));
+        assert_eq!(step(&shown, &outs, Some(creatures), Key::ArrowUp, 10), Step::To(start));
+        assert_eq!(step(&shown, &outs, Some(start), Key::ArrowRight, 10), Step::None);
+        assert_eq!(step(&shown, &outs, Some(start), Key::ArrowLeft, 10), Step::To(area));
+        assert_eq!(step(&shown, &outs, Some(start), Key::Enter, 10), Step::GoStart(a.resref));
     }
 
     /// An area opened out and the placed objects of a kind open, for the
@@ -4045,11 +4286,14 @@ mod tests {
         let mut outs = Outs::new();
         outs.insert(
             a.resref,
-            vec![
-                (Creature, true, Arc::from([1, 0])),
-                (Door, false, Arc::from([0])),
-                (Waypoint, true, Arc::from([0])),
-            ],
+            (
+                false,
+                vec![
+                    (Creature, true, Arc::from([1, 0])),
+                    (Door, false, Arc::from([0])),
+                    (Waypoint, true, Arc::from([0])),
+                ],
+            ),
         );
         let row = |text: &str| ObjectRow {
             text: text.to_string(),
@@ -4146,7 +4390,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut kept = AreaNames::default();
-        let mut shape = (1, 3, true, Says::default());
+        let mut shape = (1, 3, (true, true), Says::default());
         let typed = ["gate", "GOBLIN", "gate wp", "b", "bandit", "nothing", "gate open", "a"];
         for typed in typed {
             let filter = Needle::new(typed);

@@ -326,6 +326,53 @@ fn the_module_tree_by_the_keyboard() {
 
 /// Expand All and Collapse All open and close every group of the module
 /// tree at once.
+/// Page Down and Page Up move the module tree's cursor by the rows in
+/// sight less one, as every list's do (review 5.16 WG1).
+#[test]
+fn the_module_tree_s_page_keys_move_a_page() {
+    use mg_ui::TreeAt;
+    let dir = mg_testkit::scratch_dir("ui-tree-page");
+    let path = sample_module(&dir);
+    let mut m = Module::open(&path).unwrap();
+    for i in 0..120 {
+        let key = ResKey::parse(&format!("s{i:03}"), ResType::NSS).unwrap();
+        m.set(key, b"void main() { }\n".to_vec());
+    }
+    m.save().unwrap();
+    let mut app = app_with(Vec::new());
+    app.settings.no_last_area = true;
+    app.open_module(&path);
+    let mut h = harness(app, 1200.0, 800.0);
+    unfold_left_dock(&mut h);
+    h.run();
+    let key = |h: &mut Harness<'_, Moonglow>, key: egui::Key| {
+        h.key_press(key);
+        h.run();
+        h.run();
+    };
+    let at = |h: &Harness<'_, Moonglow>| h.state().tree_cursor;
+    h.get_by_label("start").click();
+    h.run();
+    key(&mut h, egui::Key::S);
+    assert_eq!(at(&h), Some(TreeAt::Group("Scripts")));
+    for _ in 0..2 {
+        if matches!(at(&h), Some(TreeAt::Group(_))) {
+            key(&mut h, egui::Key::ArrowRight);
+        }
+    }
+    let hello = ResKey::parse("hello", ResType::NSS).unwrap();
+    assert_eq!(at(&h), Some(TreeAt::Resource(hello)), "the first script");
+    key(&mut h, egui::Key::PageDown);
+    let script = match at(&h) {
+        Some(TreeAt::Resource(k)) => k.resref.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let n: usize = script[1..].parse().unwrap();
+    assert!(n >= 5, "a page down: {script}");
+    key(&mut h, egui::Key::PageUp);
+    assert_eq!(at(&h), Some(TreeAt::Resource(hello)), "and a page back up");
+}
+
 #[test]
 fn the_module_tree_s_groups_open_and_close_together() {
     let Some((mut h, area)) = area_ui_harness("fold-tree") else { return };
@@ -481,6 +528,16 @@ fn deleting_says_what_names_it_and_takes_those_chosen_together() {
     h.get_by_label("Delete the area yard and everything placed in it?");
     h.get_by_label("1 place in the module names it, left as they are:");
     h.get_by_label("  start › door TO_YARD › LinkedTo");
+    h.get_by_label("Edit › Undo brings back what is deleted.");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    // One area and one script among several: each said by its name.
+    h.state_mut().actions.push(mg_ui::Action::DeleteChosenDialog(vec![yard_are, hello]));
+    h.run_steps(3);
+    h.get_by_label(
+        "Delete these 2 resources (the area yard with everything placed in it, hello.nss with \
+         its compiled script)?",
+    );
     h.get_by_label("Cancel").click();
     h.run_steps(2);
     // Several chosen: the start area stays; what names the script from
@@ -613,7 +670,7 @@ fn the_module_tree_lists_what_is_placed_in_an_area() {
     assert_eq!(h.query_all_by_label("NW_WAYPOINT001").count(), 1);
 }
 
-/// Options › General › Show areas by name: the tree lists areas by their
+/// Options › General › List areas by name: the tree lists areas by their
 /// names (an unnamed one by its ResRef), in the names' order; the filter
 /// finds a name or a ResRef, and a renamed area shows its new name at once.
 #[test]
@@ -781,7 +838,7 @@ fn the_module_tree_shows_placed_objects_tags_when_asked() {
     assert!(row.right() <= dock.right() + 1.0, "the row past the dock: {row:?} {dock:?}");
 }
 
-/// List areas and blueprints by name: a blueprint is listed by its name
+/// List blueprints by name (here through List areas by name, which it follows when unset): a blueprint is listed by its name
 /// (a creature by its first and last names), with its ResRef in
 /// parentheses when asked for; one without a name keeps its ResRef.
 #[test]
@@ -841,6 +898,42 @@ fn blueprints_are_listed_by_name_when_asked() {
     (h.state_mut().settings.area_names, h.state_mut().settings.name_resrefs) = (false, false);
     h.run();
     h.get_by_label("creature007.utc (GUARD_HENT)");
+}
+
+/// The two options alone (GitHub issue 61): List areas by name names the
+/// areas and leaves the blueprints by ResRef; List blueprints by name the
+/// reverse.
+#[test]
+fn areas_and_blueprints_are_listed_by_name_each_alone() {
+    let dir = mg_testkit::scratch_dir("ui-names-alone");
+    let path = creatures_module(&dir);
+    let mut m = mg_module::Module::open(&path).unwrap();
+    let mut are = Gff::new(*b"ARE ");
+    let name = LocString::from_text(Language::ENGLISH, Gender::Male, "The Docks");
+    are.root.set("Name", mg_gff::Value::LocString(name));
+    m.set(ResKey::parse("area467", ResType::ARE).unwrap(), are.to_bytes().unwrap());
+    m.save().unwrap();
+    let mut app = app_with(Vec::new());
+    app.open_module(&path);
+    let mut h = window_harness(app);
+    // (The builder unfolds the Left Dock, folded at this width: M3 T14.)
+    unfold_left_dock(&mut h);
+    h.run();
+    // Open the groups (the filter opens every group with a match).
+    filter_anew(&mut h, "e");
+    let rows = |h: &Harness<'_, Moonglow>, label: &str| {
+        h.get_by_label("Module Tree Rows").query_by_label(label).is_some()
+    };
+    (h.state_mut().settings.area_names, h.state_mut().settings.blueprint_names) =
+        (true, Some(false));
+    h.run();
+    assert!(rows(&h, "The Docks") && !rows(&h, "area467"), "areas by name");
+    assert!(rows(&h, "creature007.utc") && !rows(&h, "Hent Fynolds"), "blueprints by ResRef");
+    (h.state_mut().settings.area_names, h.state_mut().settings.blueprint_names) =
+        (false, Some(true));
+    h.run();
+    assert!(rows(&h, "area467") && !rows(&h, "The Docks"), "areas by ResRef");
+    assert!(rows(&h, "Hent Fynolds") && !rows(&h, "creature007.utc"), "blueprints by name");
 }
 
 /// The tree's sample module with three creatures (M5's W1): `creature007`
@@ -1297,6 +1390,86 @@ fn every_kind_of_tab_chosen_moves_the_module_tree() {
     assert!(h.state().tree_reveal.is_none());
     area_tab(&mut h);
     assert_eq!(marked(&h), Some(area_key), "the area in front marked");
+}
+
+/// GitHub issue 57: an area's row stayed marked after its tab closed, and
+/// a row chosen after it made two marked. The mark goes with the last
+/// open tab of what it marks; another tab closed, it stays.
+#[test]
+fn the_tree_mark_goes_with_the_tab_closed() {
+    let scripts = |m: &mut mg_module::Module, _: &mg_rules::GameData, _: ResRef| {
+        for n in 0..3 {
+            let key = ResKey::parse(&format!("script_{n:02}"), ResType::NSS).unwrap();
+            m.set(key, b"void main()\n{\n}\n".to_vec());
+        }
+    };
+    // (Both ways editors open: dock leaves count alike, Interface's ask.)
+    for mode in MODES {
+        let Some((mut app, area)) =
+            area_ui_app(&mode.dir("tree-mark-57"), "ttr01", None, 4, None, &scripts)
+        else {
+            return;
+        };
+        put_in(&mut app, mode);
+        let mut h = harness(app, AREA_HARNESS_WIDTH, 900.0);
+        until(&mut h, "the area in front", |h| h.state().area_views.contains_key(&area));
+        unfold_left_dock(&mut h);
+        settle(&mut h);
+        let area_key = ResKey::new(area, ResType::ARE);
+        let script = |n: u32| ResKey::parse(&format!("script_{n:02}"), ResType::NSS).unwrap();
+        // The module tree's rows drawn as chosen.
+        let marked_rows = |h: &Harness<'_, Moonglow>| -> Vec<String> {
+            let rows = h.get_by_label("Module Tree Rows");
+            let chosen = egui_kittest::kittest::by()
+                .predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True));
+            rows.query_all(chosen).filter_map(|n| n.accesskit_node().label()).collect()
+        };
+        let name = area.to_string();
+        assert_eq!(h.state().tree_marked, Some(area_key), "the area opened");
+        assert_eq!(marked_rows(&h), [name.as_str()]);
+        // The area's tab closed: no row marked (Module Properties in front).
+        h.state_mut().actions.push(mg_ui::Action::CloseTab(Tab::Area(area)));
+        h.run_steps(4);
+        settle(&mut h);
+        assert!(h.state().dock.find_tab(&Tab::Area(area)).is_none());
+        assert_eq!(h.state().tree_marked, None, "the area's tab closed");
+        assert!(marked_rows(&h).is_empty(), "no row marked: {:?}", marked_rows(&h));
+        // A row chosen after it: that one alone marked (two were, the report).
+        h.get_by_label_contains("Scripts (").click();
+        h.run_steps(4);
+        h.get_by_label("script_01").click();
+        h.run_steps(3);
+        assert_eq!(marked_rows(&h), ["script_01"], "one row marked");
+        // Another tab closed keeps the mark; its own last tab closed, it goes.
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Script(script(2))));
+        h.run_steps(6);
+        assert_eq!(h.state().tree_marked, Some(script(2)));
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
+        h.run_steps(6);
+        settle(&mut h);
+        assert_eq!(h.state().tree_marked, Some(area_key), "the area opened again");
+        h.state_mut().actions.push(mg_ui::Action::CloseTab(Tab::Script(script(2))));
+        h.run_steps(4);
+        settle(&mut h);
+        assert_eq!(h.state().tree_marked, Some(area_key), "another's tab closed: kept");
+        // (The row the keys are at, script_01 since its click, is marked too.)
+        assert_eq!(marked_rows(&h), [name.as_str(), "script_01"]);
+        h.state_mut().actions.push(mg_ui::Action::CloseTab(Tab::Area(area)));
+        h.run_steps(4);
+        settle(&mut h);
+        assert_eq!(h.state().tree_marked, None, "its own tab closed");
+        // With Show the Tab Chosen in the Module Tree off, the same.
+        h.state_mut().settings.tree_stays = true;
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
+        h.run_steps(6);
+        settle(&mut h);
+        assert_eq!(h.state().tree_marked, Some(area_key), "the area in front marked");
+        h.state_mut().actions.push(mg_ui::Action::CloseTab(Tab::Area(area)));
+        h.run_steps(4);
+        settle(&mut h);
+        assert_eq!(h.state().tree_marked, None, "closed, tree stays");
+        assert_eq!(marked_rows(&h), ["script_01"], "the keys' row alone");
+    }
 }
 
 /// A placed object's row in the module tree opens its variables from its

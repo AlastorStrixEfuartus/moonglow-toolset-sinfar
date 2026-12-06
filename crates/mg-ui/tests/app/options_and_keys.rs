@@ -28,6 +28,90 @@ fn options_choose_the_game_folder() {
     );
 }
 
+/// Review 5.16's SH1: an option another window saved is held here at
+/// once (the theme, drawn with it); another game folder goes as Options ›
+/// OK takes it, the game's data read again, the window's other settings
+/// taken meanwhile.
+#[test]
+fn settings_another_window_saved_are_taken_at_once() {
+    let dir = mg_testkit::scratch_dir("ui-options-taken");
+    let mut h = window_harness(Moonglow::new(None, Box::new(NoDialogs::default())));
+    h.run();
+    let applied = h.state().options_applied();
+    let mut theirs = h.state().settings.clone();
+    theirs.light_theme = !theirs.light_theme;
+    h.state_mut().take_settings(theirs.clone());
+    h.run();
+    assert_eq!(h.state().settings.light_theme, theirs.light_theme);
+    assert_eq!(h.state().options_applied(), applied + 1);
+    assert!(h.state().actions.is_empty(), "only looks: nothing read again");
+
+    let mut moved = theirs.clone();
+    moved.game_root = Some(dir.clone());
+    moved.no_grass = !moved.no_grass;
+    h.state_mut().take_settings(moved.clone());
+    assert_eq!(h.state().settings.no_grass, moved.no_grass, "the others at once");
+    // (Taken again before the reload, as at the next save: asked once.)
+    h.state_mut().take_settings(moved.clone());
+    assert!(matches!(h.state().actions.as_slice(), [mg_ui::Action::ApplyOptions(_)]));
+    h.run();
+    assert_eq!(h.state().settings.game_root.as_deref(), Some(dir.as_path()));
+    assert_eq!(h.state().install.as_ref().map(|i| i.root.clone()), Some(dir));
+    let said = |t: &str| h.state().log.entries.iter().any(|(_, m)| m.contains(t));
+    assert!(said("Another Moonglow window changed the game's folders"));
+}
+
+/// Review 5.16's SH1: a window takes another's options, not its layout
+/// (its docks' and panels' sizes, the panels hidden, the windows' sizes,
+/// the recent modules), and what it took stays while it draws, so two
+/// windows do not save the same settings back and forth.
+#[test]
+fn settings_taken_are_the_options_and_stay_while_the_window_draws() {
+    let Some((mut h, _)) = area_harness("ui-settings-taken-stay") else { return };
+    h.set_size(egui::vec2(1000.0, 700.0));
+    settle(&mut h);
+    let mine = h.state().settings.clone();
+    let mut theirs = mine.clone();
+    theirs.light_theme = !theirs.light_theme;
+    theirs.colored_icons = !theirs.colored_icons;
+    theirs.no_smooth_scrolling = !theirs.no_smooth_scrolling;
+    theirs.tree_tags = !theirs.tree_tags;
+    theirs.left_dock_width = Some(333);
+    theirs.bottom_dock_height = Some(222);
+    theirs.module_panel_height = Some(211);
+    theirs.outliner_folded = !theirs.outliner_folded;
+    theirs.hide_log = !theirs.hide_log;
+    theirs.hide_properties = !theirs.hide_properties;
+    theirs.window_sizes.push(("Probe".into(), [500, 400]));
+    theirs.recent.push("/modules/theirs.mod".into());
+    let held = mine.taking(&mine, &theirs.saved_text()).expect("their options");
+    h.state_mut().take_settings(held.clone());
+    settle(&mut h);
+    for _ in 0..5 {
+        h.run();
+    }
+    let now = &h.state().settings;
+    assert_eq!(now.saved_text(), held.saved_text(), "what was taken stays");
+    assert_eq!(
+        (now.light_theme, now.colored_icons, now.no_smooth_scrolling, now.tree_tags),
+        (theirs.light_theme, theirs.colored_icons, theirs.no_smooth_scrolling, theirs.tree_tags),
+        "their options"
+    );
+    assert_eq!(
+        (now.left_dock_width, now.bottom_dock_height, now.module_panel_height),
+        (mine.left_dock_width, mine.bottom_dock_height, mine.module_panel_height),
+        "this window's docks"
+    );
+    assert_eq!(
+        (now.outliner_folded, now.hide_log, now.hide_properties),
+        (mine.outliner_folded, mine.hide_log, mine.hide_properties)
+    );
+    assert_eq!(
+        (now.window_sizes.len(), now.recent.len()),
+        (mine.window_sizes.len(), mine.recent.len())
+    );
+}
+
 /// `moonglow --user-dir DIR`: Options › Folders says which user folder this
 /// run uses, and choosing another there (saved for the next run) neither
 /// changes this run's nor reads the game again.
@@ -682,7 +766,7 @@ fn the_user_manual_opens_from_help_and_follows_its_links() {
     follow(&mut h, "Minimaps", "Minimaps");
     h.get_all_by_label("The main window").find(|n| listed(n)).unwrap().click();
     h.run();
-    follow(&mut h, "whose each area is", "Claimed areas");
+    follow(&mut h, "who holds each area", "Claimed areas");
     h.get_by_label("Top Bar").get_by_label("Help").click();
     h.run();
     // (The menu's: the Welcome page's is a link.)
@@ -1077,4 +1161,66 @@ fn each_options_page_keeps_its_own_scroll() {
     page(&mut h, P::Area);
     let back = h.get_by_label("Editing").rect().top();
     assert!((back - editing).abs() < 2.0, "Area where it was left: {back} against {editing}");
+}
+
+/// Options › Keyboard: the list of commands takes the page's room, its
+/// buttons at the page's foot, in a tall window as in a short one, and
+/// with the list narrowed to a few commands (it was 350 points high, its
+/// buttons under it and the rest of a tall page empty). It takes the
+/// page's width too, its Reset column at the right edge, a command's name
+/// too long for the room cut short (the list was as wide as its rows: a
+/// third of a wide page empty, or wider than a narrow one, which then
+/// scrolled sideways).
+#[test]
+fn the_keyboard_list_fills_the_page_down_to_its_buttons() {
+    for (wide, high) in [(1100.0, 1300.0), (950.0, 740.0), (1600.0, 900.0), (1100.0, 520.0)] {
+        let mut h = harness(app_with(Vec::new()), wide, high);
+        h.state_mut().actions.push(mg_ui::Action::OptionsDialog);
+        settle(&mut h);
+        let long = "A plugin's command with a name much longer than any of the window's own";
+        let draft = h.state_mut().options.as_mut().unwrap();
+        draft.plugin_commands.push(("plugin.long".into(), long.into()));
+        h.get_by_label("Keyboard").click();
+        settle(&mut h);
+        let reset = h.get_by_label("Reset All").rect();
+        let foot = h.get_by_label("Folders").rect().top();
+        // (The Options window, which holds the buttons.)
+        let window =
+            |n: &egui_kittest::Node<'_>| n.accesskit_node().role() == egui::accesskit::Role::Window;
+        let whole = h
+            .query_all(egui_kittest::kittest::by())
+            .filter(window)
+            .map(|n| n.rect())
+            .filter(|r| r.contains_rect(reset))
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("the Options window");
+        let bottom = whole.bottom();
+        // (Right of the first row's Reset: the page's margin and the
+        // list's scroll bar alone.)
+        let row_reset = h.get_all_by_label("Reset").next().expect("a row's Reset").rect();
+        let right = whole.right() - row_reset.right();
+        assert!(
+            (0.0..48.0).contains(&right),
+            "the Reset column at the right edge ({wide} by {high}): {row_reset:?} in {whole:?}"
+        );
+        if high > 600.0 {
+            // (Under them, the page's margin and the window's edge alone.)
+            let gap = bottom - reset.bottom();
+            assert!(gap < 40.0, "Reset All at the foot ({high}): {reset:?}, the window's {bottom}");
+            type_into_hint(&mut h, "Find a command", "manual");
+            settle(&mut h);
+            let narrowed = h.get_by_label("Reset All").rect();
+            assert!(
+                (narrowed.top() - reset.top()).abs() < 2.0,
+                "Reset All kept at the foot, the list narrowed ({high}): {narrowed:?}"
+            );
+        } else {
+            // A short window: some of the list, and the page scrolls to
+            // the buttons.
+            h.get_by_label("Reset All").scroll_to_me();
+            settle(&mut h);
+            let seen = h.get_by_label("Reset All").rect();
+            assert!(seen.bottom() < high && seen.top() > foot, "Reset All in sight: {seen:?}");
+        }
+    }
 }

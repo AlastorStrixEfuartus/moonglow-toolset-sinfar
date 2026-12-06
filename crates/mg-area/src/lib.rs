@@ -24,6 +24,7 @@
 //! `Bearing` is that turn itself; the other objects' orientation vector
 //! points along their facing.
 
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Mat4, Quat, Vec3};
@@ -58,8 +59,8 @@ pub use grass_view::{CHUNK, GrassDraw, Grown, chunk_of, grass_chosen};
 pub use live::{EffectDuration, EffectKey, Live, Notice, ObjectKey};
 pub use mg_rules::rows::{REPLACE_TEX, replacement_row, replacement_value};
 pub use scene::{
-    AreaScene, BareLight, EffectError, GAME_CAMERA, Sight, SimKey, Usage, View, fog, fog_from,
-    overview, placed_models,
+    AreaScene, BareLight, EffectError, GAME_CAMERA, SceneCounts, Sight, SimKey, Usage, View, fog,
+    fog_from, overview, placed_models,
 };
 
 /// A tile's edge, metres.
@@ -68,6 +69,11 @@ pub const TILE_SIZE: f32 = 10.0;
 /// How far above the ground sounds are placed, metres (three quarters of
 /// the sounds in the shipped areas stand exactly this high).
 pub const SOUND_HEIGHT: f32 = 1.5;
+
+/// How near in the ground plane door hooks are to stand one above another
+/// ([`AreaModel::hook_stack`]), metres: doorways of two floors of a tile
+/// (`trm02`'s tile 331, 4 m apart in height, at one spot).
+pub const HOOK_STACK: f32 = 0.5;
 
 /// Why an area's tileset could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -295,6 +301,9 @@ pub struct AreaObject {
     /// Its outline's own color, red, green and blue ([`OUTLINE_COLOR`],
     /// an encounter's); `None`, its kind's.
     pub outline_color: Option<[u8; 3]>,
+    /// Its small height above the floor set by hand ([`LIFTED`]): kept
+    /// when it is dragged, copied or pasted.
+    pub lifted: bool,
     /// A door's or placeable's `AnimationState` (a door: 0 closed, 1 and 2
     /// open one way or the other).
     pub state: u8,
@@ -305,6 +314,8 @@ pub struct AreaObject {
     /// ([`Live`]) and its particles ([`SimKey`]) are kept by. `None` for
     /// an area read from files.
     pub key: Option<ObjectKey>,
+    /// A door's or placeable's trap ([`values::Trap`]); `None`, none.
+    pub trap: Option<values::Trap>,
 }
 
 /// The field Moonglow marks a locked object with: a byte the game and
@@ -315,6 +326,10 @@ pub use mg_rules::placement::LOCKED;
 /// The field Moonglow keeps a placed encounter's own outline color in
 /// (a DWORD 0x00BBGGRR the game and Aurora don't read).
 pub use mg_rules::placement::OUTLINE_COLOR;
+
+/// The field Moonglow marks an object with whose small height above the
+/// floor the builder set by hand (a byte the game and Aurora don't read).
+pub use mg_rules::placement::LIFTED;
 
 impl AreaObject {
     /// Reads the object `index` of the GIT list of `kind`: its values
@@ -347,10 +362,12 @@ impl AreaObject {
             spawn_points,
             spawn_facings,
             locked: o.locked,
+            lifted: o.lifted,
             outline_color: o.outline_color,
             state: o.state,
             laid: o.laid,
             key: o.key,
+            trap: o.trap,
         }
     }
 
@@ -550,7 +567,8 @@ fn tile_problems(tiles: &[AreaTile], tileset: Option<&Tileset>) -> Vec<String> {
 
 /// The tile border of `tiles` (an area `size` tiles, of the tileset
 /// `tileset` named `name`, `step` its height step): [`border::border`]
-/// with the tileset's edge table; none without the tileset or its table.
+/// with the tileset's edge table; none without the tileset or its table,
+/// and whether the tileset was found without its table.
 fn tiles_border(
     game: &GameData,
     tileset: Option<&Tileset>,
@@ -558,12 +576,13 @@ fn tiles_border(
     tiles: &[AreaTile],
     size: (u32, u32),
     step: f32,
-) -> Vec<border::BorderTile> {
+) -> (Vec<border::BorderTile>, bool) {
     match (tileset, name) {
-        (Some(set), Some(name)) => (game.table(&border::edge_table(&name.to_string())))
-            .map(|t| border::border(set, &border::edge_rows(&t), tiles, size, step))
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        (Some(set), Some(name)) => match game.table(&border::edge_table(&name.to_string())) {
+            Ok(t) => (border::border(set, &border::edge_rows(&t), tiles, size, step), false),
+            Err(_) => (Vec::new(), true),
+        },
+        _ => (Vec::new(), false),
     }
 }
 
@@ -755,6 +774,7 @@ pub const PLACED_ONLY: &[&str] = &[
     "Tag",
     LOCKED,
     OUTLINE_COLOR,
+    LIFTED,
 ];
 
 /// An area as the editor shows it.
@@ -777,6 +797,10 @@ pub struct AreaModel {
     /// What the game client draws past the area's edge, the tile border
     /// ([`border`]): none where the tileset has no edge table.
     pub border: Vec<border::BorderTile>,
+    /// Whether the tileset was found without its edge table
+    /// (`<tileset>_edge.2da`): the tile border is empty then, and the
+    /// Status Bar says so while it is shown.
+    pub edge_table_missing: bool,
     /// What could not be read: a missing tileset, unknown tiles.
     pub problems: Vec<String>,
 }
@@ -825,7 +849,8 @@ impl AreaModel {
             });
         }
         let hooks = tiles_hooks(&tiles, tileset);
-        let border = tiles_border(game, tileset, tileset_ref, &tiles, (width, height), step);
+        let (border, edge_table_missing) =
+            tiles_border(game, tileset, tileset_ref, &tiles, (width, height), step);
         let mut counts = [0usize; ObjectKind::ALL.len()];
         let objects = (area.objects.into_iter())
             .map(|o| {
@@ -845,6 +870,7 @@ impl AreaModel {
             lighting: area.lighting.settled(tileset),
             grass: area.grass.growing(tileset),
             border,
+            edge_table_missing,
             problems,
         }
     }
@@ -899,24 +925,44 @@ impl AreaModel {
         self.problems.splice(at..at + gone, now);
         self.hooks = tiles_hooks(&self.tiles, tileset);
         let size = (self.width, self.height);
-        self.border =
+        (self.border, self.edge_table_missing) =
             tiles_border(game, tileset, self.tileset, &self.tiles, size, self.height_step);
         changed
     }
 
-    /// The door hook nearest to `p` (in the ground plane) within `reach`
-    /// metres; of the tile `p` is on first (a doorway between two tiles
+    /// The door hook nearest to `p` within `reach` metres in the ground
+    /// plane; of the tile `p` is on first (a doorway between two tiles
     /// has a hook in each, facing opposite ways: Aurora takes the one of
-    /// the tile under the pointer).
+    /// the tile under the pointer); of hooks stacked one above another
+    /// (a tile of two floors), the one nearest `p`'s height.
     pub fn hook_near(&self, p: Vec3, reach: f32) -> Option<&DoorHook> {
+        self.hooks_near(p, reach).next()
+    }
+
+    /// Every door hook within `reach` metres of `p`, in the order
+    /// [`AreaModel::hook_near`] prefers them: those of the tile `p` is on
+    /// first, then the nearest.
+    pub fn hooks_near(&self, p: Vec3, reach: f32) -> impl Iterator<Item = &DoorHook> {
         let tile = tile_at(self.width, self.tiles.len(), p.x, p.y);
         let on_tile = |h: &DoorHook| tile == Some(h.tile);
-        self.hooks
+        let mut near: Vec<(&DoorHook, f32)> = self
+            .hooks
             .iter()
-            .map(|h| (h, (h.position - p).truncate().length()))
-            .filter(|(_, d)| *d <= reach)
-            .min_by(|a, b| on_tile(b.0).cmp(&on_tile(a.0)).then(a.1.total_cmp(&b.1)))
-            .map(|(h, _)| h)
+            .filter(|h| (h.position - p).truncate().length() <= reach)
+            .map(|h| (h, (h.position - p).length()))
+            .collect();
+        near.sort_by(|a, b| on_tile(b.0).cmp(&on_tile(a.0)).then(a.1.total_cmp(&b.1)));
+        near.into_iter().map(|(h, _)| h)
+    }
+
+    /// The door hooks stacked with `hook` (within [`HOOK_STACK`] of it in
+    /// the ground plane: it among them), the lowest first.
+    pub fn hook_stack(&self, hook: &DoorHook) -> Vec<&DoorHook> {
+        let mut stack: Vec<&DoorHook> = (self.hooks.iter())
+            .filter(|h| (h.position - hook.position).truncate().length() <= HOOK_STACK)
+            .collect();
+        stack.sort_by(|a, b| a.position.z.total_cmp(&b.position.z));
+        stack
     }
 
     /// The door hooks at `p` (within 5 cm).
@@ -978,6 +1024,9 @@ impl AreaModel {
         git: &ResKey,
     ) -> Option<Vec<((ObjectKind, usize), bool)>> {
         let mut changed: Vec<((ObjectKind, usize), bool)> = Vec::new();
+        // (Where each object is in `changed`: a drag of thousands commits
+        // a few fields of each.)
+        let mut at: HashMap<(ObjectKind, usize), usize> = HashMap::new();
         for t in touched {
             if t.key == *are {
                 return None;
@@ -992,9 +1041,12 @@ impl AreaModel {
                 return None;
             }
             let placed = t.path.0.len() == 1 && PLACED_ONLY.contains(&t.label.as_str());
-            match changed.iter_mut().find(|(o, _)| *o == (kind, *index)) {
-                Some((_, only)) => *only &= placed,
-                None => changed.push(((kind, *index), placed)),
+            match at.entry((kind, *index)) {
+                std::collections::hash_map::Entry::Occupied(i) => changed[*i.get()].1 &= placed,
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(changed.len());
+                    changed.push(((kind, *index), placed));
+                }
             }
         }
         Some(changed)
@@ -1006,12 +1058,10 @@ impl AreaModel {
     /// Returns their places in [`AreaModel::objects`].
     pub fn place_objects(&mut self, git: &Struct, moved: &[(ObjectKind, usize)]) -> Vec<usize> {
         let mut at = Vec::with_capacity(moved.len());
+        let places = self.places(moved);
         for &(kind, index) in moved {
             let Some(s) = git.list(kind.list()).and_then(|l| l.get(index)) else { continue };
-            let Some(i) = self.objects.iter().position(|o| o.kind == kind && o.index == index)
-            else {
-                continue;
-            };
+            let Some(&i) = places.get(&(kind, index)) else { continue };
             let o = &mut self.objects[i];
             let (preview, problem, laid) = (o.preview.take(), o.problem.take(), o.laid);
             *o = AreaObject { preview, problem, laid, ..AreaObject::placed(kind, index, s) };
@@ -1033,11 +1083,47 @@ impl AreaModel {
         changed: &[(ObjectKind, usize)],
     ) -> Vec<usize> {
         let mut at = Vec::with_capacity(changed.len());
+        let mut places = self.places(changed);
         for &(kind, index) in changed {
             let Some(s) = git.list(kind.list()).and_then(|l| l.get(index)) else { continue };
-            at.push(self.read_object(game, kind, index, s));
+            let read = AreaObject::read(game, kind, index, s);
+            let i = *places.entry((kind, index)).or_insert(self.objects.len());
+            match self.objects.get_mut(i) {
+                Some(o) => *o = read,
+                None => self.objects.push(read),
+            }
+            at.push(i);
         }
         at
+    }
+
+    /// Where the objects `keys` are in [`AreaModel::objects`] (the first
+    /// of a kind and index, as a search finds it): one pass over them all
+    /// for the objects of a call, where a search for each made a commit
+    /// of thousands moved quadratic (5,000 of 30,000: 71 ms). A few are
+    /// searched for, which costs less than hashing every object.
+    fn places(&self, keys: &[(ObjectKind, usize)]) -> HashMap<(ObjectKind, usize), usize> {
+        let mut places = HashMap::with_capacity(keys.len());
+        if keys.len() <= 16 {
+            for &(kind, index) in keys {
+                if let Some(i) =
+                    self.objects.iter().position(|o| o.kind == kind && o.index == index)
+                {
+                    places.insert((kind, index), i);
+                }
+            }
+            return places;
+        }
+        let wanted: HashSet<(ObjectKind, usize)> = keys.iter().copied().collect();
+        for (i, o) in self.objects.iter().enumerate() {
+            if wanted.contains(&(o.kind, o.index)) {
+                places.entry((o.kind, o.index)).or_insert(i);
+                if places.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+        places
     }
 
     /// Reads the object `index` of the GIT list of `kind` again from `s`

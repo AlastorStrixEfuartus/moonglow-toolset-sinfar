@@ -2844,7 +2844,7 @@ dependencies = [
 
 [[package]]
 name = "mg"
-version = "5.12.23"
+version = "5.12.24"
 dependencies = [
  "anyhow",
  "clap",
@@ -2857,6 +2857,7 @@ dependencies = [
  "mg-gff",
  "mg-image",
  "mg-key",
+ "mg-lock",
  "mg-mdl",
  "mg-module",
  "mg-nui",
@@ -2870,10 +2871,10 @@ dependencies = [
  "mg-script",
  "mg-serve",
  "mg-set",
- "mg-ssf",
  "mg-testkit",
  "mg-tlk",
  "mg-ui",
+ "rustix 1.1.5",
  "serde_json",
  "toml",
  "zip",
@@ -3031,6 +3032,10 @@ dependencies = [
  "mg-testkit",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "mg-lock"
+version = "0.0.0"
 
 [[package]]
 name = "mg-mdl"
@@ -3270,6 +3275,7 @@ dependencies = [
 name = "mg-testkit"
 version = "0.0.0"
 dependencies = [
+ "mg-lock",
  "mg-resman",
  "mg-serve",
  "mg-testkit-gpu",
@@ -3282,6 +3288,9 @@ dependencies = [
 [[package]]
 name = "mg-testkit-gpu"
 version = "0.0.0"
+dependencies = [
+ "mg-lock",
+]
 
 [[package]]
 name = "mg-tiles"
@@ -3345,7 +3354,6 @@ dependencies = [
  "mg-tlk",
  "mg-uikit",
  "mg-update",
- "notify",
  "png",
  "ron",
  "rustix 1.1.5",
@@ -3472,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "moonglow"
-version = "5.12.23"
+version = "5.12.24"
 dependencies = [
  "eframe",
  "egui",

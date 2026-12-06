@@ -150,7 +150,7 @@ pub(crate) fn preview(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) {
     // (Its views of other resources, or of the hak as it was, go: arrowed
     // through, a hak's models were each kept.)
     let a_hak_model = matches!(view, Viewing::Model { read: false, .. });
-    app.model_views.retain(|s, _| match s {
+    crate::model_view::retain_views(&mut app.model_views, app.viewport.as_mut(), |s| match s {
         crate::model_view::Source::Hak { hak, revision: r, key: k } if *hak == id => {
             a_hak_model && *r == revision && *k == key
         }
@@ -168,7 +168,8 @@ pub(crate) fn preview(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) {
         Viewing::Model { read, facts } => model(app, ui, at, key, *read, facts),
         Viewing::Plain(plain) => {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room.shrink(6.0)));
-            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[] };
+            let fields = app.ws.as_ref().map(|ws| &*ws.module.project_file.fields);
+            let names = crate::ro_gff::Names { game: app.game.as_deref(), factions: &[], fields };
             crate::browser::plain_ui(&mut child, key, plain, names);
         }
     }

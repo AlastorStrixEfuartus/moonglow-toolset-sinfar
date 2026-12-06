@@ -405,15 +405,16 @@ impl Live {
         self.player(key)?.current()
     }
 
-    /// The pose object `key` was drawn in at the last step, if it was of
-    /// the look at `look`.
     /// How object `key`'s dangly meshes swing as the last step left them
-    /// (hair, capes, a robe's panels, tails: [`Composed::swing`]):
+    /// (hair, capes, a robe's panels, tails: [`Composed::swing`]; the area
+    /// view, drawn without [`Live`], swings none):
     /// `None` for one not added.
     pub fn swing(&self, key: ObjectKey) -> Option<&Swing> {
         self.objects.get(&key).map(|e| &e.swing)
     }
 
+    /// The pose object `key` was drawn in at the last step, if it was of
+    /// the look at `look`.
     pub(crate) fn drawn(&self, key: ObjectKey, look: usize) -> Option<&Drawn> {
         self.objects.get(&key)?.drawn.as_ref().filter(|d| d.look == look)
     }

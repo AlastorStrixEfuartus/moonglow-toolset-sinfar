@@ -2328,16 +2328,18 @@ fn arrow_keys_step_through_the_area_s_lists() {
     assert_eq!(h.state().settings.fade_geometry, 1, "the next, while working on objects");
     key(&mut h, egui::Key::Escape);
     close_area_popover(&mut h);
-    click(&mut h, "Snap");
+    click(&mut h, "Snap grid");
     key(&mut h, egui::Key::ArrowDown);
-    assert_eq!(h.state().settings.snap_grid, Some(25));
+    assert_eq!(h.state().settings.snapping.grid, 200, "the next after 1 m");
     key(&mut h, egui::Key::Escape);
-    click(&mut h, "Turn");
+    click(&mut h, "Turn angle");
     key(&mut h, egui::Key::ArrowDown);
     key(&mut h, egui::Key::ArrowDown);
-    assert_eq!(h.state().settings.snap_angle, Some(15));
+    assert_eq!(h.state().settings.snapping.angle, 90, "two after 15°");
     key(&mut h, egui::Key::ArrowUp);
-    assert_eq!(h.state().settings.snap_angle, Some(5));
+    assert_eq!(h.state().settings.snapping.angle, 45);
+    let s = h.state().settings.snapping;
+    assert!(!s.grid_on && !s.angle_on, "a value chosen leaves snapping off");
     key(&mut h, egui::Key::Escape);
     assert_eq!(camera(&h), before, "the arrows were the lists', not the camera's");
 
@@ -3131,6 +3133,78 @@ fn a_text_field_s_right_click_menu_cuts_copies_and_pastes() {
     h.event(egui::Event::Paste("hello".into()));
     settle(&mut h);
     assert!(h.query_all_by_value("hello").any(|n| tree_filter(&n.accesskit_node())));
+}
+
+/// Enter pressed and let go in one frame (kittest gives each queued event
+/// a frame of its own, and `output` is the last frame's, which would lose
+/// the press's own asking for the clipboard).
+fn enter_in_one_frame(h: &mut Harness<'_, Moonglow>) {
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.input_mut().events.extend([key(true), key(false)]);
+}
+
+/// Shift+F10 lights the menu's first row that is on, so that Enter does
+/// it: in the script editor with no history (its Undo and Redo off) and
+/// a word selected, Cut; in the module's Tag with nothing selected (Cut
+/// and Copy off), Paste (review 5.16's WG5).
+#[test]
+fn shift_f10_lights_the_menu_s_first_row_that_is_on() {
+    let dir = mg_testkit::scratch_dir("ui-text-menu-first-on");
+    let path = sample_module(&dir);
+    let key = ResKey::parse("hello", ResType::NSS).unwrap();
+    let text = "void main()\n{\n}\n";
+    let mut m = Module::open(&path).unwrap();
+    m.set(key, text.as_bytes().to_vec());
+    m.save().unwrap();
+    let mut app = app_with(Vec::new());
+    app.settings.no_last_area = true;
+    app.open_module(&path);
+    app.actions.push(mg_ui::Action::OpenTab(Tab::Script(key)));
+    let mut h = harness(app, 1200.0, 800.0);
+    settle(&mut h);
+    // "void" selected, the editor with the keys.
+    let id = egui::Id::unique(("script", key));
+    let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
+    let range =
+        egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(4));
+    state.cursor.set_char_range(Some(range));
+    state.store(&h.ctx, id);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.run_steps(2);
+    press_now(&mut h, egui::Modifiers::SHIFT, egui::Key::F10);
+    settle(&mut h);
+    assert_eq!(text_menu_rows(&h), [Some(true); 4], "opened by Shift+F10");
+    enter_in_one_frame(&mut h);
+    let (copied, _) = copied_until_rest(&mut h);
+    assert_eq!(copied, ["void".to_string()], "Enter: Cut, the first row on");
+    assert_eq!(h.state().script_text(key).unwrap(), " main()\n{\n}\n", "cut");
+
+    // The module's Tag, the caret in it and nothing selected.
+    let dir = mg_testkit::scratch_dir("ui-text-menu-first-on-tag");
+    let path = sample_module(&dir);
+    let mut app = app_with(Vec::new());
+    app.settings.no_last_area = true;
+    app.open_module(&path);
+    let mut h = window_harness(app);
+    settle(&mut h);
+    let rect = (h.query_all_by_value("SAMPLE"))
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .expect("the tag's text field")
+        .rect();
+    click_pos(&h, rect.left_center() + egui::vec2(12.0, 0.0));
+    settle(&mut h);
+    press_now(&mut h, egui::Modifiers::SHIFT, egui::Key::F10);
+    settle(&mut h);
+    assert_eq!(text_menu_rows(&h), [Some(false), Some(false), Some(true), Some(true)]);
+    enter_in_one_frame(&mut h);
+    let (_, asked) = copied_until_rest(&mut h);
+    assert!(asked, "Enter: Paste, the first row on, asks for the clipboard");
 }
 
 /// A click elsewhere while a field's menu is open closes the menu and

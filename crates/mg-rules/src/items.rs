@@ -331,6 +331,16 @@ impl GameData {
     /// A property's cost multiplier: its type's `Cost` (else its subtype's)
     /// times its cost table value's `Cost`.
     pub fn property_cost(&self, p: &ItemProperty) -> f32 {
+        self.property_cost_by(p, false)
+    }
+
+    /// [`property_cost`](Self::property_cost), with the cost table the
+    /// property names (`CostTable`, where it names one: not 0) in place of
+    /// its type's where `own` (Aurora's valuation: an older On Hit Cast
+    /// Spell names the spell level table, 13, where itempropdef.2da now
+    /// has the caster level's, 26; a balor's On Hit with 0 is valued by
+    /// its type's, 24).
+    fn property_cost_by(&self, p: &ItemProperty, own: bool) -> f32 {
         let row = p.property as usize;
         let base = self.float("itempropdef", row, "Cost").or_else(|| {
             let sub = self.text("itempropdef", row, "SubTypeResRef")?;
@@ -341,6 +351,7 @@ impl GameData {
             .ok()
             .and_then(|t| t.get_int(row, "CostTableResRef"))
             .filter(|&t| t > 0)
+            .map(|t| if own && p.cost_table > 0 { i32::from(p.cost_table) } else { t })
             .and_then(|t| self.text("iprp_costtable", t as usize, "Name"));
         let value = match table {
             Some(t) => self.float(&t.to_lowercase(), p.cost_value as usize, "Cost").unwrap_or(0.0),
@@ -376,6 +387,20 @@ impl GameData {
     /// The engine's gold value then shows plot and creature items as 0 and
     /// other items as at least 1; this is the value before that.
     pub fn item_cost(&self, item: &ItemValue) -> u32 {
+        self.item_cost_by(item, false)
+    }
+
+    /// The item's value as Aurora computes it (for a creature's challenge
+    /// rating): [`item_cost`](Self::item_cost), each property's cost read
+    /// from the cost table the property names. The two differ only for a
+    /// property whose `CostTable` is not its type's (the Black Blade of
+    /// Disaster's On Hit Cast Spell: 3,920,650 gold here and in its stored
+    /// `Cost`, 3,212,110 by the engine's rule).
+    pub fn item_cost_in_aurora(&self, item: &ItemValue) -> u32 {
+        self.item_cost_by(item, true)
+    }
+
+    fn item_cost_by(&self, item: &ItemValue, own: bool) -> u32 {
         let Ok(base_items) = self.table("baseitems") else { return 0 };
         let row = item.base_item as usize;
         let base = if self.is_armor(item.base_item) {
@@ -397,7 +422,7 @@ impl GameData {
                     second = cost;
                 }
             } else {
-                let cost = self.property_cost(p);
+                let cost = self.property_cost_by(p, own);
                 if cost >= 0.0 {
                     positive += cost;
                 } else {
@@ -682,6 +707,7 @@ impl GameData {
         let cache = &self.property_types;
         if let Some((made, lines)) =
             cache.read().expect("property type cache poisoned").get(&column)
+            && !self.resman.recording()
         {
             crate::note_lines(lines);
             return made.clone();
@@ -713,13 +739,20 @@ impl GameData {
             crate::note_lines(lines);
             Some(list.clone())
         };
-        if let Some(made) = cache.read().expect("named cache poisoned").get(table).and_then(kept) {
+        if !self.resman.recording()
+            && let Some(made) =
+                cache.read().expect("named cache poisoned").get(table).and_then(kept)
+        {
             return made;
         }
         let (made, lines) = crate::reading_lines(|| self.name_rows(table, rows));
         let made = Arc::new(made);
         let mut cache = cache.write().expect("named cache poisoned");
-        cache.entry(table.to_string()).or_default().push((rows, made.clone(), lines));
+        let lists = cache.entry(table.to_string()).or_default();
+        // (Made again under a recording, with the list kept.)
+        if !lists.iter().any(|(r, _, _)| *r == rows) {
+            lists.push((rows, made.clone(), lines));
+        }
         made
     }
 
@@ -982,6 +1015,41 @@ mod tests {
     /// rows as before, and made anew once the tables may have changed. A
     /// table of 25,000 subtypes, asked for by name a thousand times (a
     /// thousand frames of the Properties page), is sorted once.
+    /// Under a recording the lists kept are made again: it notes the same
+    /// reads whether they were kept or not.
+    #[test]
+    fn a_recording_notes_the_tables_a_kept_list_was_made_of() {
+        let game = || {
+            crate::test_game(&[
+                ("baseitems", "label PropColumn\n0 sword 0\n"),
+                ("itemprops", "c0\n0 1\n1 1\n"),
+                (
+                    "itempropdef",
+                    "Name Label SubTypeResRef CostTableResRef Param1ResRef\n\
+                     0 **** Zeta iprp_none 0 ****\n1 **** Alpha **** 0 ****\n",
+                ),
+            ])
+        };
+        let names = |game: &GameData| -> Vec<String> {
+            game.available_properties(0).into_iter().map(|t| t.name).collect()
+        };
+        let cold = game();
+        let r = cold.record();
+        assert_eq!(names(&cold), ["Alpha", "Zeta"]);
+        let cold_reads = r.finish();
+        let read = |name: &str| {
+            cold_reads
+                .iter()
+                .any(|r| matches!(r, mg_resman::Read::Hit { key, .. } if key.to_string() == name))
+        };
+        assert!(read("itemprops.2da") && read("itempropdef.2da"), "{cold_reads:?}");
+        let warm = game();
+        names(&warm);
+        let r = warm.record();
+        assert_eq!(names(&warm), ["Alpha", "Zeta"]);
+        assert_eq!(r.finish(), cold_reads);
+    }
+
     #[test]
     fn property_lists_are_made_once_and_kept() {
         let mut feats = String::from("2DA V2.0\n\nName Label\n");

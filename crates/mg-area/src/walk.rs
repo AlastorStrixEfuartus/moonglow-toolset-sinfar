@@ -164,7 +164,6 @@ impl Walkmesh {
     }
 }
 
-/// The height of face `f` above `p`, if `p` is inside it (seen from above).
 /// How nearly upright a face's normal must be to count as flat, a surface
 /// to set things on: its height part at least this (about 45° of slope).
 pub const FLAT: f32 = 0.7;
@@ -176,6 +175,7 @@ fn is_flat([a, b, c]: [Vec3; 3]) -> bool {
     n.z.abs() >= FLAT
 }
 
+/// The height of face `f` above `p`, if `p` is inside it (seen from above).
 fn height_on(f: &WalkFace, p: Vec2) -> Option<f32> {
     let [a, b, c] = f.corners;
     let (a2, b2, c2) = (a.truncate(), b.truncate(), c.truncate());
@@ -244,7 +244,7 @@ impl FaceGrid {
         let mut next = grid.starts.clone();
         grid.faces = vec![0; grid.starts[side * side] as usize];
         for (i, f) in w.faces.iter().enumerate() {
-            for c in cells(f, &grid).collect::<Vec<_>>() {
+            for c in cells(f, &grid) {
                 grid.faces[next[c] as usize] = i as u32;
                 next[c] += 1;
             }
@@ -440,6 +440,22 @@ impl Ground {
             .surfaces_in(&tile.grid, local.truncate())
             .map(|(z, _)| z + base)
             .min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs()))
+    }
+
+    /// The floor something at height `z` over `p` stands on: the highest
+    /// of the ground's heights there no more than `sunk` above `z` (what it
+    /// may be sunk into). `None` where every face there is higher, as the
+    /// top of a building's block is over a planter set against its wall,
+    /// whose own floor ends at the wall.
+    pub fn floor_under(&self, p: Vec2, z: f32, sunk: f32) -> Option<f32> {
+        let tile = self.tiles.get(self.tile_at(p)?)?.as_ref()?;
+        let local = tile.inv.transform_point3(p.extend(0.0));
+        let base = tile.to.transform_point3(Vec3::ZERO).z;
+        tile.walk
+            .surfaces_in(&tile.grid, local.truncate())
+            .map(|(h, _)| h + base)
+            .filter(|h| *h <= z + sunk)
+            .max_by(f32::total_cmp)
     }
 
     /// The ground's flat levels at `p`, lowest first: the heights of its
@@ -900,6 +916,42 @@ mod tests {
         assert!(g.flat_heights(Vec2::new(5.0, 5.0)).is_empty(), "a slope of 56°");
     }
 
+    /// The floor under something: the highest face at most `sunk` above
+    /// it (a floor and a bridge over it: the bridge only for what is on
+    /// it); none where the only face is higher, as a building's block is
+    /// over the foot of its wall.
+    #[test]
+    fn the_floor_under_is_the_highest_face_not_above() {
+        let square = |z: f32, x0: f32, x1: f32| {
+            let (a, b, c, d) = (
+                Vec3::new(x0, -5.0, z),
+                Vec3::new(x1, -5.0, z),
+                Vec3::new(x1, 5.0, z),
+                Vec3::new(x0, 5.0, z),
+            );
+            [[a, b, c], [a, c, d]].map(|corners| WalkFace { corners, material: 3 })
+        };
+        // A street at 0 west of x = 0, a block 3.5 m high east of it, and
+        // a bridge at 3 over the street.
+        let mut faces: Vec<WalkFace> = square(0.0, -5.0, 0.0).into();
+        faces.extend(square(3.5, 0.0, 5.0));
+        faces.extend(square(3.0, -5.0, -3.0));
+        let w = Walkmesh { faces, min: Vec3::splat(-5.0), max: Vec3::new(5.0, 5.0, 3.5) };
+        let g = ground_from(
+            1,
+            vec![Some((Arc::new(w), Mat4::from_translation(Vec3::new(5.0, 5.0, 5.0))))],
+        );
+        let at = |x: f32, z: f32| g.floor_under(Vec2::new(x, 5.0), z, 1.0);
+        assert_eq!(at(3.0, 5.0), Some(5.0), "on the street");
+        assert_eq!(at(3.0, 4.7), Some(5.0), "sunk into it");
+        assert_eq!(at(3.0, 6.2), Some(5.0), "on a table");
+        assert_eq!(at(1.0, 8.1), Some(8.0), "on the bridge");
+        assert_eq!(at(1.0, 5.0), Some(5.0), "under it");
+        assert_eq!(at(7.0, 5.0), None, "at the foot of the block");
+        assert_eq!(at(7.0, 8.5), Some(8.5), "on top of it");
+        assert_eq!(at(25.0, 5.0), None, "outside the area");
+    }
+
     fn ground_from(width: u32, raw: Vec<Option<(Arc<Walkmesh>, Mat4)>>) -> Ground {
         let tiles = raw
             .into_iter()
@@ -985,6 +1037,7 @@ mod tests {
             },
             grass: Vec::new(),
             border: Vec::new(),
+            edge_table_missing: false,
             problems: Vec::new(),
         };
         g.update(&empty, &area);
