@@ -6822,7 +6822,12 @@ fn camera_input(
     use crate::keys::Cmd;
     // No key moves the camera while a field has the
     // keyboard (in a window over the view).
-    let typing = ui.memory(|m| m.focused().is_some());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let xdata_editing = ui.data(|data| {
+        data.get_temp::<u64>(egui::Id::unique("sinfar-xdata-keyboard"))
+            .is_some_and(|focused| frame.saturating_sub(focused) <= 1)
+    });
+    let typing = ui.memory(|m| m.focused().is_some()) || xdata_editing;
     // Nor the arrow keys while they are the palette's (after a click in
     // its tree, until the pointer is back in an area's view).
     // Nor the letters and digits while a tree goes to its lines by them.

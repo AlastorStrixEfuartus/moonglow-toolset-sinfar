@@ -379,7 +379,13 @@ fn xdata_wheel(
     if response.dragged() {
         return None;
     }
-    let direction = crate::widgets::wheel_direction(ui, response)?;
+    let direction = crate::widgets::wheel_direction(ui, response);
+    // Egui may spread a wheel notch across later frames. Keep that
+    // residual motion out of the parent scroll area while hovered.
+    if response.hovered() {
+        ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+    }
+    let direction = direction?;
     let range = field.range();
     let value = (current + direction * step).clamp(*range.start(), *range.end());
     (value != current).then_some(value)
@@ -397,6 +403,12 @@ fn xdata_number(
     let (typed, _, response) = crate::widgets::drag_number_shown(ui, current, |d| {
         d.range(field.range()).speed(step).max_decimals(decimals)
     });
+    if response.has_focus() {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("sinfar-xdata-keyboard"), frame);
+        });
+    }
     let response = response.labelled_by(label.id).union(label);
     xdata_wheel(ui, &response, typed.unwrap_or(current), field, step).or(typed)
 }
@@ -407,8 +419,7 @@ fn xdata_controls(
 ) -> Vec<(mg_preview::sinfar::Adjustment, f64)> {
     use mg_preview::sinfar::Adjustment::{self, *};
     type Section<'a> = (&'a str, &'a [(&'a str, Adjustment)], f64, usize);
-    let sections: [Section<'_>; 3] = [
-        ("Scaling", &[("Scale factor", Scale)], 0.01, 3),
+    let sections: [Section<'_>; 2] = [
         (
             "Position offset",
             &[("X offset", PositionX), ("Y offset", PositionY), ("Z offset", PositionZ)],
@@ -1697,6 +1708,8 @@ mod xdata_tests {
 
     #[test]
     fn sinfar_xdata_rgb_sliders_and_hovered_wheel_steps() {
+        let mut data = XData::default();
+        data.set_adjustment(Scale, 2.0).unwrap();
         let mut h = Harness::builder().with_size(egui::vec2(500.0, 480.0)).build_ui_state(
             |ui, data: &mut XData| {
                 for (field, value) in xdata_controls(ui, data) {
@@ -1704,8 +1717,9 @@ mod xdata_tests {
                 }
                 ui.label("Outside controls");
             },
-            XData::default(),
+            data,
         );
+        assert!(h.query_by_label("Scale factor").is_none());
         let sliders = h.query_all_by_role(egui::accesskit::Role::Slider).count();
         assert_eq!(sliders, 3);
 
@@ -1714,7 +1728,6 @@ mod xdata_tests {
             ("Green", Green, 1.0),
             ("Blue", Blue, 1.0),
             ("Alpha", Alpha, 1.0),
-            ("Scale factor", Scale, 0.01),
             ("X offset", PositionX, 0.05),
             ("Y offset", PositionY, 0.05),
             ("Z offset", PositionZ, 0.05),
@@ -1751,5 +1764,6 @@ mod xdata_tests {
         h.step();
         assert!(h.ctx.input(|i| i.smooth_scroll_delta.y) > 0.0, "outside wheel stays available");
         assert_eq!(h.state().adjustment(Alpha), 0.0);
+        assert_eq!(h.state().adjustment(Scale), 2.0);
     }
 }
