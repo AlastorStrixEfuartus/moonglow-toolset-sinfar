@@ -11,7 +11,7 @@ exclude = ["vendor/winit", "vendor/egui_dock"]
 # keep "0.0.0", so that a release rebuilds the programs alone; what they
 # say of the release they read from the program (mg_core::release).
 # Cargo requires SemVer; +s1 is displayed and published as .s1.
-version = "5.19.0+s1"
+version = "5.20.0+s1"
 edition = "2024"
 rust-version = "1.98"
 license = "GPL-3.0-only"

@@ -80,6 +80,7 @@ pub mod nui_render {
         Area, Element, Error, Layout, Look, Options, Picture, Window, layout, render,
     };
 }
+mod destination;
 pub mod layers;
 pub mod nwsync_content_view;
 pub mod nwsync_view;
@@ -93,6 +94,7 @@ pub mod palette_view;
 pub mod param_sets;
 pub mod plugin_events;
 pub mod plugin_kinds;
+mod plugin_pages;
 pub mod plugins;
 pub mod prefabs;
 pub mod problems;
@@ -448,6 +450,10 @@ pub enum Action {
         /// The values of the fields of the panel it is run from, by field
         /// id (`ctx.values`; API 0.9): empty from anywhere else.
         values: std::collections::BTreeMap<String, serde_json::Value>,
+        /// From a page of Properties (API 0.15): its `ctx.open`, what the
+        /// page shows (the first, and each of several edited together),
+        /// not what is in front. `None` from anywhere else.
+        open: Option<(mg_plugin::Selected, Vec<mg_plugin::Selected>)>,
     },
     /// Runs a plugin's exporter, importer or wizard (API 0.6), or shows
     /// its panel (or, shown, closes it).
@@ -1403,6 +1409,9 @@ pub struct Moonglow {
     /// The module's tags, area by area, for the paste's and Setup Store's
     /// checks ([`tag_clash::view`]).
     pub(crate) tag_cache: mg_module::tags::TagCache,
+    /// The module's doors, triggers and waypoints as transitions see them
+    /// (Go to Destination), kept until the module changes.
+    pub(crate) destination_links: Option<std::sync::Arc<destination::Links>>,
     /// The Builder Code window (Edit › Builder Code…): the code typed.
     pub builder_code: Option<builder_code::Draft>,
     /// The script editor's code navigation and errors as you type.
@@ -2112,6 +2121,7 @@ impl Moonglow {
             copy_as: None,
             tag_clash: None,
             tag_cache: Default::default(),
+            destination_links: None,
             builder_code: None,
             placeable_gallery: None,
             gallery_textures: Default::default(),
@@ -6687,8 +6697,8 @@ impl Moonglow {
                 _ => self.export_minimaps(areas, notes),
             },
             Action::StaticPlaceables(areas) => self.static_placeables(&areas),
-            Action::RunPluginCommand { plugin, command, selected, values } => {
-                self.run_plugin_command_with(&plugin, &command, selected, values);
+            Action::RunPluginCommand { plugin, command, selected, values, open } => {
+                self.run_plugin_command_open(&plugin, &command, selected, values, open);
             }
             Action::RunPluginEntry { kind, plugin, id } => {
                 self.run_plugin_entry(kind, &plugin, &id);
@@ -8540,6 +8550,7 @@ impl Moonglow {
                 command: asks.command.clone(),
                 selected,
                 values: Default::default(),
+                open: None,
             });
             return;
         }
