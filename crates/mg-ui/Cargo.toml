@@ -67,6 +67,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 rustix.workspace = true
 
 [dev-dependencies]
+eframe.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 mg-nwsync = { workspace = true, features = ["fixtures", "http"] }
 mg-testkit.workspace = true
@@ -110,3 +111,10 @@ test = false
 name = "nui_perf"
 path = "tests/nui_perf.rs"
 test = false
+
+# A real event loop, only on an isolated test display.
+[[test]]
+name = "desktop_windows"
+path = "tests/desktop_windows.rs"
+test = false
+harness = false

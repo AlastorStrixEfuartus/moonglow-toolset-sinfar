@@ -38,7 +38,9 @@ pub fn module_name(modules: &Path, module: &Path) -> Option<String> {
     if !same(folder, modules) {
         return None;
     }
-    let is_mod = module.extension().is_some_and(|e| e.eq_ignore_ascii_case("mod"));
+    // A module folder can itself have a name such as Castle.mod.
+    let is_mod =
+        module.extension().is_some_and(|e| e.eq_ignore_ascii_case("mod")) && !module.is_dir();
     let name = if is_mod { module.file_stem()? } else { module.file_name()? };
     Some(name.to_string_lossy().into_owned())
 }
@@ -787,9 +789,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_running_program_is_found_by_its_name() {
-        // (A shell that stays, with the arguments a test gives the game.)
+        // (A shell blocked in its built-in `read` so no child `sleep`
+        // outlives `child.kill()` or inherits the test binary's stdout.)
         let mut child = Command::new("sh")
-            .args(["-c", "sleep 30; true", "sh", "+TestNewModule", "moonglow-test"])
+            .args(["-c", "read x", "sh", "+TestNewModule", "moonglow-test"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         // (macOS's `sh` runs as bash or another shell, by that name in
@@ -859,6 +865,10 @@ mod tests {
         let named = |m: &Path| module_name(&modules, m);
         assert_eq!(named(&modules.join("My Module.mod")).as_deref(), Some("My Module"));
         assert_eq!(named(&modules.join("Folder Module")).as_deref(), Some("Folder Module"));
+        let dotted = modules.join("Castle.mod");
+        std::fs::create_dir(&dotted).unwrap();
+        assert_eq!(named(&dotted).as_deref(), Some("Castle.mod"));
+        assert_eq!(named(&modules.join("Castle.mod.mod")).as_deref(), Some("Castle.mod"));
         assert_eq!(named(&dir.join("elsewhere.mod")), None);
         let c =
             command(Path::new("/game/bin/linux-x86/nwmain-linux"), &dir, "My Module", false, true);

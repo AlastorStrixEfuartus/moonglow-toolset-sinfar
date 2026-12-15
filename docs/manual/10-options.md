@@ -1,9 +1,16 @@
 ---
 type: Manual Page
 title: Options
-description: The Options tab page by page (folders and the NWSync upload command, area, general with Open editors (as tabs or as floating windows), the graphics backend, script editor with its tips over names, conversation editor, sounds, verify, language, keyboard, updates with installing them automatically and pre-releases) and where the settings are kept.
+description: The Options tab page by page (folders and the NWSync upload command, area, general with Open editors (as tabs or as floating windows), the theme, the graphics backend, script editor with its tips over names, conversation editor, sounds, verify, language, keyboard, updates with installing them automatically and pre-releases), theme files, and where the settings are kept.
 tags: [manual, options]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-06T04:38:32Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-13T15:52:55Z }
+status: stable
+stale_after: 2027-03-13T00:00:00Z
+sources:
+  - id: area-options
+    resource: "crates/mg-ui/src/options.rs, OptionsPage::Area"
+  - id: animation-focus
+    resource: "crates/mg-ui/src/area_view.rs, animates_now, and crates/mg-ui/src/model_view.rs"
 ---
 
 # Options
@@ -122,6 +129,18 @@ unsaved work. Then it opens the module again from its file.
   files, a module folder's files, and a `.mod`, when another program
   changes them (see [Modules](03-modules.md)). It also does this for the
   tilesets open in the tileset editor (see [Areas](04-areas.md)).
+
+### Moonglow Viewer
+
+- **Moonglow Viewer program**: the program that **Open in Moonglow
+  Viewer** starts. Click **Browse…** to choose it. On macOS, you can
+  choose the app (`Moonglow Viewer.app`). If the field is empty,
+  Moonglow looks for the Viewer where its packages install it, and the
+  line under the field says where it found it. If the field has a path,
+  Moonglow uses only that program. If no program is at that path, the
+  line says so, and the menus do not have the item. Moonglow looks for
+  the Viewer again when Options closes. See [Open in Moonglow
+  Viewer](02-main-window.md#open-in-moonglow-viewer).
 
 ### Sending Files
 
@@ -247,12 +266,11 @@ unsaved work. Then it opens the module again from its file.
   test area at 3440×1400, 8× held 110 MB more than 4× (397 MB allocated
   against 287, and Off 178). It took about a millisecond more of the GPU
   a frame (5.4 ms against 4.3, seen close).
-- **Keep animating behind other windows** (off by default): the area
-  views and the model viewer continue to play their animations while
-  another program's window has the focus. This is for watching an area
-  on one screen while you work in another program. If the option is off,
-  they hold still until Moonglow's window has the focus again, which
-  spares the GPU.
+- **Keep animating behind other windows** lets an area or model keep
+  playing while you work in another program or another
+  [Moonglow desktop window](02-main-window.md#moving-an-editor-to-another-monitor).
+  By default, animations pause when their window loses focus. This
+  reduces GPU use.
 
 ### Editing
 
@@ -266,6 +284,10 @@ unsaved work. Then it opens the module again from its file.
   the feature shows except this option. A project's `moonglow.toml` can
   set it for the team (`[lights] generated`). The project's setting wins
   over this option.
+- **Allow dragging outside area** is off by default. Turn it on to drag
+  existing placeables beyond the last tile. Select only placeables.
+  New objects and pasted copies still go inside the area.
+  See [Dragging outside the area](04-areas.md#dragging-outside-the-area).
 - **Allow editing tiles of groups and features** (off by default): this
   is Moonglow's own option. If it is off, a group or feature (a barn, a
   gate, a statue) is one thing:
@@ -284,21 +306,21 @@ unsaved work. Then it opens the module again from its file.
 
 ### Header
 
-This group of options sets which controls the area's header shows: on its row, in
-its popovers, and in the wide row where they unfold. It has a check box
-for each control. All of them are shown at first. Some controls have
-these names on the page:
+This group of options sets which controls the area's header shows: on
+its row, in its popovers, and in the wide row where they unfold. It also
+sets which tools the tool shelf shows, and which buttons are under the
+compass. It has a check box for each control, under headings in the
+order of the row: Tools, Placing, Show, View, Lighting, Overlays, Audio,
+Area, and Camera. All of them are shown at first. Each control has the
+same name here as on the header and in its tip. **Walkmesh** hides both
+walkmeshes.
 
-- the objects' filters, as **Show Creatures**…;
-- the switch that plays placed sounds, as **Play Sounds**;
-- both walkmeshes, as **Walkmesh…**;
-- **Select Tiles** and **Paint**, which are on the view's tool shelf;
-- **Reorient Camera** and **Go to Start Location**, which are the
-  buttons under its compass.
-
-**Show All** puts back every control. A right-click anywhere on the
-header opens the same list. This group of options is Moonglow's own (see
-[Areas](04-areas.md#the-header)).
+**Show Every Control** puts back every control. To hide one control,
+you can also right-click it and choose **Hide**. **Customize Header…**
+on that menu opens this group of options. A hidden control is still a
+command: its key and Quick Open still work. This group of options is
+Moonglow's own (see [The header's
+menus](04-areas.md#the-headers-menus)).
 
 ## General
 
@@ -532,15 +554,30 @@ window:
   largest size that fits, and keeps the setting for a larger screen. A
   size that Ctrl with + and - made before 5.2, without this setting,
   becomes its nearest size here the first time 5.2 starts.
-- **Light theme**: the suite's light theme (light gray panels and bars,
-  dark text, the same blue for what is chosen), not its dark one, which
-  is the default. The theme changes when OK closes Options, in every
-  window, as Interface size does. Cancel leaves it as it was. What a 3D
-  view, a model preview, or a NUI window shows (the game's own look) is
-  the same in both themes. So are the script editor's colors where you
-  set a Background of your own: a dark Background takes the dark
-  theme's colors, and a light one takes the light theme's colors. Thus
-  its text stays readable, whichever theme the window wears.
+- **Theme**: the colors of the interface. The list shows **Dark** (the
+  default), **Light** (white panels and fields on a light gray
+  ground, dark text, the same blue for what is chosen), and then each theme file in the themes
+  folder, by its name (see [Theme Files](#theme-files)). The theme
+  changes when OK closes Options, in every window, as Interface size
+  does. Cancel leaves it as it was. What a 3D view, a model preview, or a
+  NUI window shows (the game's own look) is the same in all themes. So
+  are the script editor's colors where you set a Background of your
+  own: a dark Background takes the dark theme's colors, and a light one
+  takes the light theme's colors. Thus its text stays readable,
+  whichever theme the window wears. (The **Light theme** switch of
+  earlier versions is now Light in this list. Your setting stays as it
+  was.)
+  - When you choose a theme file, Options shows the text colors of the
+    file that have a contrast under 4.5:1, and the surface for each (for
+    example, `text-3 on bar: 3.9:1`). Such text can be hard to read.
+    Moonglow uses the file all the same. Disabled text (`text-off`) is
+    not checked, because it must be faint. If the file does not read,
+    Options tells you why, with the line.
+  - **Save Theme As…** writes the theme in use (Dark, Light, or a theme
+    file) to a new file, with all 90 colors. The file has the name that
+    you give it. Use it as a start for a theme of your own.
+  - **Open Themes Folder** opens the themes folder in your file manager.
+    Moonglow makes the folder if it is not there.
 - **Smooth scrolling** (on): a mouse wheel's notch eases the list or the
   page over a moment. So does a jump (Go to Line, a search result or a
   problem gone to, a row brought into sight). If the option is off, both
@@ -589,7 +626,9 @@ window:
   here, even if the check finds it drawing nothing. A notice under the
   Top Bar then says so, and offers the other backend. OpenGL is not
   offered. Moonglow draws with OpenGL only where nothing else is there:
-  with one sample a pixel, and no anti-aliasing. The choice takes effect
+  with one sample a pixel, and no anti-aliasing. It starts OpenGL's
+  driver only then, and a backend chosen here is the only one it starts.
+  The choice takes effect
   the next time Moonglow starts, and the page says what this run draws
   with. If a backend has no adapter on this machine, Moonglow falls back
   to Automatic, and the log says so. The `WGPU_BACKEND` environment
@@ -758,9 +797,11 @@ edits of them. These questions always ask.
   text (comments, keywords, strings…), and **Background**, with a
   preview. The lines are spaced with the font size: 18 points apart at
   the usual 13. Each color, and the Background, is the theme's unless its
-  **Custom** is checked. Colors that you did not choose follow the Background's
-  lightness. **Reset to Defaults** sets these back. It leaves the
-  indentation alone.
+  **Custom** is checked. A theme file can set these colors too (its
+  `[script]` part, see [Theme Files](#theme-files)). A color that you
+  choose here is used before the theme file's color. Colors that you did
+  not choose follow the Background's lightness. **Reset to Defaults**
+  sets these back. It leaves the indentation alone.
 
 ## Conversation Editor
 
@@ -784,8 +825,10 @@ edits of them. These questions always ask.
 - **NPC Text Color** and **Player Text Color**: by default, red and
   blue. They are darker in the light theme, where a link's lines are a
   darker gray too. Thus they stand out against white as they do against
-  the dark theme's black. **Default** beside a color that you chose goes
-  back to the default color.
+  the dark theme's black. A theme file can set these colors too (its
+  `[conversation]` part, see [Theme Files](#theme-files)). A color that
+  you choose here is used before the theme file's color. **Default**
+  beside a color that you chose goes back to the theme's color.
 
 ### Links
 
@@ -817,7 +860,7 @@ checks** are each enabled plugin's checks. A check that you left out of
 a plugin that is not enabled now stays listed there too, so that you can
 check it again.
 **Also leave out** takes these, separated by commas: haks
-(`tdod_tiles01.hak`), the `override` or `development` folder, resources
+(`tdod_tiles01.hak`), globs of haks (`hak:cep2*`), the `override` or `development` folder, resources
 (a tileset, `ttr01.set`, with its tiles' models, a 2DA, or a model),
 globs of resources (`ashto_*.mdl`, `[tz]cn01.set`), and what only your
 own content has (`references:override`, `references:userpatch`,
@@ -827,12 +870,13 @@ with its extension, and case is not important. It takes `*`, `?`,
 `[abc]`, `[a-z]`, `[!abc]`, and `{a,b}` ([Build, verify and
 test](09-build-and-test.md#verify-module) tells what each one matches).
 If a word is none of these, Moonglow says so under the field, and does
-not keep it. This includes a glob in a hak's name, and a glob that
-Moonglow cannot read (`[tz.set`), with the reason. When a module is
-open, the field shows under it how many resources each glob matches
-(`[tz]cn01.set: 2 resources`). If a word leaves nothing
-out (no resource of the module matches it, or the module has no such
-hak), the field gives a warning. Moonglow keeps the word, because your
+not keep it. This includes a glob in a group, a check, or a category of
+references, and a glob that Moonglow cannot read (`[tz.set`), with the
+reason. When a module is open, the field shows under it how many
+resources or haks each glob matches (`[tz]cn01.set: 2 resources`,
+`hak:cep2*: 16 haks`). If a word leaves nothing out (no resource of the
+module matches it, or no hak of the module does), the field gives a
+warning. Moonglow keeps the word, because your
 list can name content of another module. The project file's `[verify]
 skip` also leaves things out, for the whole team
 ([The project file](03-modules.md#the-project-file-moonglowtoml)).
@@ -1096,6 +1140,72 @@ Moonglow can match a moved instance to its previous settings using a unique
 blueprint and tag. The log lists any retained portal values. Placement, XDATA
 and missing resources still block the reload if the downloaded copies differ.
 The portal account needs permission to reload the area.
+
+## Theme Files
+
+A theme file changes the colors of the Dark theme or of the Light theme.
+It is a text file in TOML, as a project's `moonglow.toml` is. Its name
+ends in `.toml`. Put it in the themes folder. Then choose it in
+**General › Appearance › Theme**. The themes folder is in Moonglow's
+data folder, not in the settings folder:
+
+| System | Themes folder |
+| --- | --- |
+| Linux | `~/.local/share/moonglow/themes` |
+| Windows | `%APPDATA%\Moonglow\themes` |
+| macOS | `~/Library/Application Support/Moonglow/themes` |
+
+An example:
+
+```toml
+name = "Deep Sea"      # the name in the Theme list
+base = "dark"          # the theme that it changes: "dark" or "light"
+
+[colors]               # the interface colors, by name
+panel = "#101d23"
+bar = "#15262d"
+accent = "#4fd1c5"
+accent-fill = "#0f6b63"
+
+[script]               # the script editor's colors (optional)
+comment = "#6fb59a"
+keyword = "#4fd1c5"
+
+[conversation]         # the conversation editor's colors (optional)
+npc = "#ff8f7a"
+pc = "#7fc8ff"
+```
+
+- **`base`** is necessary. A theme file changes only one theme.
+- **`[colors]`** sets any of the 90 colors of the interface, by the
+  name of each. Write each color as `"#rrggbb"`, or as `"#rrggbbaa"`
+  with an opacity. A color that the file does not set keeps the color
+  of the base theme. To see all the names, choose a theme and click
+  **Save Theme As…**. The file that it writes has all 90 names. Some names:
+  `base` (behind the docks), `panel` (the panels and windows), `bar`
+  (the bars and tab bars), `raised` (buttons), `inset` (text fields),
+  `text`, `text-2`, `text-3` (strong to weak text), `accent` (lines
+  and text in the accent color), and `accent-fill` (what is chosen).
+- **`[script]`** sets the script editor's colors: `text`, `comment`,
+  `directive`, `keyword`, `number`, `string`, `constant`, `error`,
+  and `background`.
+- **`[conversation]`** sets the conversation editor's NPC text (`npc`)
+  and player text (`pc`).
+- A color that you choose in Options (Script Editor, Conversation Editor)
+  has priority over the color in the theme file.
+
+When you save a change to the theme file in use, Moonglow uses the
+change in approximately one second. You do not have to open Options
+again. If a name in the file is not the name of a color, Moonglow
+ignores it. The log then shows a warning with the line of the name. If
+Moonglow cannot read the file (a bad TOML line, a bad color, or a bad
+base), Moonglow uses the base theme. The log then shows the line of the
+problem.
+
+Two sample themes, Deep Sea (on the dark theme) and Parchment (on the
+light theme), are in the source code, in
+[docs/themes](https://github.com/jadzziaa/moonglow-toolset/tree/develop/docs/themes).
+Copy one to the themes folder to try it.
 
 ## Where the settings are kept
 

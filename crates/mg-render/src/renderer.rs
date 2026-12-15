@@ -935,6 +935,34 @@ pub struct GameProgram {
 /// What [`GamePipelines`] are kept by ([`Renderer::game_pipelines`]).
 type GamePipelinesKey = (usize, crate::game::Traits, bool, bool, bool, crate::game::GamePass);
 
+/// The tile run's hypotheses of how the client gives a tile's meshes of one
+/// texture their alpha at night (item 6, paper A; first written for the tile
+/// run on branch tile-order-run). Hidden, for the client-render tests only:
+/// [`TileBucket::Today`], the default, draws as every other render does.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum TileBucket {
+    /// Each model's meshes of the same textures with its first one's alpha,
+    /// animated or not (`model::buckets`): Moonglow's reading (A1, B1).
+    #[default]
+    Today,
+    /// No bucket on the tiles of these models (lower case): each mesh its
+    /// own alpha (A0: the stock tiles, not the run's own control tile,
+    /// whose cards the client was read to bucket).
+    Own { models: Vec<String> },
+    /// A mesh whose alpha an animation keys now, or whose bucket's first
+    /// mesh's is, takes its own alpha, animated (B0); still meshes keep
+    /// their bucket.
+    OwnAnimated,
+    /// A bucket of more than one mesh with its first mesh's alpha as the
+    /// model has it, its animation's alpha left out (B2; B3 draws the same
+    /// on the run's tiles, told apart by the run's control C4).
+    File,
+    /// Every tile's mesh naming `texture` with `alpha`, whatever its model:
+    /// one bucket for the area, its first mesh's alpha (Aa, Ab).
+    Area { texture: String, alpha: f32 },
+}
+
 #[derive(Debug)]
 pub struct Renderer {
     /// Where `Some`, each frame lists there the program pairs the game's
@@ -947,6 +975,11 @@ pub struct Renderer {
     /// program doesn't compile (`docs/shaders-proposal.md`, M1). Off by
     /// default.
     pub game_shaders: bool,
+    /// How tiles' meshes of one texture take their alpha: as the client
+    /// does by Moonglow's reading ([`TileBucket::Today`], the default), or
+    /// by one of the tile run's hypotheses (item 6, paper A's tests only).
+    #[doc(hidden)]
+    pub tile_bucket: TileBucket,
     /// Shiny water is drawn by the game's `vswater`/`fswater` too, where
     /// the game's shaders are on ([`GAME_WATER`] by default: on; off,
     /// Moonglow's own water, for comparing).
@@ -1172,6 +1205,10 @@ struct Cache {
     /// The PLTs' palettes, kept while the textures are.
     palettes: Arc<crate::Palettes>,
     slots: HashMap<SlotKey, Arc<Slots>>,
+    /// The models whose meshes' slots have been made, so their MTRs'
+    /// parameters on custom pairs are known before a frame's draws
+    /// ([`crate::game::GameShaders::note_set`]).
+    models_read: std::collections::HashSet<u64>,
     /// The materials, by their places among the renderer's groups
     /// ([`Renderer::groups`]).
     materials: HashMap<MaterialKey, u32>,
@@ -1384,6 +1421,477 @@ pub struct Drawn {
     /// `SORT_APART`, 2,048, of them).
     pub game_solid: usize,
     pub sorted_apart: bool,
+}
+
+/// Immutable built-in WGSL pipelines, bind group layouts, and static buffers
+/// built once per `(color_format, sample_count)` on a [`wgpu::Device`] and
+/// cached on [`Gpu`].
+#[derive(Debug)]
+pub(crate) struct BuiltinPipelines {
+    frame_layout: wgpu::BindGroupLayout,
+    material_layout: wgpu::BindGroupLayout,
+    pipelines: HashMap<(Pass, bool, bool, bool), wgpu::RenderPipeline>,
+    particle_frame_layout: wgpu::BindGroupLayout,
+    particle_depth_layout: wgpu::BindGroupLayout,
+    particle_depth_none: wgpu::BindGroup,
+    particle_pipelines: HashMap<ParticleBlend, wgpu::RenderPipeline>,
+    line_pipeline: wgpu::RenderPipeline,
+    line_copy_pipeline: wgpu::RenderPipeline,
+    fill_pipeline: wgpu::RenderPipeline,
+    box_edge_pipeline: wgpu::RenderPipeline,
+    box_line_pipeline: wgpu::RenderPipeline,
+    box_cube: wgpu::Buffer,
+    env_sampler: wgpu::Sampler,
+}
+
+impl BuiltinPipelines {
+    fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> BuiltinPipelines {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lit"),
+            source: wgpu::ShaderSource::Wgsl(LIT_WGSL.into()),
+        });
+        let uniform = |binding, dynamic| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: dynamic,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[
+                uniform(0, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // (The shadows' mask: [`crate::shadow::Mask`].)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                sampler_entry(2),
+                sampler_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                texture_entry(6),
+                texture_entry(7),
+                texture_entry(8),
+                texture_entry(10),
+                texture_entry(11),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lit"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&material_layout)],
+            immediate_size: 0,
+        });
+        let mut pipelines = HashMap::new();
+        for (pass, skinned, twosided, depth_first) in Pass::ALL
+            .into_iter()
+            .flat_map(|p| [(p, false), (p, true)])
+            .flat_map(|(p, s)| [(p, s, false), (p, s, true)])
+            .flat_map(|(p, s, t)| {
+                // (Only a see-through instance's solid meshes lay their
+                // depth first, in the Blend pass.)
+                let first = (p == Pass::Blend).then_some((p, s, t, true));
+                std::iter::once((p, s, t, false)).chain(first)
+            })
+        {
+            let blend = match pass {
+                Pass::Sky | Pass::Opaque => None,
+                Pass::SkyFade | Pass::Blend | Pass::Fringe => {
+                    Some(wgpu::BlendState::ALPHA_BLENDING)
+                }
+                // (Added as much as its alpha, as the client adds an
+                // additive mesh: `reading_additive_blending`.)
+                Pass::Additive => Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
+            };
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("lit"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
+                    compilation_options: Default::default(),
+                    buffers: if skinned {
+                        &[Some(Vertex::LAYOUT), Some(SkinVertex::LAYOUT)]
+                    } else {
+                        &[Some(Vertex::LAYOUT)]
+                    },
+                },
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: if pass.sky() || twosided { None } else { Some(wgpu::Face::Back) },
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(pass.depth_write()),
+                    depth_compare: Some(pass.depth_compare()),
+                    stencil: Default::default(),
+                    bias: if depth_first {
+                        DEPTH_FIRST_BIAS
+                    } else if matches!(pass, Pass::Additive | Pass::Fringe) {
+                        OVERLAY_DEPTH_BIAS
+                    } else {
+                        Default::default()
+                    },
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        // (A pass that does not blend leaves the picture's
+                        // alpha as the scene cleared it, as the game's
+                        // programs do, `GamePass::write_mask`: what a solid
+                        // draw wrote below opaque, a `vertexalpha` layer's
+                        // or a sky's texture's, made the picture
+                        // see-through there.)
+                        write_mask: match blend {
+                            Some(_) => wgpu::ColorWrites::ALL,
+                            None => wgpu::ColorWrites::COLOR,
+                        },
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            pipelines.insert((pass, skinned, twosided, depth_first), pipeline);
+        }
+        // Particles.
+        let particle_frame_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle frame"),
+                entries: &[uniform(0, false)],
+            });
+        let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("particles"),
+            source: wgpu::ShaderSource::Wgsl(PARTICLE_WGSL.into()),
+        });
+        let particle_depth_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let particle_depth_none = {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("no depth copy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::framebuffer::DEPTH_COPY,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            particle_depth_group(
+                device,
+                &particle_depth_layout,
+                &texture.create_view(&Default::default()),
+            )
+        };
+        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particles"),
+            bind_group_layouts: &[
+                Some(&particle_frame_layout),
+                Some(&material_layout),
+                Some(&particle_depth_layout),
+            ],
+            immediate_size: 0,
+        });
+        let mut particle_pipelines = HashMap::new();
+        for blend in [ParticleBlend::Normal, ParticleBlend::Lighten, ParticleBlend::PunchThrough] {
+            let (entry, state, depth_write) = match blend {
+                ParticleBlend::Normal => {
+                    ("fs_blend", Some(wgpu::BlendState::ALPHA_BLENDING), false)
+                }
+                ParticleBlend::PunchThrough => ("fs_punch", None, true),
+                ParticleBlend::Lighten => (
+                    "fs_add",
+                    Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    false,
+                ),
+            };
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particles"),
+                layout: Some(&particle_layout),
+                vertex: wgpu::VertexState {
+                    module: &particle_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(ParticleVertex::LAYOUT)],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &particle_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: state,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            particle_pipelines.insert(blend, pipeline);
+        }
+        // Lines.
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lines"),
+            source: wgpu::ShaderSource::Wgsl(LINE_WGSL.into()),
+        });
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lines"),
+            bind_group_layouts: &[Some(&particle_frame_layout)],
+            immediate_size: 0,
+        });
+        let line_pipeline_of =
+            |label, entry, fragment, topology, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&line_layout),
+                    vertex: wgpu::VertexState {
+                        module: &line_shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        buffers,
+                    },
+                    primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: sample_count,
+                        ..Default::default()
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &line_shader,
+                        entry_point: Some(fragment),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let line_pipeline = line_pipeline_of(
+            "lines",
+            "vs_main",
+            "fs_main",
+            wgpu::PrimitiveTopology::LineList,
+            &[Some(LineVertex::LAYOUT)],
+        );
+        let line_copy_pipeline = line_pipeline_of(
+            "line copies",
+            "vs_copy",
+            "fs_plain",
+            wgpu::PrimitiveTopology::LineList,
+            &[Some(SHAPE_LAYOUT), Some(LineCopyRaw::LAYOUT)],
+        );
+        let fill_pipeline = line_pipeline_of(
+            "fills",
+            "vs_main",
+            "fs_plain",
+            wgpu::PrimitiveTopology::TriangleList,
+            &[Some(SHAPE_LAYOUT), Some(FillColorRaw::LAYOUT)],
+        );
+        let box_pipeline_of = |label, entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(BOX_CUBE_LAYOUT), Some(BoxRaw::LAYOUT)],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &line_shader,
+                    entry_point: Some("fs_box"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let box_edge_pipeline = box_pipeline_of("box edges", "vs_box_edge");
+        let box_line_pipeline = box_pipeline_of("box lines", "vs_box_line");
+        let box_cube = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("box cube"),
+                contents: bytemuck::cast_slice(&box_cube_vertices()),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
+        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("env"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        BuiltinPipelines {
+            frame_layout,
+            material_layout,
+            pipelines,
+            particle_frame_layout,
+            particle_depth_layout,
+            particle_depth_none,
+            particle_pipelines,
+            line_pipeline,
+            line_copy_pipeline,
+            fill_pipeline,
+            box_edge_pipeline,
+            box_line_pipeline,
+            box_cube,
+            env_sampler,
+        }
+    }
 }
 
 /// A line's end ([`crate::Line`]), in world space.
@@ -1825,17 +2333,31 @@ impl Role {
     }
 }
 
-/// The gray a DDS with the rippling procedure is drawn in, its picture
-/// lost as the client loses it (`batch6_procedure_on_dds`: additive cards
-/// of coals and of floor stones alike, 83 and 92 of 255 at their middles
-/// over the room; this gray draws them 86 and 96, as Moonglow lights them).
+/// The gray Moonglow's own water draws shiny water in where the rippling
+/// procedure would lose its picture (a DDS), opaque: the gray a lost
+/// picture was drawn in before the client's was read (item 6), kept for
+/// that water alone, which the client draws with `fswater` instead.
 pub(crate) const LOST_RIPPLE_GRAY: u8 = 72;
+
+/// The picture a DDS with the rippling procedure is drawn with, its own
+/// lost as the client loses it: mid-gray at half alpha, whatever the
+/// image. Read in the client on standing cards over a backdrop of two
+/// colors (`client_render`'s `item6`, start 3, 2026-12-12): the lava's
+/// DDS and the floor's alike under the lava's TXI, fitted as one color
+/// over the backdrop at one ratio, `a` 0.493 to 0.495 and the color
+/// (130, 129, 127), beside a card of our own of (128, 128, 128) at alpha
+/// 128 read as `a` 0.499 and (128, 128, 131). An additive card adds it by
+/// its alpha (`GamePass::Additive`), half of it: the coals and floor
+/// stones of `batch6_procedure_on_dds` (the client's 83 and 92 at their
+/// middles) about 77 and 86 as Moonglow lights them, against 86 and 96
+/// with the opaque gray of before.
+pub(crate) const LOST_PROCEDURE: [u8; 4] = [129, 129, 129, 128];
 
 /// The picture a texture with the rippling procedure (`proceduretype
 /// arturo`) is drawn with where the procedure doesn't ripple it, as the
 /// client draws it: a DDS (a compressed one: a TGA's or a PLT's picture is
-/// read as RGBA) flat gray ([`LOST_RIPPLE_GRAY`], opaque), its picture lost
-/// whatever it is (`batch6_procedure_on_dds`); with `distort 0`, each
+/// read as RGBA) mid-gray at half alpha ([`LOST_PROCEDURE`]), its picture
+/// lost whatever it is; with `distort 0`, each
 /// channel `c × channelscale + channeltranslate` (`batch6_ripple`; one
 /// level, the texture's largest). `None`: the texture as it is, and so
 /// for shiny water (`bumpmaptexture shinywater`), which EE draws with its
@@ -1851,7 +2373,8 @@ fn procedure_picture(
         return None;
     }
     if texture.format != mg_image::Format::Rgba8 {
-        return Some(lost_ripple_picture());
+        let data = LOST_PROCEDURE.repeat(16);
+        return Some(mg_image::Rgba { width: 4, height: 4, data }.into_texture(true));
     }
     let (scale, translate) = txi.channels()?;
     let mut rgba = texture.to_rgba();
@@ -1884,6 +2407,10 @@ fn ripple_of(texture: &mg_image::Texture, txi: &mg_image::txi::Txi) -> Option<(f
     let push = 0.58 * amplitude / texture.width.max(1) as f32;
     Some((push, 0.18 * speed.max(0.0).powf(0.83)))
 }
+
+/// An MTR's parameters the game's stock programs leave unread, which only a
+/// custom pair is given ([`Renderer::slots`]).
+const STOCK_IGNORED: [&str; 2] = ["Specularity", "Roughness"];
 
 /// A texture uploaded; or, where the GPU refused it, `None`, said.
 fn refused(name: &str, uploaded: Result<GpuTexture, String>) -> Option<GpuTexture> {
@@ -2104,431 +2631,23 @@ impl Renderer {
     pub fn new(gpu: &Gpu, color_format: wgpu::TextureFormat, sample_count: u32) -> Renderer {
         let sample_count = gpu.samples(sample_count);
         let device = &gpu.device;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lit"),
-            source: wgpu::ShaderSource::Wgsl(LIT_WGSL.into()),
+        let builtins = gpu.builtins.get_or_build((color_format, sample_count), || {
+            BuiltinPipelines::new(device, color_format, sample_count)
         });
-        let uniform = |binding, dynamic| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: dynamic,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame"),
-            entries: &[
-                uniform(0, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // (The shadows' mask: [`crate::shadow::Mask`].)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("material"),
-            entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                sampler_entry(2),
-                sampler_entry(3),
-                texture_entry(4),
-                texture_entry(5),
-                texture_entry(6),
-                texture_entry(7),
-                texture_entry(8),
-                texture_entry(10),
-                texture_entry(11),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lit"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&material_layout)],
-            immediate_size: 0,
-        });
-        let mut pipelines = HashMap::new();
-        for (pass, skinned, twosided, depth_first) in Pass::ALL
-            .into_iter()
-            .flat_map(|p| [(p, false), (p, true)])
-            .flat_map(|(p, s)| [(p, s, false), (p, s, true)])
-            .flat_map(|(p, s, t)| {
-                // (Only a see-through instance's solid meshes lay their
-                // depth first, in the Blend pass.)
-                let first = (p == Pass::Blend).then_some((p, s, t, true));
-                std::iter::once((p, s, t, false)).chain(first)
-            })
-        {
-            let blend = match pass {
-                Pass::Sky | Pass::Opaque => None,
-                Pass::SkyFade | Pass::Blend | Pass::Fringe => {
-                    Some(wgpu::BlendState::ALPHA_BLENDING)
-                }
-                // (Added as much as its alpha, as the client adds an
-                // additive mesh: `reading_additive_blending`.)
-                Pass::Additive => Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::OVER,
-                }),
-            };
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("lit"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
-                    compilation_options: Default::default(),
-                    buffers: if skinned {
-                        &[Some(Vertex::LAYOUT), Some(SkinVertex::LAYOUT)]
-                    } else {
-                        &[Some(Vertex::LAYOUT)]
-                    },
-                },
-                primitive: wgpu::PrimitiveState {
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: if pass.sky() || twosided { None } else { Some(wgpu::Face::Back) },
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(pass.depth_write()),
-                    depth_compare: Some(pass.depth_compare()),
-                    stencil: Default::default(),
-                    bias: if depth_first {
-                        DEPTH_FIRST_BIAS
-                    } else if matches!(pass, Pass::Additive | Pass::Fringe) {
-                        OVERLAY_DEPTH_BIAS
-                    } else {
-                        Default::default()
-                    },
-                }),
-                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend,
-                        // (A pass that doesn't blend leaves the picture's
-                        // alpha as the scene cleared it, as the game's
-                        // programs' do, `GamePass::write_mask`: what a
-                        // solid draw wrote below opaque, a `vertexalpha`
-                        // layer's or a sky's texture's, made the picture
-                        // see-through there.)
-                        write_mask: match blend {
-                            Some(_) => wgpu::ColorWrites::ALL,
-                            None => wgpu::ColorWrites::COLOR,
-                        },
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            pipelines.insert((pass, skinned, twosided, depth_first), pipeline);
-        }
-        // Particles.
-        let particle_frame_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("particle frame"),
-                entries: &[uniform(0, false)],
-            });
-        let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("particles"),
-            source: wgpu::ShaderSource::Wgsl(PARTICLE_WGSL.into()),
-        });
-        let particle_depth_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("particle depth"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
-        let particle_depth_none = {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("no depth copy"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: crate::framebuffer::DEPTH_COPY,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            particle_depth_group(
-                device,
-                &particle_depth_layout,
-                &texture.create_view(&Default::default()),
-            )
-        };
-        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("particles"),
-            bind_group_layouts: &[
-                Some(&particle_frame_layout),
-                Some(&material_layout),
-                Some(&particle_depth_layout),
-            ],
-            immediate_size: 0,
-        });
-        let mut particle_pipelines = HashMap::new();
-        for blend in [ParticleBlend::Normal, ParticleBlend::Lighten, ParticleBlend::PunchThrough] {
-            let (entry, state, depth_write) = match blend {
-                ParticleBlend::Normal => {
-                    ("fs_blend", Some(wgpu::BlendState::ALPHA_BLENDING), false)
-                }
-                ParticleBlend::PunchThrough => ("fs_punch", None, true),
-                ParticleBlend::Lighten => (
-                    "fs_add",
-                    Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent::OVER,
-                    }),
-                    false,
-                ),
-            };
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("particles"),
-                layout: Some(&particle_layout),
-                vertex: wgpu::VertexState {
-                    module: &particle_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(ParticleVertex::LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &particle_shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: state,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            particle_pipelines.insert(blend, pipeline);
-        }
-        // Lines.
-        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lines"),
-            source: wgpu::ShaderSource::Wgsl(LINE_WGSL.into()),
-        });
-        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lines"),
-            bind_group_layouts: &[Some(&particle_frame_layout)],
-            immediate_size: 0,
-        });
-        // The lines and the copies of a shape's lines: one pipeline but for
-        // the vertex entry point and its buffers (where the ends are), and
-        // the fragment's: the grid's fading with the fog, the copies'
-        // (Sound Ranges) not.
-        let line_pipeline_of =
-            |label, entry, fragment, topology, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&line_layout),
-                    vertex: wgpu::VertexState {
-                        module: &line_shader,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        buffers,
-                    },
-                    primitive: wgpu::PrimitiveState { topology, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(false),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: sample_count,
-                        ..Default::default()
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &line_shader,
-                        entry_point: Some(fragment),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: color_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let line_pipeline = line_pipeline_of(
-            "lines",
-            "vs_main",
-            "fs_main",
-            wgpu::PrimitiveTopology::LineList,
-            &[Some(LineVertex::LAYOUT)],
-        );
-        let line_copy_pipeline = line_pipeline_of(
-            "line copies",
-            "vs_copy",
-            "fs_plain",
-            wgpu::PrimitiveTopology::LineList,
-            &[Some(SHAPE_LAYOUT), Some(LineCopyRaw::LAYOUT)],
-        );
-        // The fills: triangles, the lines' vertex entry point (a corner and
-        // a color) and plain fragment, blended and tested as they are.
-        let fill_pipeline = line_pipeline_of(
-            "fills",
-            "vs_main",
-            "fs_plain",
-            wgpu::PrimitiveTopology::TriangleList,
-            &[Some(SHAPE_LAYOUT), Some(FillColorRaw::LAYOUT)],
-        );
-        // The boxes: the lines' shader and blending, over everything (no
-        // depth test), each edge a quad of two triangles; their edges and
-        // their lines by two vertex entry points.
-        let box_pipeline_of = |label, entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&line_layout),
-                vertex: wgpu::VertexState {
-                    module: &line_shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(BOX_CUBE_LAYOUT), Some(BoxRaw::LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &line_shader,
-                    entry_point: Some("fs_box"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let box_edge_pipeline = box_pipeline_of("box edges", "vs_box_edge");
-        let box_line_pipeline = box_pipeline_of("box lines", "vs_box_line");
-        let box_cube = {
-            use wgpu::util::DeviceExt;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("box cube"),
-                contents: bytemuck::cast_slice(&box_cube_vertices()),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
-        };
+        let frame_layout = builtins.frame_layout.clone();
+        let material_layout = builtins.material_layout.clone();
+        let pipelines = builtins.pipelines.clone();
+        let particle_frame_layout = builtins.particle_frame_layout.clone();
+        let particle_depth_layout = builtins.particle_depth_layout.clone();
+        let particle_depth_none = builtins.particle_depth_none.clone();
+        let particle_pipelines = builtins.particle_pipelines.clone();
+        let line_pipeline = builtins.line_pipeline.clone();
+        let line_copy_pipeline = builtins.line_copy_pipeline.clone();
+        let fill_pipeline = builtins.fill_pipeline.clone();
+        let box_edge_pipeline = builtins.box_edge_pipeline.clone();
+        let box_line_pipeline = builtins.box_line_pipeline.clone();
+        let box_cube = builtins.box_cube.clone();
+        let env_sampler = builtins.env_sampler.clone();
         let buffer = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -2551,15 +2670,6 @@ impl Renderer {
                 resource: frame_buffer.as_entire_binding(),
             }],
         });
-        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("env"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
         let particle_keys = std::array::from_fn(|rank| {
             let blend = match rank {
                 0 => ParticleBlend::PunchThrough,
@@ -2579,6 +2689,7 @@ impl Renderer {
         Renderer {
             game_programs: None,
             game_shaders: false,
+            tile_bucket: TileBucket::Today,
             game_water: GAME_WATER,
             game_background: false,
             soft_particles: true,
@@ -3094,6 +3205,19 @@ impl Renderer {
                 // Its lightmap is where the other pair has its flow map.
                 out.names[6] = out.names[7].take();
             }
+            if out.custom.is_none() {
+                // The stock programs take neither: the client draws a card
+                // of `Specularity` and `Roughness` (written `1` or `1.0`),
+                // or `Roughness` alone, as one without, where a custom
+                // pair's own parameter is read (`client_render`'s
+                // `item6d`, 2026-12-12: 0 px apart, cards with no render
+                // hint; the owner's ruling extends it to every stock
+                // program).
+                out.specularity = 0.0;
+                out.roughness = 0.0;
+                out.params
+                    .retain(|(n, _)| !STOCK_IGNORED.iter().any(|i| n.eq_ignore_ascii_case(i)));
+            }
         }
         out.normal_variant = mat.normal_mapped
             || mtr.as_ref().is_some_and(|m| m.renderhint != mg_image::mtr::RenderHint::None);
@@ -3110,6 +3234,9 @@ impl Renderer {
             for name in &mut out.names[from..] {
                 *name = None;
             }
+        }
+        if let Some(pair) = &out.custom {
+            self.game.note_set(pair, &out.params);
         }
         let out = Arc::new(out);
         self.cache.slots.insert(key, out.clone());
@@ -3650,6 +3777,15 @@ impl Renderer {
         self.reader.as_ref().map_or(0, |r| r.asked.len())
     }
 
+    /// Takes the game's pipelines made apart since the last frame now, not
+    /// at the next frame drawn, and says how many asked for are still being
+    /// made: a view whose picture waits for them draws it again at once
+    /// when none is, as for the textures ([`Renderer::textures_still_read`]).
+    pub fn programs_still_made(&mut self) -> usize {
+        self.game.poll();
+        self.game.busy()
+    }
+
     /// Takes what was read and made apart since the last frame (the
     /// textures, the game's pipelines) now, not at the next frame drawn:
     /// [`Renderer::progress`] then counts it, for a picture that waits for
@@ -4045,6 +4181,16 @@ impl Renderer {
         if let Some(list) = &mut self.game_programs {
             list.clear();
         }
+        // (Every mesh's slots of a model new to the renderer made first:
+        // what its MTRs set on a custom pair is then known before any of
+        // the frame's draws is written, whatever their order.)
+        for inst in sky.iter().chain(fade.iter().map(|(s, _)| s)).chain(&scene.instances) {
+            if self.cache.models_read.insert(inst.model.id) {
+                for mesh in &inst.model.meshes {
+                    let _ = self.slots(assets, &mesh.material);
+                }
+            }
+        }
         // (instance, sky, sky fade colour)
         let all = sky
             .iter()
@@ -4095,14 +4241,57 @@ impl Renderer {
                     // meshes of the same textures with the first one's alpha,
                     // and so its blending and `NO_DISCARD`, as the client
                     // draws them in one bucket.)
-                    let lead = if inst.tile || inst.receives_shadows { mesh.bucket } else { j };
-                    let alpha = if lead == j {
+                    // (The tile run's hypotheses, paper A's tests only:
+                    // [`TileBucket`].)
+                    let keyed = |k: usize| {
+                        inst.state
+                            .as_ref()
+                            .and_then(|s| s.meshes.get(k))
+                            .is_some_and(|r| r.alpha.is_some())
+                    };
+                    let lead = match &self.tile_bucket {
+                        TileBucket::Own { models }
+                            if inst.tile
+                                && models.contains(&inst.model.model.name.to_ascii_lowercase()) =>
+                        {
+                            j
+                        }
+                        TileBucket::OwnAnimated
+                            if inst.tile && (keyed(j) || keyed(mesh.bucket)) =>
+                        {
+                            j
+                        }
+                        _ if inst.tile || inst.receives_shadows => mesh.bucket,
+                        _ => j,
+                    };
+                    let today = if lead == j {
                         replaced.and_then(|r| r.alpha).unwrap_or(mesh.material.alpha)
                     } else {
                         let first = inst.state.as_ref().and_then(|s| s.meshes.get(lead));
                         let material =
                             inst.model.meshes.get(lead).map_or(1.0, |m| m.material.alpha);
                         first.and_then(|r| r.alpha).unwrap_or(material)
+                    };
+                    let shared = || {
+                        lead != j
+                            || inst
+                                .model
+                                .meshes
+                                .iter()
+                                .enumerate()
+                                .any(|(k, m)| k != j && m.bucket == j)
+                    };
+                    let alpha = match &self.tile_bucket {
+                        TileBucket::Area { texture, alpha }
+                            if inst.tile
+                                && mesh.material.texture.as_deref() == Some(texture.as_str()) =>
+                        {
+                            *alpha
+                        }
+                        TileBucket::File if inst.tile && shared() => {
+                            inst.model.meshes.get(lead).map_or(1.0, |m| m.material.alpha)
+                        }
+                        _ => today,
                     } * inst.opacity;
                     // (Wholly see-through, or left out (Fade Geometry's): nothing
                     // to draw.)
@@ -6280,7 +6469,7 @@ fn stamp(encoder: &mut wgpu::CommandEncoder, queries: &wgpu::QuerySet, index: u3
 
 #[cfg(test)]
 mod tests {
-    use super::{LOST_RIPPLE_GRAY, procedure_picture, ripple_of};
+    use super::{LOST_PROCEDURE, procedure_picture, ripple_of};
     use glam::{Mat4, Vec3};
 
     /// The material a mesh is drawn with under its object's replacements,
@@ -6743,7 +6932,7 @@ mod tests {
                 })
             }
         }
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let read = |name: &str, role: Role, on: bool| {
             gpu.set_compress_read_textures(on);
             let e = load_texture(&gpu, &Pictures, name, &Default::default(), role).unwrap();
@@ -6804,7 +6993,7 @@ mod tests {
     /// for good, and the search for a set grew with them.
     #[test]
     fn what_the_surfaces_are_kept_by_goes_with_them() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let mut r = super::Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, 1);
         let tint = mg_image::mtr::MaterialValue {
             material: None,
@@ -7062,8 +7251,8 @@ mod tests {
         }
     }
 
-    /// A DDS with the rippling procedure is drawn flat gray, its picture
-    /// lost, as the client draws one (`batch6_procedure_on_dds`), unless it
+    /// A DDS with the rippling procedure is drawn mid-gray at half alpha,
+    /// its picture lost, as the client draws one (`item6`, start 3), unless it
     /// is shiny water; a TGA's
     /// picture ripples; with `distort 0` the channels are scaled and moved
     /// (the zombie's scale 0 and translation 1: white, `batch6_ripple`).
@@ -7076,8 +7265,8 @@ mod tests {
         let dds = mg_image::Texture { format: mg_image::Format::Bc3, ..tga.clone() };
         assert!(procedure_picture(&tga, &rippling).is_none(), "a TGA's picture ripples");
         let flat = procedure_picture(&dds, &rippling).unwrap().to_rgba();
-        let g = LOST_RIPPLE_GRAY;
-        assert!(flat.data.as_chunks::<4>().0.iter().all(|p| *p == [g, g, g, 255]));
+        assert!(flat.data.as_chunks::<4>().0.iter().all(|p| *p == LOST_PROCEDURE));
+        assert!(procedure_picture(&dds, &rippling).unwrap().has_alpha, "drawn by its alpha");
         assert!(procedure_picture(&dds, &txi("blending additive\n")).is_none());
         // (Shiny water keeps its picture: its alpha is the water's clarity.)
         let water = txi("bumpmaptexture shinywater\nproceduretype arturo\ndistort 1\n");

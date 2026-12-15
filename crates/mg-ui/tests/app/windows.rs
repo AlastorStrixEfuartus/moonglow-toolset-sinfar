@@ -951,7 +951,7 @@ fn kind_last_put(mode: Mode) {
     open(&mut h, Tab::Factions);
     assert_eq!(in_main(&h, &Tab::Factions), Some(at_first));
     // Moved (done here on the dock itself): dragged into the main pane, or
-    // out to a window of its own (as Eject or a drag out does).
+    // out to a window of its own (as Move to New Window or a drag out does).
     let dock = &mut h.state_mut().dock;
     let from = dock.find_tab(&Tab::Factions).unwrap();
     dock.remove_tab(from);
@@ -1173,7 +1173,11 @@ fn views_draw_nothing_over_anything_else() {
         h.state_mut().actions.push(mg_ui::Action::RenameDialog(hello));
         look(&mut h, "Rename");
         h.state_mut().rename = None;
-        let clip = mg_ui::area_view::ObjectClip { objects: Vec::new(), anchor: glam::Vec3::ZERO };
+        let clip = mg_ui::area_view::ObjectClip {
+            objects: Vec::new(),
+            comments: Vec::new(),
+            anchor: glam::Vec3::ZERO,
+        };
         h.state_mut().prefab_save = Some(("Gate".into(), clip));
         look(&mut h, "Save as Prefab");
         h.state_mut().prefab_save = None;

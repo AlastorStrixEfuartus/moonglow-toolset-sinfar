@@ -116,6 +116,9 @@ pub struct CellState {
     pub cursor: bool,
     /// The grid has the keys.
     pub keys: bool,
+    /// The context menu's key was pressed with the grid's keys and this
+    /// is the cursor's cell: its menu opens ([`crate::context_menu_keyed`]).
+    pub menu: bool,
 }
 
 /// A name's lines by the name rule (the owner's of 2026-11-10): a name
@@ -699,6 +702,32 @@ pub struct GridOutput {
     pub keys: bool,
 }
 
+/// The width for a grid at `ui`'s cursor in a list whose rows start at
+/// `left`: the row's visible width less the grid's indent from `left`
+/// again, so a grid indented under its heading keeps the same margin on
+/// its right and stands in the middle of the list.
+pub fn centered_room(ui: &Ui, left: f32) -> f32 {
+    let from = ui.cursor().left();
+    let seen = ui.clip_rect().right() - from;
+    let indent = (from - left).max(0.0);
+    (ui.available_width().min(seen) - indent).max(1.0)
+}
+
+/// Where the grid with the keyboard focus is kept, with the pass it was
+/// shown in ([`grid_has_focus`]).
+const FOCUSED_GRID: &str = "mg-uikit-focused-grid";
+
+/// Whether the keyboard focus is a grid's, shown this pass or the last.
+/// A grid takes the arrows, Page Up, Page Down, Home, End, Enter, and
+/// Space, not the letters: a view under it still takes those (W, A, S,
+/// and D move an area's camera with a tile's picture chosen).
+pub fn grid_has_focus(ctx: &egui::Context) -> bool {
+    let Some(focused) = ctx.memory(|m| m.focused()) else { return false };
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(Id, u64)>(Id::unique(FOCUSED_GRID)))
+        .is_some_and(|(id, shown)| id == focused && shown + 1 >= pass)
+}
+
 /// A grid's keys' cursor kept from frame to frame, with what it was kept
 /// for: the one chosen the grid was given, its count, the pass.
 #[derive(Clone, Copy)]
@@ -859,6 +888,8 @@ impl GalleryGrid {
         said_as_list(ui.ctx(), id, self.count);
         let keys = grid.has_focus() && self.keys_allowed;
         if grid.has_focus() {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(Id::unique(FOCUSED_GRID), (id, pass)));
             let filter = egui::EventFilter {
                 horizontal_arrows: true,
                 vertical_arrows: true,
@@ -911,7 +942,23 @@ impl GalleryGrid {
             if act {
                 out.activated = cursor;
             }
+            // The context menu's key: the cursor's cell's menu, the cell
+            // brought into sight (and its menu opened as it is drawn,
+            // in a pass or two).
+            if let Some(at) = cursor
+                && ui.input_mut(crate::take_menu_key)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                ui.data_mut(|d| d.insert_temp(id.with("menu"), (at, pass)));
+                let at = layout.rect(rect.min, at).expand2(vec2(0.0, RING_ROOM));
+                ui.scroll_to_rect(at, None);
+            }
         }
+        // (The menu asked for: its cell's while it is the cursor's, until
+        // drawn; let go after a few passes, never opened out of the blue.)
+        let pass = ui.ctx().cumulative_pass_nr();
+        let asked: Option<(usize, u64)> = ui.data(|d| d.get_temp(id.with("menu")));
+        let menu_at = asked.filter(|(at, p)| cursor == Some(*at) && p + 3 >= pass).map(|a| a.0);
         // The rows in sight, and those ahead.
         let clip = ui.clip_rect();
         let rows = layout.rows_in(rect.top(), clip.y_range(), self.count);
@@ -925,9 +972,14 @@ impl GalleryGrid {
             if r.clicked() || r.drag_started() {
                 clicked = Some(index);
             }
-            let state = CellState { hovered: r.hovered(), cursor: cursor == Some(index), keys };
+            let menu = menu_at == Some(index);
+            let state =
+                CellState { hovered: r.hovered(), cursor: cursor == Some(index), keys, menu };
             cell(ui, index, at, layout.tile, &r, state);
             said_in_list(ui.ctx(), r.id, index, self.count);
+        }
+        if asked.is_some() && menu_at.is_none_or(|at| out.drawn.contains(&at)) {
+            ui.data_mut(|d| d.remove::<(usize, u64)>(id.with("menu")));
         }
         // A cell clicked takes the keys' cursor, and the grid the keys.
         if let Some(i) = clicked {
@@ -1078,6 +1130,34 @@ mod tests {
     /// Every character 7 points wide, an ellipsis too.
     fn fixed(s: &str) -> f32 {
         7.0 * s.chars().count() as f32
+    }
+
+    /// The context menu's key on a grid whose cursor's cell is out of
+    /// sight brings the cell into sight and opens its menu there.
+    #[test]
+    fn the_menu_key_opens_the_cursor_s_cell_s_menu_out_of_sight() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 200.0)).build_ui(|ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let grid = GalleryGrid::new(Id::unique("grid"), 60, 64.0).cursor(Some(50));
+                grid.name("Pictures").show(ui, |_, i, _, _, r, state| {
+                    crate::context_menu_keyed(r, state.menu, |ui| {
+                        let _ = ui.button(format!("Menu of {i}"));
+                    });
+                });
+            });
+        });
+        h.run();
+        h.get_by_label("Pictures").focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+        for _ in 0..6 {
+            h.run();
+        }
+        let row = h.get_by_label("Menu of 50");
+        assert!(row.accesskit_node().is_focused(), "its first row has the keys");
+        assert!(h.query_by_label_contains("Menu of 4").is_none(), "only the cursor's");
+        assert!(h.query_by_label("Menu of 0").is_none());
     }
 
     #[test]

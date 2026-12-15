@@ -3,7 +3,12 @@ type: Manual Page
 title: Blueprints
 description: Blueprints - the palettes in the Right Dock (types, Standard and Custom, search, List and Gallery, Group by, categories, the right-click menu), the Appearance Gallery, the blueprint editors (header with OK and Cancel, the page rail and pages on one scroll, sections in columns, each kind's pages including a creature's Sound set and Faction on Basic, the project's names, tooltips, and hidden fields, the project's variables as fields on the Project Variables page, pages that plugins add), the wizards, Update Instances, and instances in the Properties panel.
 tags: [manual, blueprints, palettes]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-06T16:08:41Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-14T12:07:37Z }
+status: stable
+stale_after: 2027-03-13T00:00:00Z
+sources:
+  - { id: comments, resource: crates/mg-edit/src/comments.rs }
+  - { id: inventory, resource: crates/mg-ui/src/blueprint/inventory.rs, item_list }
 ---
 
 # Blueprints
@@ -377,6 +382,43 @@ removed category had only when the later numbers are taken.
 - **Use the Game's Categories** drops the module's list.
 - Aurora also reads custom categories from palette files kept in a
   module. Thus the module's categories should show there as they are.
+  Aurora shows each level of the list by name.
+
+**New Palette…** (in the Categories window) starts the list of
+categories again. Choose where it starts from:
+
+- **Nothing**: a list with one category. Its name is "Unsorted", but you
+  can type another name in **First category**.
+- **The game's categories**: the list that the game and the haks give.
+- **A skeleton file**: click **Choose File…** to choose a skeleton
+  (`placeablepal.itp` for placeables, and so on), or a module (`.mod`) or
+  a hak that has one. Click **Choose Module Folder…** for a module that
+  is kept as a folder. Moonglow keeps the file as it is. A file of
+  another type, or a file with blueprints in it (a standard or custom
+  palette), is refused. The window tells you why.
+
+The module's blueprints of the type keep their category numbers. If the
+new list does not have the number of a blueprint, the blueprint moves
+to the first category of the new list. The window tells how many
+blueprints move, and to which category, before you click **Make**. If
+you start from the game's categories, no blueprint moves. In that case,
+the window tells how many blueprints are in categories that the game
+does not have: these blueprints leave the custom palette, as with **Use
+the Game's Categories**. A hidden blueprint (category 255) stays hidden.
+The blueprints of the haks do not move: if the new list does not have
+their category, they are not in the custom palette.
+
+If the module already has its own list for the type, the window tells
+you that New Palette replaces it, and **Make** asks first. Click
+**Replace** to continue. **Cancel** changes nothing. If the Categories
+window has changes, click OK or Cancel there first.
+
+**Make** keeps the new list in the module, and moves the blueprints, as
+one step. Undo puts back the list and the category of each blueprint.
+Then the Categories window shows the new list. When you save, the
+custom palette follows the new list. The Standard palette does not
+change. Aurora reads a list from nothing and a list from a file, with
+the moved blueprints in them, as Moonglow makes them.
 
 ### Choosing, placing and the keys
 
@@ -489,6 +531,27 @@ item says what the command leads to:
 
 - **Edit**: opens a custom blueprint in its editor. You can also
   double-click it.
+- **View**: opens one of the game's blueprints for viewing, page by page,
+  as its editor shows it. You can also double-click it. You cannot
+  change it there:
+  - Its fields are dimmed and do not accept typing. But you can select
+    and copy their text: click in a field, then Ctrl+A, Ctrl+C. You can
+    still type in a list's **Find**.
+  - You can still look through its pages and lists.
+  - If you try a change, Moonglow refuses it, with a note that offers
+    **Edit Copy…**.
+- **Preview**: shows the blueprint in the model viewer.
+- **Open in Moonglow Viewer**: shows a creature, item, placeable, or
+  door blueprint in Moonglow Viewer, with the files of the module and
+  its haks. The item is gray on other blueprints. See [Open in Moonglow
+  Viewer](02-main-window.md#open-in-moonglow-viewer).
+  - Moonglow stands up an item that is modeled lying down (a sword).
+  - A helmet and a shield show as worn. A shield shows from its front.
+  - A blueprint without a model (a store, a sound, a trigger, a
+    waypoint, an encounter) shows its fields instead. A store also
+    shows what it sells, page by page.
+- **Find References**: opens a **References** tab that lists where the
+  module places or names the blueprint. Each line goes to its place.
 - **Replace Selected › Replace Selected with This**: the objects of that
   type selected in the area become objects of this blueprint. Moonglow
   makes them as [Update Instances](#update-instances) makes them.
@@ -509,19 +572,10 @@ item says what the command leads to:
   its transform, as it does when you check Static. Moonglow leaves
   locked objects as they are. One Undo puts the old objects back. With the Gallery, this command swaps a placed object for a neighboring
   one in one or two clicks.
-- **View**: opens one of the game's blueprints for viewing, page by page,
-  as its editor shows it. You can also double-click it. You cannot
-  change it there:
-  - Its fields are dimmed and do not accept typing. But you can select
-    and copy their text: click in a field, then Ctrl+A, Ctrl+C. You can
-    still type in a list's **Find**.
-  - You can still look through its pages and lists.
-  - If you try a change, Moonglow refuses it, with a note that offers
-    **Edit Copy…**.
+- **Update Instances** (for custom blueprints): remakes the objects
+  placed from the blueprint ([below](#update-instances)).
 - **Copy › Copy ResRef** and **Copy › Copy Tag**: copy the blueprint's
   ResRef or tag, to paste (in a script), without opening it.
-- **Export…** (for a custom blueprint, or the several selected): opens
-  the Export window with them chosen, as File › Export… does.
 - **Edit Copy…**: copies any blueprint, standard or custom, into the
   module as a new custom blueprint, and opens it. First it asks for the
   copy's ResRef and Tag. It offers a free ResRef. Where you have a
@@ -534,11 +588,16 @@ item says what the command leads to:
   - The window's **Cancel** (or Escape) takes the copy back, with what
     you changed in it. This is one step that Undo takes back. Thus a
     copy made only to try something leaves nothing behind, as in Aurora.
-  - The module tree's **Copy…** of a blueprint does the same. An area
+  - The module tree's **Edit Copy…** of a blueprint does the same. An area
     object's **Add to Palette** also does the same, for the new
     blueprint and the object that Moonglow names for it.
   - A wizard makes its blueprint at **Finish**. The blueprint stays if
     you cancel the window that the wizard opens, as in Aurora.
+- **New Creature…** (or the kind shown): see above.
+- **Add to Favorites** (or **Remove from Favorites**).
+- **Export…** (for a custom blueprint, or the several selected): opens
+  the Export window with them chosen, as File › Export… does.
+- The plugins' commands for the type.
 - **Delete**: removes a custom blueprint from the module (or the several
   selected: **Delete N**). This is one step that Undo takes back. If
   objects are placed from the blueprint, a window asks first. It lists
@@ -560,21 +619,7 @@ item says what the command leads to:
   **Delete…** of a blueprint (or of several resources, with blueprints
   among them) offers the same choice in its own window ([The main
   window](02-main-window.md)).
-- **Preview**: shows the blueprint in the model viewer.
-  - Moonglow stands up an item that is modeled lying down (a sword).
-  - A helmet and a shield show as worn. A shield shows from its front.
-  - A blueprint without a model (a store, a sound, a trigger, a
-    waypoint, an encounter) shows its fields instead. A store also
-    shows what it sells, page by page.
-- **Update Instances** (for custom blueprints): remakes the objects
-  placed from the blueprint ([below](#update-instances)).
-- The same menu also has these commands:
-  - **Add to Favorites** (or **Remove from Favorites**).
-  - **Find References**: opens a **References** tab that lists where
-    the module places or names the blueprint. Each line goes to its
-    place.
-  - **Remove from Palette** (above).
-  - The plugins' commands for the type, last.
+- **Remove from Palette** (above).
 
 ### The Appearance Gallery
 
@@ -646,13 +691,14 @@ for example "Textures (7, 2 missing)". A model that is found nowhere
 shows in red above the list.
 
 A long line is cut short. Hold the pointer on it to see all of it.
-Right-click a name to copy it (**Copy Name**), or to copy all the names,
-one on each line (**Copy All Names**). Moonglow reads the textures one
-time for each appearance that you choose. It reads them again when the
-game data changes, for example when you add a hak or use **Reload
-Resources**. Like the Preview, the list shows the module's files as the
-game data has them. The list is the same as the list that
-`mg model-files` gives for the model.
+Right-click a name for its menu. **Open in Moonglow Viewer** shows the
+texture in Moonglow Viewer. **Copy Name** copies the name, and **Copy All
+Names** copies all the names, one on each line. Moonglow reads the
+textures one time for each appearance that you choose. It reads them
+again when the game data changes, for example when you add a hak or use
+**Reload Resources**. Like the Preview, the list shows the module's files
+as the game data has them. The list is the same as the list that `mg
+model-files` gives for the model.
 
 When the tab floats, it takes the two panels into its own window.
 
@@ -661,7 +707,10 @@ actions that are true at the moment:
 
 - Click: Give the appearance, or Take to place.
 - Right Click: Menu, where the menu's **Give to the Selection** gives
-  the appearance.
+  the appearance. **Open in Moonglow Viewer** on the menu shows the
+  appearance in Moonglow Viewer, as a blueprint that Moonglow makes for
+  it (see [Open in Moonglow
+  Viewer](02-main-window.md#open-in-moonglow-viewer)).
 - Drag: Place in an area.
 - Double Click, and the wizard it opens.
 
@@ -812,22 +861,45 @@ Properties are also for one object at a time.
 A placeable's and an item's blueprints have Scale too, and the game
 gives it to what it creates from them. A carried item has no Scale. A door has no Scale.
 
-Scale is a slider from 0.25 to 4, and a number field that takes 0.01 to
-100. If the value is past the ends of the slider, the slider shows it at
-its end and does not change it. It is the Scale of **Adjust
-Location…**, and Moonglow writes it in the same way. The area's view
-shows the scale while you drag the slider. When you release the slider,
-that is one undoable step. With several objects, Moonglow sets the
-scale on each. The rest of each object's visual transform (its turn,
+The row has these controls:
+
+- A slider from 0.25 to 4. It sets `ScaleX`. If the value is past the
+  ends of the slider, the slider shows it at its end and does not change
+  it. The area's view shows the scale while you drag the slider.
+- A lock, beside the slider.
+- Three number fields, **ScaleX**, **ScaleY**, and **ScaleZ**. Each
+  takes 0.01 to 100.
+
+The game draws `ScaleX` on all three axes. It ignores `ScaleY` and
+`ScaleZ`. Moonglow draws the same.
+
+- **Lock on:** a change to the slider or to one field sets all three
+  values to the new value.
+- **Lock off:** each field sets only its own value. The slider sets only
+  `ScaleX`.
+
+When the row opens, the lock is on if the three values are equal, and
+off if they are different. With several objects, the lock is on only if
+the three values of each object are equal. The lock is a setting of the
+view. It writes nothing to the file.
+
+Each change is one undoable step. The step has the name of the row
+(**Scale**, or the project's name for it). With the lock off, the name
+also gives the axis, for example **Scale Y**. With several objects,
+Moonglow sets the value on each, and **≠** marks a field in which the
+objects differ. The rest of each object's visual transform (its turn,
 its offset, its head's own scale) stays.
 
-If you set the scale to 1, and the scale was all that the transform
-said, nothing of it is left in the file. A placed object whose
+**Adjust Location…** has one **Scale** field. It shows `ScaleX`, and a
+change to it sets all three values, as in Aurora. The scale handle and
+**Ctrl** + wheel in the area's view do the same.
+
+If you set all three values to 1, and the scale was all that the
+transform said, nothing of it is left in the file. A placed object whose
 blueprint has a transform keeps an entry that says 1, so that Update
 Instances leaves it at 1. A static placeable takes no scale: the game
 draws it at its own size. If the file's `ScaleY` or `ScaleZ` is not the
-same as its `ScaleX`, the page says that the game scales by `ScaleX`
-only.
+same as its `ScaleX`, the page also says so below the form.
 
 The **Preview** and the palette's picture fit the model to their
 window, so the scale does not show there. Look at the area instead.
@@ -1004,8 +1076,8 @@ window of its own, as **Tools › Options › General › Open editors** says
   rest to the pages.
 - The pages stand one after another on one scroll. Each is under a bar
   with its name. Thus the wheel goes from one page into the next.
-- The wheel over a list inside a page (the inventory's contents, the
-  palette, Skills, Feats, Spells, Variables) scrolls only the list, also
+- The wheel over a list inside a page (the palette, Skills, Feats,
+  Spells, Variables) scrolls only the list, also
   at the end of the list. Over the rest of the page, over its bar, or
   over a list whose rows all fit, the wheel scrolls the pages.
 - To bring a page's bar to the top, click the page on the rail (or press
@@ -1032,7 +1104,8 @@ creature's Basic page has these sections: Identity (its names and tag),
 Race and Appearance (race, appearance, phenotype, gender, and sound
 set), Palette (its challenge rating, category, and faction), Portrait,
 and Conversation. Its Description is across the page under them. Its
-Statistics page has Ability Scores, Armor Class, Hit Points, and Saves.
+Statistics page has Ability Scores, Armor Class, Hit Points, Saves, and
+Combat.
 
 If the page is wide enough, its sections flow into columns. Each column
 is at least 440 points wide. The sections go down the first column and
@@ -1075,8 +1148,11 @@ item palette at its left and what it holds beside it.
 - Each column is as tall as the view, less a strip under it, and
   scrolls inside.
 - When you open a palette category, nothing beside it moves.
-- The wheel over a column scrolls that column until its end. Over the
-  strip under them (the next page's bar), the wheel scrolls the pages.
+- The wheel over a column scrolls that column. If you can see only
+  part of the last item in the Backpack, a chest or a store, keep
+  scrolling over the items to bring the whole row into view.
+- To scroll the pages, move the pointer to the strip under the columns
+  (the next page's bar) and turn the wheel.
 - A page under 596 points wide (a window opened beside the area under
   about 660) stacks the columns. The palette is over the contents, and
   its tree is no more than two fifths of the view. The contents show
@@ -1687,7 +1763,64 @@ A creature's editor has these pages:
 - **Statistics**: abilities, saves, armor class, hit points, and speed.
   Each number has Aurora's arrows. The saves are the game's, also past
   level 20 with several classes, where Aurora's are not. The abilities
-  count the epic Great feats.
+  count the epic Great feats. The Armor Class section is Aurora's: the
+  base, Dexterity, size, and natural armor, without the creature's gear.
+
+  The **Combat** section at the end of the page shows the numbers that
+  the game calculates from the creature and the items that it wears:
+
+  - **Armor class**, with its armor, shield, and items. The armor limits
+    Dexterity, the items' bonuses of one kind do not add up (dodge
+    bonuses do, with Tumble and Haste), and a monk out of armor and
+    without a shield adds Wisdom and its levels' bonus. The size counts,
+    as it does against an attack. A script's `GetAC` leaves the size out,
+    and the Dodge feat too, which counts against one opponent only.
+  - **Base attack bonus**, also past level 20.
+  - For each hand (main hand, off hand, ranged weapon, unarmed, or each
+    creature weapon): the attack bonus of each attack in a round, for
+    example `+15/+10` (Haste adds one), and the **Damage**: the dice,
+    the bonus, and the average of a hit, for example `1d8+4 (avg 8.5)`, then the critical
+    range and multiplier (`19-20/x2`). A creature with creature weapons
+    shows each weapon's attack bonus, and **Attacks in a round**: each
+    attack is made with one of its creature weapons.
+  - **Saves**, **Spell resistance**, and **Hit points**, with the items'
+    bonuses.
+
+  Put the pointer on a number or its label to see the terms that it
+  adds up. If the creature wears an item that it may not wear, the
+  section names the item under its numbers. The game takes that item
+  off, so the numbers leave it out.
+
+  The numbers follow the game, which was measured, also where it is not
+  what the rules text says:
+
+  - An item's saving throw bonus over +12 counts nothing. Two items'
+    bonuses add up, to +20. The tooltip names an item whose bonus does
+    not count.
+  - A creature with **Plot** set takes no decrease from its items:
+    their lower armor class, abilities, saves, attack penalties, and
+    damage penalties do not count. The tooltip says so where an item's decrease is left out.
+  - A creature weapon needs the Creature Weapon Proficiency feat. Without
+    it, the game takes the creature weapons off and the creature fights
+    unarmed.
+  - Haste adds one attack at the first attack's bonus.
+  - In a fight, the moment adds its own, which the section leaves out: a
+    creature that does not see its target yet attacks 4 lower, and one
+    that flanks its target (with another attacker on the other side)
+    attacks 2 higher.
+  - An immobile creature (movement rate Immobile) that wears any item
+    has a Dexterity of 3.
+  - An ability is not lower than 3, also after the race's adjustment.
+  - Epic levels add to the base attack bonus but not to the attacks in a
+    round. Deathless Vigor gives a Pale Master more hit points after its
+    tenth level.
+
+  The numbers come from the creature, its items, and the module's own
+  tables (ruleset.2da, baseitems.2da, the classes' tables). Thus a
+  module's changed rules in its tables count. A server's scripts, hooks,
+  and NWNX can change the numbers in the game: spells, effects that a
+  spawn script gives, and a server's own combat rules are not in the
+  file.
 - **Appearance**: body parts, colors, wings, and tail.
 - **Classes**: classes and levels, a cleric's domains and a wizard's
   school, the familiar, and the animal companion. **Levelup Wizard…**
@@ -1870,8 +2003,9 @@ If a domain or school is left **Not set**, the game chooses it.
   secondary. Thus a weapon dragged there from the primary stays in the
   primary. Moonglow still asks about a missing feat.
   - A right-click on an item anywhere offers the same commands:
-    **Equip** or **To Backpack**, **Cut**, **Copy**, **Remove**, **Find
-    in Palette**, and last, as in Aurora's menus, **Properties**. On the
+    **Find in Palette**, **Equip** (in a creature's backpack) or **To
+    Backpack** (on a slot), **Cut**, **Copy**, **Paste** (not on a slot),
+    **Remove**, and last, as in Aurora's menus, **Properties**. On the
     palette's items, it offers **Add to Backpack**, **Equip**, and
     **Properties**. Properties opens the item's blueprint. You can edit
     the module's blueprints and view the game's.
@@ -1935,9 +2069,10 @@ If a domain or school is left **Not set**, the game chooses it.
   - the arrows choose a row;
   - **Delete** removes the rows selected, in one step. On the equipment,
     it unequips the slot at the cursor;
-  - **Space** turns a store item's Infinite on or off;
-  - **Shift+F10** opens the row's menu (Cut, Copy, Properties…) under
-    it.
+  - **Space** turns a store item's Infinite on or off. On several rows
+    selected, it sets them all in one step;
+  - **Shift+F10** opens the row's menu (Cut, Copy, Properties, and so on)
+    under it.
 - **Several items at once:** Ctrl+click adds an item to the selection
   (or takes it away). Shift+click selects the items from the item
   clicked last. This works in any inventory: a creature's slots and
@@ -1962,7 +2097,7 @@ If a domain or school is left **Not set**, the game chooses it.
   - If none goes in that slot, nothing changes, and the Log says so.
   - (Aurora selects one item at a time.)
 - **Dropable and Pickpocketable:** under the palette, as in Aurora's
-  inventory, **Options** shows the item selected (**Selected Item**) and
+  inventory, **Options** shows the item selected (**Selected item**) and
   its **Dropable** and **Pickpocketable** boxes.
   - The boxes are grayed until you click an item, equipped or in the
     backpack.
@@ -2068,7 +2203,10 @@ An item's editor has these pages:
 - **Properties**: the item properties that its base item allows, with
   their parameters.
   - **Search** over the list finds a property or one of its choices
-    (for example, a spell of Cast Spell), by every word typed.
+    (for example, a spell of Cast Spell), by every word typed. When you
+    type, every property with a match opens. You can close a property
+    again while you look. When you clear the search, each property is
+    open or closed again as it was before.
   - The list is a tree of one Tab stop. **Right** and **Left** open and
     fold a property's choices. **Enter** or a double-click adds the
     choice selected.
@@ -2312,7 +2450,9 @@ A store's editor has these pages:
 The Inventory has the item palette beside it, as a creature's does
 (see "The editors"). It stands in the store's pages: Armor, Weapons,
 Potions & Scrolls, Rings & Amulets, and Miscellaneous. If the column is
-too narrow for one row of their tabs, the tabs go onto a second row.
+too narrow for one row of their tabs, the tabs go onto more rows. In a
+short window, where the tabs and the list are taller than the column,
+the column scrolls, and the list keeps all of its height.
 
 - Each item can be infinite.
 - Each item is listed with what the store sells it for and buys it for.
@@ -2333,7 +2473,10 @@ placeable's inventory, a creature's backpack), the palette shows the
 chosen item under the tree before you add it. On a wide page where the
 palette stands over the contents, it shows the item beside the tree. It
 shows the item's icon, base item, cost, weight, damage or armor class,
-the level and Lore it needs, and its properties.
+the level and Lore it needs, and its properties. When you type in its
+**Find**, every category with a match opens. You can close a category
+again while you look. When you clear Find, each category is open or
+closed again as it was before.
 
 ### Sounds
 
@@ -2358,8 +2501,19 @@ note), Advanced, Variables, Description, and Comments.
 
 ## Instances
 
-An object placed in an area has the same pages as its blueprint, except
-its Comments. When you select it, the pages show in the **Properties**
+An object placed in an area has the same pages as its blueprint. Open
+**Comments** to leave a note about that particular object. For example,
+two chests made from the same blueprint can have different notes. The
+blueprint keeps its own comments.
+
+You can comment on any of the nine kinds of placed objects, including
+sounds and items on the ground. An item held in an inventory has no
+separate area comment. Moonglow keeps the notes in the area's `.gic`
+file. If the file is missing, you can still enter a note. Keep the file
+with its area when you copy module files. A comment travels with its
+object when you cut or copy it and paste it into another area.
+
+When you select an object, the pages show in the **Properties**
 panel. This panel is the lower section of the Right Dock, under the
 Palette and the Preview. It is there with every area tool except Select
 Tiles, whose lower section is Tile Properties.

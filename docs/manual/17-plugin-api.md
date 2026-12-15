@@ -3,7 +3,7 @@ type: Manual Page
 title: Plugin API reference
 description: Reference of the plugin API - mg, mg.nwsync (the module's NWSync content and its state), findings and their fixes (ctx.fix), exporters, importers, wizards, panels (their fields, and panels as pages of Properties) and layers (models added to an area's view), ctx.selection, ctx.open and ctx.values, ctx.event (the events, a resource's own around a save, objects placed or pasted, resources made, and what a handler may edit), ctx.module (its haks and where each is found), ctx.game, ctx.edit, ctx.hak, ctx.terrain, ctx.project (the claims table), logging, progress and UI (files and folders the user chooses, a status line), pictures, ctx.plugin, ctx.settings, Luau, limits and what the API doesn't have yet.
 tags: [manual, plugins, api]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-06T21:33:48Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-14T12:07:37Z }
 ---
 
 # Plugin API reference
@@ -481,7 +481,7 @@ Moonglow does not call a handler for what it is not for. If no handler of the pl
 | `resource-saved` (0.4) | a save wrote | for each resource that the save wrote | none |
 | `object-placed` (0.4) | objects are placed in an area: from a palette, the Placeable Gallery, a light, Create Waypoint, or the store of Setup Store | once | in the placing's own step of Undo |
 | `object-pasted` (0.4) | objects are pasted into an area (a prefab too) | once | in the paste's own step of Undo |
-| `resource-created` (0.4) | resources are made by: a wizard (area, creature, item, placeable, door…, and since Moonglow 3.3.0 the Script Wizard); Add to Palette; Setup Store; a copy (Copy… in the module tree, Edit Copy… in a palette); and since 3.3.0 New Script, a new NUI window, and an import (Import, a NUI window imported) | for each resource made | in the making's own step of Undo |
+| `resource-created` (0.4) | resources are made by: a wizard (area, creature, item, placeable, door…, and since Moonglow 3.3.0 the Script Wizard); Add to Palette; Setup Store; a copy (Edit Copy… in the module tree or a palette); and since 3.3.0 New Script, a new NUI window, and an import (Import, a NUI window imported) | for each resource made | in the making's own step of Undo |
 
 | | |
 | --- | --- |
@@ -762,6 +762,16 @@ the recorded edits to the module as one undoable step.
 | `ctx.edit:write_bytes(name, bytes)` | Writes a resource as the bytes given. |
 | `ctx.edit:write_gff(name, document)` | Writes a GFF resource from its `raw` form (with `__data_type`). |
 | `ctx.edit:delete(name)` | Removes a resource from the module. |
+
+When you insert or remove a top-level object in an area's `.git` list,
+Moonglow adjusts the corresponding list in an existing `.gic` file.
+Read the list again before editing another object's comment by index.
+For example, after removing waypoint 0, the former waypoint 1 has its
+comment at `/WaypointList[0]/Comment`. If your plugin already edits
+both lists, pair each insertion or removal with the same operation at
+the same explicit index in the other file before changing the list again.
+When replacing entire files, supply both files with their rows in the
+same order.
 
 ### Paths
 

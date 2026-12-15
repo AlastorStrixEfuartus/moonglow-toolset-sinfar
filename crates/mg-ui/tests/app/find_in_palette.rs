@@ -325,7 +325,7 @@ fn find_in_palette_from_the_area_view() {
     right_click(&mut h, Vec3::new(12.0, 30.0, 0.3));
     assert_eq!(h.state().area_views[&area].selection, [(ObjectKind::Placeable, 0)]);
     let items = menu_items(&h, "Properties");
-    assert_eq!(items[..2], ["Preview", "Find in Palette"], "{items:?}");
+    assert_eq!(items[..3], ["Preview", "Inventory", "Find in Palette"], "{items:?}");
     popup_item(&h, "Find in Palette").click();
     until(&mut h, "the chest's row selected in sight", |h| shown_selected(h, "plc_chest1"));
     let chest = ResKey::parse("plc_chest1", ResType::UTP).unwrap();
@@ -460,4 +460,33 @@ fn find_in_palette_finds_a_blueprint_in_the_gallery() {
     popup_item(&h, "Find in Palette").click();
     until(&mut h, "the custom chest's cell selected in sight", |h| shown_selected(h, CUSTOM));
     assert!(h.state().palette.custom, "the Custom palette");
+}
+
+/// The Outliner with the keys: the context menu's key opens the cursor's
+/// row's menu, the rows a right click gives, its first row with the
+/// keyboard; Escape closes it, the cursor kept.
+#[test]
+fn the_outliner_s_menu_opens_by_the_keys() {
+    use crate::menu_groups::{focused_label, press_menu_key};
+    let Some((mut h, area)) = harness_with("outliner-menu-key", |_| {}) else { return };
+    open_row_menu(&mut h, area, 0, "FIP_STANDARD");
+    let clicked = menu_items(&h, "Properties");
+    for _ in 0..2 {
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+    }
+    for menu in [false, true] {
+        // (A click on the row: the Outliner has the keys, its cursor there.)
+        outliner_row(&h, "tag FIP_STANDARD").unwrap().click();
+        settle(&mut h);
+        let cursor = h.state().outliner_cursor_for_test();
+        assert!(cursor.is_some(), "its cursor");
+        press_menu_key(&mut h, menu);
+        assert_eq!(menu_items(&h, "Properties"), clicked, "menu key {menu}");
+        assert_eq!(focused_label(&h).as_deref(), Some(clicked[0].as_str()), "its first row");
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert!(h.query_all_by_label("Properties").all(|n| !in_menu(&n)), "closed");
+        assert_eq!(h.state().outliner_cursor_for_test(), cursor, "the cursor kept");
+    }
 }

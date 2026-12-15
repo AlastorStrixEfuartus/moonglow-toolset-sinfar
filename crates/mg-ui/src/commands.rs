@@ -22,6 +22,7 @@ pub enum Id {
     OpenFolder,
     Save,
     SaveAs,
+    SaveAsFolder,
     SaveAsProject,
     Import,
     /// File › Import Files…: loose files' resources.
@@ -46,6 +47,14 @@ pub enum Id {
     /// Edit › Shift Height…: the area's tiles (or the selected ones)
     /// raised or lowered with what stands on them.
     ShiftHeight,
+    /// Edit › Flatten Tiles…: the selected tiles at one height, joined to
+    /// the tiles around (BR93).
+    FlattenTiles,
+    /// Edit › Fill Selected Tiles: with the terrain, tile or group chosen
+    /// last in the palette (BR96).
+    FillTiles,
+    /// Edit › Fill Selected Tiles with Copied Tiles (BR96).
+    FillWithCopied,
     ChangeTileset,
     FindInstance,
     /// Edit › Edit Areas Together…: the areas to edit as one.
@@ -71,6 +80,8 @@ pub enum Id {
     /// Tools › 2DA File…: a table anywhere, in the 2DA editor.
     OpenTable,
     NewScript,
+    /// Aurora's Tools › Script Editor: an untitled script, no name asked.
+    ScriptEditor,
     NewNui,
     Palettes,
     PlaceableGallery,
@@ -95,6 +106,12 @@ pub enum Id {
     /// The camera of the area shown turned to face north again (the
     /// compass's Reorient Camera).
     ReorientCamera,
+    /// A toggle of the area header, on the area in front (the toolbar
+    /// rework's TB-6): no key at first.
+    Header(crate::area_view::controls::Toggle),
+    /// Help › Area View Tour: the card of the first run over the area in
+    /// front again (TB-8).
+    AreaViewTour,
     TestModule,
     TestChoose,
     /// Test Module's local server stopped (and the game joined to it):
@@ -146,6 +163,10 @@ pub enum Id {
     /// View › Reference Pane: a script's Reference and Help shown or
     /// hidden, for every script (a builder's request on 5.5.0).
     ViewReference,
+    /// View › Wrap Lines: the long lines of the editor in front (a script,
+    /// a NUI window's source) wrapped at its right edge, for each kind of
+    /// editor (a builder's request, BR98).
+    WrapLines,
     ViewLog,
     /// View › Copy Log and Save Log…: the whole log, each line with its
     /// time, to the clipboard or into a text file (Jasperre's report).
@@ -157,6 +178,7 @@ pub enum Id {
     /// View › Clear Log: the log emptied.
     ClearLog,
     HidePanels,
+    BringEditorsBack,
     ResetLayout,
     /// View › Interface Size: the whole interface a size larger or
     /// smaller ([`crate::options::UI_SCALES`]), or at 100% again
@@ -208,6 +230,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Item::Recent,
             Do(Id::Save),
             Do(Id::SaveAs),
+            Do(Id::SaveAsFolder),
             Do(Id::SaveAsProject),
             Item::Project,
             Separator,
@@ -235,7 +258,9 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Separator,
             Do(Id::ResizeArea),
             Do(Id::RotateArea),
-            Do(Id::ShiftHeight),
+            Sub("Tile Heights", &[Do(Id::ShiftHeight), Do(Id::FlattenTiles)]),
+            Do(Id::FillTiles),
+            Do(Id::FillWithCopied),
             Do(Id::ChangeTileset),
             Separator,
             Do(Id::FindInstance),
@@ -257,6 +282,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Do(Id::ViewPalettes),
             Do(Id::ViewProperties),
             Do(Id::ViewReference),
+            Do(Id::WrapLines),
             Do(Id::ViewLog),
             Do(Id::CopyLog),
             Do(Id::SaveLog),
@@ -272,6 +298,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
                 &[Do(Id::ZoomIn), Do(Id::ZoomOut), Do(Id::ResetZoom), Separator, Item::UiScales],
             ),
             Separator,
+            Do(Id::BringEditorsBack),
             Do(Id::HidePanels),
             Do(Id::ResetLayout),
         ],
@@ -294,6 +321,7 @@ pub const MENUS: [(&str, &[Item]); 8] = [
             Do(Id::Journal),
             Do(Id::TalkTable),
             Do(Id::OpenTable),
+            Do(Id::ScriptEditor),
             Do(Id::NewScript),
             Do(Id::NewNui),
             Separator,
@@ -332,7 +360,14 @@ pub const MENUS: [(&str, &[Item]); 8] = [
     ),
     (
         "Help",
-        &[Do(Id::Manual), Do(Id::CommandPalette), Separator, Do(Id::CheckUpdates), Do(Id::About)],
+        &[
+            Do(Id::Manual),
+            Do(Id::AreaViewTour),
+            Do(Id::CommandPalette),
+            Separator,
+            Do(Id::CheckUpdates),
+            Do(Id::About),
+        ],
     ),
 ];
 
@@ -428,6 +463,8 @@ impl Id {
             out.push(Id::QuickOpen);
             // (The compass's button's: no menu has it.)
             out.push(Id::ReorientCamera);
+            // (The area header's toggles: no menu has them.)
+            out.extend(crate::area_view::controls::Toggle::all().into_iter().map(Id::Header));
             out.extend([Id::CloseTab, Id::NextTab, Id::PreviousTab, Id::ReopenTab]);
             out.push(Id::MaximizeWindow);
             out.extend([Id::NextPane, Id::PreviousPane]);
@@ -456,6 +493,11 @@ impl Id {
             }
             Id::Save => ("save", "Save", ""),
             Id::SaveAs => ("save-as", "Save As…", ""),
+            Id::SaveAsFolder => (
+                "save-as-folder",
+                "Save As Folder…",
+                "Save the module as loose files in a new or empty folder",
+            ),
             Id::SaveAsProject => (
                 "save-as-project",
                 "Save As nasher Project…",
@@ -503,6 +545,19 @@ impl Id {
                 "Shift Height…",
                 "Raise or lower the area's tiles, or the selected ones, with what stands on them",
             ),
+            Id::FlattenTiles => (
+                "flatten-tiles",
+                crate::tile_heights::FLATTEN_ITEM,
+                crate::tile_heights::FLATTEN_TIP,
+            ),
+            Id::FillTiles => {
+                ("fill-tiles", crate::tile_fill::FILL_ITEM, crate::tile_fill::FILL_TIP)
+            }
+            Id::FillWithCopied => (
+                "fill-with-copied-tiles",
+                crate::tile_fill::COPIED_ITEM,
+                crate::tile_fill::COPIED_TIP,
+            ),
             Id::ChangeTileset => ("change-tileset", "Change Tileset…", ""),
             Id::FindInstance => ("find-instance", "Find Instance…", ""),
             Id::EditAreasTogether => (
@@ -543,6 +598,7 @@ impl Id {
             ),
             Id::AreaWizard => ("area-wizard", "Area Wizard…", ""),
             Id::CreatureWizard => ("creature-wizard", "Creature Wizard…", ""),
+            Id::Header(toggle) => return (toggle.id().into(), toggle.name(), toggle.hint()),
             Id::Wizard(kind) => {
                 let what = kind.label().trim_end_matches('s');
                 let id = format!("{}-wizard", what.to_ascii_lowercase().replace(' ', "-"));
@@ -562,6 +618,9 @@ impl Id {
                 "Edit one of the module's or project's 2DAs, or a .2da file anywhere",
             ),
             Id::NewScript => ("new-script", "New Script…", ""),
+            Id::ScriptEditor => {
+                ("script-editor", "Script Editor", "Open the script editor on a new script")
+            }
             Id::NewNui => ("new-nui", "New NUI Window…", "Create a game UI window and its scripts"),
             Id::Palettes => {
                 ("palettes", "Palettes", "The blueprint and tile palettes, in the Right Dock")
@@ -659,6 +718,11 @@ impl Id {
                 "Install a plugin from its zip archive. It stays off until you enable it.",
             ),
             Id::Manual => ("manual", "User Manual", ""),
+            Id::AreaViewTour => (
+                "area-view-tour",
+                "Area View Tour",
+                "Show the card that names the parts of the area view again",
+            ),
             Id::CommandPalette => (
                 "command-palette",
                 "Command Palette…",
@@ -714,6 +778,9 @@ impl Id {
             Id::ViewReference => {
                 ("view-reference", "Reference Pane", "Show or hide a script's Reference")
             }
+            Id::WrapLines => {
+                ("wrap-lines", "Wrap Lines", "Wrap long lines at the editor's right edge")
+            }
             Id::ViewLog => ("view-log", "Log", "Show the log, or fold it away"),
             Id::CopyLog => {
                 ("copy-log", "Copy Log", "The whole log to the clipboard, each line with its time")
@@ -725,6 +792,11 @@ impl Id {
                 "hide-panels",
                 "Hide All Panels",
                 "Fold the tree, the palettes and the log away, or bring them back",
+            ),
+            Id::BringEditorsBack => (
+                "bring-editors-back",
+                "Bring All Editors Back",
+                "Return desktop windows to the main window",
             ),
             Id::ResetLayout => (
                 "reset-layout",
@@ -798,6 +870,7 @@ impl Id {
                 Some(app.panel_shown(self) && crate::shell::right_shown(app).is_some())
             }
             Id::ViewReference => Some(!app.settings.hide_script_reference),
+            Id::WrapLines => Some(wrap_of(app).is_some_and(|w| *w)),
             Id::ViewProperties => Some(
                 !app.settings.hide_properties
                     && matches!(
@@ -857,6 +930,7 @@ impl Id {
             Id::NextPane | Id::PreviousPane => {
                 open || crate::shell::left_holds(app) || crate::shell::right_shown(app).is_some()
             }
+            Id::BringEditorsBack => app.has_desktop(),
             Id::ViewLog | Id::ResetLayout => true,
             Id::ZoomIn => {
                 let up = ui_scale_step(ui_scale(app), true);
@@ -876,6 +950,7 @@ impl Id {
             Id::ViewPalettes => crate::shell::right_shown(app).is_some(),
             Id::ViewProperties => open && matches!(app.active_editor(), Some(Tab::Area(_))),
             Id::ViewReference => app.dock.iter_all_tabs().any(|(_, t)| matches!(t, Tab::Script(_))),
+            Id::WrapLines => wrap_of(app).is_some(),
             Id::CloseTab => app.front_tab().is_some(),
             Id::MaximizeWindow => app.front_window_tab().is_some(),
             Id::SplitEditor => app.can_split(),
@@ -900,7 +975,12 @@ impl Id {
             | Id::ShiftHeight
             | Id::ChangeTileset
             | Id::AreaStatistics
-            | Id::ReorientCamera => shown_area(app).is_some(),
+            | Id::ReorientCamera
+            | Id::Header(_)
+            | Id::AreaViewTour => shown_area(app).is_some(),
+            Id::FlattenTiles => flatten_on(app).is_some(),
+            Id::FillTiles => crate::tile_fill::fill_on(app, false).is_some(),
+            Id::FillWithCopied => crate::tile_fill::fill_on(app, true).is_some(),
             Id::IndentToTabs | Id::IndentToSpaces => script_in_front(app).is_some(),
             Id::PackTarget => self.shown(app),
             // (A project's or a module folder's: a .mod's folder holds
@@ -915,6 +995,7 @@ impl Id {
                 .is_some_and(|p| !p.left_out.is_empty()),
             Id::Save
             | Id::SaveAs
+            | Id::SaveAsFolder
             | Id::SaveAsProject
             | Id::Import
             | Id::ImportFiles
@@ -936,6 +1017,7 @@ impl Id {
             | Id::Factions
             | Id::Journal
             | Id::NewScript
+            | Id::ScriptEditor
             | Id::NewNui
             | Id::CompileAll
             | Id::CompileModels
@@ -969,10 +1051,35 @@ impl Id {
             | Id::ChangeTileset
             | Id::AreaStatistics
             | Id::ReorientCamera
+            | Id::Header(_)
+            | Id::AreaViewTour
                 if open =>
             {
                 "It acts on the area shown last, and no area's view is open"
             }
+            Id::FlattenTiles if shown_area(app).is_none() => {
+                "It acts on the area shown last, and no area's view is open"
+            }
+            Id::FlattenTiles
+                if shown_area(app)
+                    .and_then(|a| app.area_views.get(&a))
+                    .is_some_and(|v| !crate::tile_heights::offered(v)) =>
+            {
+                crate::tile_heights::NO_HEIGHTS
+            }
+            Id::FlattenTiles => "No tiles are selected (Select Tiles)",
+            Id::FillTiles | Id::FillWithCopied if shown_area(app).is_none() => {
+                "It acts on the area shown last, and no area's view is open"
+            }
+            Id::FillTiles | Id::FillWithCopied
+                if shown_area(app)
+                    .and_then(|a| app.area_views.get(&a))
+                    .is_none_or(|v| !v.tile_mode || v.tile_selection.is_empty()) =>
+            {
+                "No tiles are selected (Select Tiles)"
+            }
+            Id::FillTiles => crate::tile_fill::NO_BRUSH,
+            Id::FillWithCopied => "Copy tiles of this tileset first (Ctrl+C)",
             Id::IndentToTabs | Id::IndentToSpaces => {
                 "It acts on the script in front, or the one typed in last, and none is open"
             }
@@ -983,7 +1090,7 @@ impl Id {
             Id::InstallPlugin => "Moonglow has no plugin folder",
             Id::BuilderCode => "Open a module in a folder or a nasher project first",
             Id::ClaimsTable => "The project keeps no claims table",
-            Id::TakeInLeftOut => "nasher.cfg leaves no files out",
+            Id::TakeInLeftOut => "nasher.cfg's targets leave no files out",
             Id::StopTestServer => "No local test server is running",
             Id::ExportChanged if open && !app.unsaved_module_editors().is_empty() => {
                 "Nothing changed in the module yet: save the editors with unsaved changes first"
@@ -992,6 +1099,7 @@ impl Id {
             Id::ViewTree | Id::ViewPalettes => "The dock holds no panel now",
             Id::ViewProperties if open => "Switch to an area first",
             Id::ViewReference => "No script is open",
+            Id::WrapLines => "Switch to a script or a NUI window's source first",
             Id::NextPane | Id::PreviousPane => "No pane is open",
             Id::ZoomIn if ui_scale(app) >= app.largest_ui_scale => {
                 "The screen has no room for a larger size"
@@ -1012,6 +1120,7 @@ impl Id {
             Id::OpenFolder => Action::OpenFolderDialog,
             Id::Save => Action::Save,
             Id::SaveAs => Action::SaveAsDialog,
+            Id::SaveAsFolder => Action::SaveAsFolderDialog,
             Id::SaveAsProject => Action::SaveAsProjectDialog,
             Id::Import => Action::ImportDialog,
             Id::ImportFiles => Action::ImportFilesDialog,
@@ -1024,6 +1133,15 @@ impl Id {
             // it, its own step: `script_view::undo_target`.)
             Id::Undo | Id::Redo if let Some(key) = app.undo_script => {
                 crate::script_view::undo(app, ctx, key, self == Id::Redo);
+                return;
+            }
+            // A desktop grid's keyboard and pointer belong to its host.
+            // Resolve them before the root draws with its own input.
+            Id::Undo | Id::Redo
+                if app.desktop.drawing
+                    && !app.tools.history_only
+                    && app.local_undo(self == Id::Redo) =>
+            {
                 return;
             }
             Id::Undo => Action::Undo,
@@ -1088,6 +1206,16 @@ impl Id {
                 }
                 return;
             }
+            Id::FlattenTiles => {
+                if let Some((a, cells)) = flatten_on(app) {
+                    crate::tile_heights::open_flatten(app, a, cells);
+                }
+                return;
+            }
+            Id::FillTiles | Id::FillWithCopied => {
+                crate::tile_fill::fill_from_menu(app, self == Id::FillWithCopied);
+                return;
+            }
             Id::ChangeTileset => {
                 if let Some(a) = shown_area(app) {
                     crate::area_reshape::open_change_tileset(app, a);
@@ -1133,6 +1261,7 @@ impl Id {
                 app.new_script = Some(crate::widgets::code_start(app, mg_core::ResType::NSS));
                 return;
             }
+            Id::ScriptEditor => return app.open_script_editor(),
             Id::NewNui => {
                 app.new_nui = Some(crate::widgets::code_start(app, mg_core::ResType::JUI));
                 return;
@@ -1144,7 +1273,9 @@ impl Id {
             Id::OpenTable => return crate::table_view::open_table_window(app),
             Id::BuildHak => return crate::hak_view::build_from_folder(app),
             Id::BuildModule => {
-                app.build.get_or_insert_with(Default::default);
+                // (With the choices made last time, in any module.)
+                let kept = &app.settings.build_module;
+                app.build.get_or_insert_with(|| crate::build_view::BuildWindow::from_choices(kept));
                 return;
             }
             Id::PublishNwsync => return crate::nwsync_view::open(app),
@@ -1176,6 +1307,25 @@ impl Id {
                 if let Some(view) = shown_area(app).and_then(|a| app.area_views.get_mut(&a)) {
                     crate::area_view::tools::reorient(view);
                 }
+                return;
+            }
+            Id::Header(crate::area_view::controls::Toggle::TileProperties) => {
+                let s = &mut app.settings;
+                s.hide_tile_properties = !s.hide_tile_properties;
+                if !s.hide_tile_properties {
+                    app.actions.push(Action::ShowPanel(crate::Panel::TileProperties));
+                }
+                return;
+            }
+            // (Done by the header, as a click on the toggle would be.)
+            Id::Header(toggle) => {
+                if let Some(view) = shown_area(app).and_then(|a| app.area_views.get_mut(&a)) {
+                    view.asked.push(toggle);
+                }
+                return;
+            }
+            Id::AreaViewTour => {
+                app.area_tour = shown_area(app);
                 return;
             }
             Id::FullScreen => {
@@ -1219,6 +1369,12 @@ impl Id {
                 app.settings.hide_script_reference = !app.settings.hide_script_reference;
                 return;
             }
+            Id::WrapLines => {
+                if let Some(wrap) = wrap_of_mut(app) {
+                    *wrap = !*wrap;
+                }
+                return;
+            }
             Id::HidePanels => {
                 let show = app.panels_hidden();
                 // (A Right Dock not drawn keeps its fold for the next area.)
@@ -1232,6 +1388,7 @@ impl Id {
                 app.settings.hide_log = !show;
                 return;
             }
+            Id::BringEditorsBack => return app.bring_back(ctx),
             Id::ResetLayout => return app.reset_layout(ctx),
             Id::ZoomIn | Id::ZoomOut => {
                 return set_ui_scale(app, ui_scale_step(ui_scale(app), self == Id::ZoomIn));
@@ -1327,6 +1484,47 @@ fn set_ui_scale(app: &mut Moonglow, scale: u16) {
 /// its view is open.
 pub(crate) fn shown_area(app: &Moonglow) -> Option<mg_core::ResRef> {
     app.palette.area.filter(|a| app.area_views.contains_key(a))
+}
+
+/// What Edit › Flatten Tiles… acts on: the area shown last and its tiles
+/// selected in Select Tiles, where its tileset has heights.
+fn flatten_on(app: &Moonglow) -> Option<(mg_core::ResRef, Vec<(u32, u32)>)> {
+    let a = shown_area(app)?;
+    let v = app.area_views.get(&a).filter(|v| v.tile_mode && !v.tile_selection.is_empty())?;
+    crate::tile_heights::offered(v).then(|| (a, v.tile_selection.clone()))
+}
+
+/// The Wrap Lines setting of the kind of editor in front (the tab in front
+/// of the pane with the focus): a script's, or a NUI window's source's.
+/// With neither there, the script Edit's Convert Indentation would take
+/// ([`script_in_front`]: the one last typed in, or the only one open), or
+/// the source group where one is open and no script is.
+fn wrap_of(app: &Moonglow) -> Option<&bool> {
+    match wrap_kind(app)? {
+        true => Some(&app.settings.wrap_script_lines),
+        false => Some(&app.settings.wrap_nui_source_lines),
+    }
+}
+
+/// [`wrap_of`], to change.
+fn wrap_of_mut(app: &mut Moonglow) -> Option<&mut bool> {
+    match wrap_kind(app)? {
+        true => Some(&mut app.settings.wrap_script_lines),
+        false => Some(&mut app.settings.wrap_nui_source_lines),
+    }
+}
+
+/// [`wrap_of`]'s kind of editor: a script's (`true`), a NUI source's.
+fn wrap_kind(app: &Moonglow) -> Option<bool> {
+    match app.front_tab() {
+        Some(Tab::Script(_)) => Some(true),
+        Some(Tab::NuiSource(_)) => Some(false),
+        // (A NUI design in front with its source open: the source's, not
+        // that of the event script it may have opened.)
+        Some(Tab::Nui(k)) if app.dock.find_tab(&Tab::NuiSource(k)).is_some() => Some(false),
+        _ if script_in_front(app).is_some() => Some(true),
+        _ => app.dock.iter_all_tabs().any(|(_, t)| matches!(t, Tab::NuiSource(_))).then_some(false),
+    }
 }
 
 /// The script the script commands mean: the one whose editor is the tab
@@ -1510,8 +1708,13 @@ pub(crate) fn keys_pressed(app: &mut Moonglow, ui: &Ui) {
             // keyboard leaves it, the keyboard leaves it first and the
             // command is run a frame on: one that closes the field's tab,
             // goes to another or saves would else be done without what
-            // was typed.
-            run_after_text(app, ui, AfterText::Command(id));
+            // was typed. (Wrap Lines only lays the text out again, the
+            // field's own included: it keeps the keyboard there.)
+            if id == Id::WrapLines {
+                run_after(app, ui, AfterText::Command(id));
+            } else {
+                run_after_text(app, ui, AfterText::Command(id));
+            }
         }
     }
     // The plugins' commands, after the window's own: a key both have is
@@ -1564,6 +1767,11 @@ pub struct MenuKeys {
     alt_alone: bool,
     /// Left or Escape left a submenu: its entry closes it as it is drawn.
     close_sub: bool,
+    /// The keys moved the marked row: it is scrolled into view as it is
+    /// drawn (a menu taller than the window, EM-2).
+    reveal: bool,
+    /// Where the marked row was last drawn ([`crate::Moonglow::menu_marked_row`]).
+    pub(crate) marked: Option<egui::Rect>,
 }
 
 impl MenuKeys {
@@ -1709,6 +1917,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
         // which since 0.37 move the keyboard's focus from row to row and
         // would take Enter for the row they had come to.)
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let path = keys.path.clone();
         if pressed(Key::ArrowDown) {
             if keys.path.is_empty() {
                 keys.path = vec![keys.first(0)];
@@ -1732,6 +1941,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
             keys.path.pop();
             keys.close_sub = true;
         }
+        keys.reveal = keys.path != path;
     }
     let mut switch: Option<isize> = None;
     if was_open.is_some() {
@@ -1749,6 +1959,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
         }
     }
     app.menu_keys = keys;
+    app.menu_keys.marked = None;
     for level in &mut app.menu_keys.rows {
         level.clear();
     }
@@ -1798,8 +2009,10 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
             for ((_, items), job) in MENUS.iter().zip(jobs.iter()) {
                 let (response, _) =
                     egui::containers::menu::MenuButton::new(job.clone()).ui(ui, |ui| {
-                        app.menu_row = vec![0];
-                        menu(app, ui, items, 0);
+                        mg_uikit::menu_scroll(ui, |ui| {
+                            app.menu_row = vec![0];
+                            menu(app, ui, items, 0);
+                        })
                     });
                 tops.push((Popup::default_response_id(&response), response));
             }
@@ -1868,6 +2081,7 @@ pub(crate) fn menu_bar(app: &mut Moonglow, ui: &mut Ui) {
     }
     app.menu_keys.choose = false;
     app.menu_keys.close_sub = false;
+    app.menu_keys.reveal = false;
     app.menu_open = tops.iter().position(|(id, _)| Popup::is_id_open(&ctx, *id));
     // A menu opened from a script's editor and closed with nothing chosen
     // (Escape, Alt or F10, a click on its name) gives the keys back to the
@@ -1902,6 +2116,7 @@ fn keys_of(ui: &Ui, key: String) -> Option<mg_uikit::MenuKeys> {
 /// keys chose it.
 fn row<'a>(
     app: &mut Moonglow,
+    ui: &Ui,
     level: usize,
     name: &str,
     entry: egui::Button<'a>,
@@ -1922,6 +2137,16 @@ fn row<'a>(
     app.menu_keys.initials[level].push(initial(name));
     let at = app.menu_keys.at(level, index);
     let chosen = at && enabled && std::mem::take(&mut app.menu_keys.choose);
+    // (The row the keys came to, in view in a menu taller than the window,
+    // EM-2: the row goes where the cursor is, a row high.)
+    if at {
+        let high = ui.spacing().interact_size.y;
+        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, high));
+        if std::mem::take(&mut app.menu_keys.reveal) {
+            ui.scroll_to_rect(rect, None);
+        }
+        app.menu_keys.marked = Some(rect.with_max_x(ui.max_rect().right()));
+    }
     (entry.selected(at), chosen)
 }
 
@@ -1936,7 +2161,7 @@ fn submenu(
     contents: impl FnOnce(&mut Moonglow, &mut Ui),
 ) -> egui::Response {
     use egui::containers::menu::{MenuState, SubMenu};
-    let (button, chosen) = row(app, level, name, egui::Button::new(name), enabled);
+    let (button, chosen) = row(app, ui, level, name, egui::Button::new(name), enabled);
     let index = app.menu_row[level] - 1;
     let at = app.menu_keys.at(level, index);
     let inside = app.menu_keys.path.len() == level + 2 && app.menu_keys.path[level] == index;
@@ -2059,7 +2284,7 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                         if let Some(keys) = &keys {
                             entry = entry.shortcut_text(keys.atom());
                         }
-                        let (entry, chosen) = row(app, level + 1, &name, entry, can);
+                        let (entry, chosen) = row(app, ui, level + 1, &name, entry, can);
                         let tip = crate::project_commands::tip(&c);
                         let at = app.menu_keys.at(level + 1, app.menu_row[level + 1] - 1);
                         let (r, _) = add_entry(ui, can, entry, keys.as_ref(), at);
@@ -2072,7 +2297,8 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                     mg_uikit::menu_separator(ui);
                     let name = "Command Output";
                     let can = crate::project_commands::has_output(app);
-                    let (entry, chosen) = row(app, level + 1, name, egui::Button::new(name), can);
+                    let (entry, chosen) =
+                        row(app, ui, level + 1, name, egui::Button::new(name), can);
                     let r = ui
                         .add_enabled(can, entry)
                         .on_hover_text("The last command's output, all of it, and how it ended");
@@ -2091,7 +2317,7 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                     let name = format!("{scale}%");
                     let fits = scale <= app.largest_ui_scale;
                     let entry = egui::Button::new(tick_atoms(&name));
-                    let (entry, chosen) = row(app, level, &name, entry, fits);
+                    let (entry, chosen) = row(app, ui, level, &name, entry, fits);
                     let at = app.menu_keys.at(level, app.menu_row[level] - 1);
                     let (r, tick) = add_entry(ui, fits, entry, None, at);
                     paint_tick(ui, &r, tick, scale == now, at, &name);
@@ -2111,7 +2337,7 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                     for p in recent {
                         let name = p.display().to_string();
                         let entry = egui::Button::new(&name);
-                        let (entry, chosen) = row(app, level + 1, &name, entry, true);
+                        let (entry, chosen) = row(app, ui, level + 1, &name, entry, true);
                         if ui.add(entry).clicked() || chosen {
                             app.actions.push(Action::OpenModule(p));
                             egui::Popup::close_all(ui.ctx());
@@ -2124,7 +2350,7 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                             let name = p.display().to_string();
                             let can = open.as_ref() != Some(&p);
                             let entry = egui::Button::new(&name);
-                            let (entry, chosen) = row(app, level + 2, &name, entry, can);
+                            let (entry, chosen) = row(app, ui, level + 2, &name, entry, can);
                             let r = ui.add_enabled(can, entry);
                             if r.on_disabled_hover_text(RECENT_IS_OPEN).clicked() || chosen {
                                 app.settings.forget(&p);
@@ -2139,7 +2365,8 @@ fn menu(app: &mut Moonglow, ui: &mut Ui, items: &[Item], level: usize) {
                 let enabled = app.ws.is_some() && !names.is_empty();
                 submenu(app, ui, level, "Prefabs", enabled, |app, ui| {
                     for n in names {
-                        let (entry, chosen) = row(app, level + 1, &n, egui::Button::new(&n), true);
+                        let (entry, chosen) =
+                            row(app, ui, level + 1, &n, egui::Button::new(&n), true);
                         let r = ui.add(entry).on_hover_text("Place it in the area shown");
                         if r.clicked() || chosen {
                             app.actions.push(Action::PlacePrefab(n));
@@ -2176,7 +2403,7 @@ fn button(app: &mut Moonglow, ui: &mut Ui, id: Id, level: usize) {
         entry = entry.shortcut_text(keys.atom());
     }
     let enabled = id.enabled(app);
-    let (entry, chosen) = row(app, level, &name, entry, enabled);
+    let (entry, chosen) = row(app, ui, level, &name, entry, enabled);
     let at = app.menu_keys.at(level, app.menu_row[level] - 1);
     let (mut r, tick) = add_entry(ui, enabled, entry, keys.as_ref(), at);
     if let Some(on) = ticked {
@@ -2321,7 +2548,7 @@ fn plugin_command_rows(
             if let Some(keys) = &keys {
                 entry = entry.shortcut_text(keys.atom());
             }
-            let (entry, chosen) = row(app, level, &c.title, entry, enabled);
+            let (entry, chosen) = row(app, ui, level, &c.title, entry, enabled);
             let at = app.menu_keys.at(level, app.menu_row[level] - 1);
             let (mut r, _) = add_entry(ui, enabled, entry, keys.as_ref(), at);
             if !c.hint.is_empty() {
@@ -2373,7 +2600,7 @@ fn plugin_entries(
             Some(_) => egui::Button::new(tick_atoms(&e.title)),
             None => egui::Button::new(&e.title),
         };
-        let (entry, chosen) = row(app, level, &e.title, entry, enabled);
+        let (entry, chosen) = row(app, ui, level, &e.title, entry, enabled);
         let (mut r, tick) = add_entry(ui, enabled, entry, None, false);
         if let Some(on) = ticked {
             let at = app.menu_keys.at(level, app.menu_row[level] - 1);
@@ -2440,6 +2667,9 @@ pub(crate) struct Row {
     /// The id its keys are kept under.
     pub(crate) key_id: String,
     pub(crate) enabled: bool,
+    /// Other words Quick Open finds it by (Aurora's caption for the same
+    /// command: "Display Grid" for Grid, TB-6); empty where none.
+    pub(crate) also: String,
 }
 
 /// Every command Quick Open offers, in the menus' order (`quick_open`
@@ -2449,12 +2679,17 @@ pub(crate) struct Row {
 pub(crate) fn found(app: &Moonglow) -> Vec<Row> {
     let window =
         Id::all().into_iter().filter(|id| *id != Id::CommandPalette && id.shown(app)).map(|id| {
+            let (menu, also) = match id {
+                Id::Header(t) => ("Area Header", t.aurora().unwrap_or_default()),
+                _ => (menu_of(id).unwrap_or_default(), ""),
+            };
             Row {
                 choice: Choice::Window(id),
                 label: id.label(app),
-                menu: menu_of(id).unwrap_or_default().to_string(),
+                menu: menu.to_string(),
                 key_id: id.id(),
                 enabled: id.enabled(app),
+                also: also.to_string(),
             }
         });
     let plugin_commands = app.plugin_commands_cached();
@@ -2464,6 +2699,7 @@ pub(crate) fn found(app: &Moonglow) -> Vec<Row> {
         menu: c.plugin_name.clone(),
         key_id: c.key_id.clone(),
         enabled: app.ws.is_some(),
+        also: String::new(),
     });
     // (Their exporters, importers, wizards and panels, by their menus.)
     use crate::plugin_kinds::Added;
@@ -2481,6 +2717,7 @@ pub(crate) fn found(app: &Moonglow) -> Vec<Row> {
         label: e.title.clone(),
         menu: format!("{menu} {}", e.plugin_name),
         choice: Choice::Entry(e.kind, e.plugin, e.id),
+        also: String::new(),
     })
     .collect::<Vec<_>>();
     // (The project's commands, as File › Project has them.)
@@ -2491,16 +2728,21 @@ pub(crate) fn found(app: &Moonglow) -> Vec<Row> {
         menu: "Project".to_string(),
         enabled: c.run.is_some(),
         choice: Choice::Project(c.name),
+        also: String::new(),
     });
     // (The editor in front's, by its group's name: the conversation's.)
     // (And a read-only text's in front: its Find, v5.2's W3.)
+    // (And the area in front's tools and camera, by Aurora's captions too:
+    // TB-6.)
     let editor = crate::dialog_view::palette_commands(app).into_iter();
-    let editor = editor.chain(crate::browser::palette_commands(app)).map(|(cmd, enabled)| Row {
+    let editor = editor.chain(crate::browser::palette_commands(app));
+    let editor = editor.chain(crate::area_view::palette_commands(app)).map(|(cmd, enabled)| Row {
         choice: Choice::Editor(cmd),
         label: cmd.name().to_string(),
         menu: cmd.group().name().to_string(),
         key_id: cmd.id().to_string(),
         enabled,
+        also: crate::area_view::controls::aurora_of_key(cmd).unwrap_or_default().to_string(),
     });
     window.chain(editor).chain(plugins).chain(entries).chain(project).collect()
 }
@@ -2518,7 +2760,17 @@ pub(crate) fn run_choice(app: &mut Moonglow, ctx: &egui::Context, choice: Choice
         Choice::Editor(cmd) => {
             crate::dialog_view::run_palette_command(app, cmd);
             crate::browser::run_palette_command(app, cmd);
+            crate::area_view::run_palette_command(app, cmd);
         }
+    }
+}
+
+impl crate::Moonglow {
+    /// Where the row of the menu bar's open menu that the keys marked was
+    /// last drawn, where they marked one (the menu bar's keys mark a row,
+    /// not egui's focus): for tests.
+    pub fn menu_marked_row(&self) -> Option<egui::Rect> {
+        self.menu_keys.marked
     }
 }
 
@@ -2556,6 +2808,7 @@ mod tests {
         assert_eq!(Id::Wizard(BlueprintKind::Door).id(), "door-wizard");
         assert_eq!(Id::Wizard(BlueprintKind::Item).id(), "item-wizard");
         assert_eq!(Id::Save.id(), "save");
+        assert_eq!(Id::SaveAsFolder.id(), "save-as-folder");
         assert_eq!(Id::SaveAsProject.id(), "save-as-project");
         assert_eq!(Id::TestChoose.id(), "test-choose");
     }

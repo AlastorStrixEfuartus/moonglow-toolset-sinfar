@@ -6,6 +6,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../shared_game/mod.rs"]
+mod shared_game;
 
 #[path = "../engine_2da.rs"]
 mod engine_2da;
@@ -25,6 +27,8 @@ mod engine_armor_torso;
 mod engine_big_hak;
 #[path = "../engine_blueprints.rs"]
 mod engine_blueprints;
+#[path = "../engine_combat.rs"]
+mod engine_combat;
 #[path = "../engine_custom_light.rs"]
 mod engine_custom_light;
 #[path = "../engine_dialog.rs"]

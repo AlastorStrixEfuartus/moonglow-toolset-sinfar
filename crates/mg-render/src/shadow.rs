@@ -1418,7 +1418,8 @@ impl ShadowMaps {
         plan: &LightPlan,
     ) -> usize {
         let maps = self.lights.get_or_insert_with(|| LightMaps::new(&gpu.device));
-        maps.hold(&gpu.device, plan.lights.len());
+        let afresh = (0..plan.lights.len()).all(|k| !maps.holds(k, plan));
+        maps.hold(&gpu.device, plan.lights.len(), afresh);
         let stale: Vec<usize> = (0..plan.lights.len()).filter(|&k| !maps.holds(k, plan)).collect();
         if stale.is_empty() {
             return 0;
@@ -1534,7 +1535,8 @@ fn uniform(
 static NEXT_LIGHTS_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The lights' shadow maps: one atlas, a square tile a creature, grown
-/// as more creatures cast (never shrunk); what each tile holds (drawn
+/// as more creatures cast and laid out afresh where every tile is drawn
+/// anew ([`LightMaps::hold`]); what each tile holds (drawn
 /// again only when that changes); what draws into them; the darkening
 /// pass's values, the maps' projections and tiles, and which of them reach
 /// each square of the screen.
@@ -1807,10 +1809,16 @@ impl LightMaps {
     }
 
     /// Room for `n` maps: the atlas made again, larger (what it held
-    /// lost), where it has less.
-    fn hold(&mut self, device: &wgpu::Device, n: usize) {
+    /// lost), where it has less; and where none of its tiles is kept
+    /// (`afresh`: another scene's maps, or day's after night's), laid out
+    /// as a fresh one is for `n`, smaller too. (It was never made smaller:
+    /// after an area of more than 64 maps every later one had tiles of
+    /// 256 texels, not a fresh renderer's 512. Shrinking only where every
+    /// tile is drawn anyway costs no draw, and wants no frame count that
+    /// a still view, drawn only when asked, would never run out.)
+    fn hold(&mut self, device: &wgpu::Device, n: usize, afresh: bool) {
         let (across, side) = atlas_layout(n);
-        if across > self.across {
+        if across > self.across || (afresh && across < self.across) {
             (self.across, self.side) = (across, side);
             self.atlas = LightMaps::atlas(device, across * side);
             self.held.clear();
@@ -2480,7 +2488,7 @@ mod tests {
     /// any where skins cast nothing (the stencil volumes).
     #[test]
     fn the_plans_carry_the_bones_of_what_is_drawn_alone() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let model = |m| std::sync::Arc::new(crate::GpuModel::new(&gpu, std::sync::Arc::new(m)));
         let cast = |m: mg_mdl::Model| {
             let mut m = m;
@@ -2566,7 +2574,7 @@ mod tests {
     /// every creature still casts, and at Fast every placeable too.
     #[test]
     fn at_high_the_placeables_nearest_each_light_cast_alone() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let mut quad = crate::probe::quad("rigid", 0.5, 1.0, [1.0; 3], false);
         for n in &mut quad.nodes {
             if let mg_mdl::NodeKind::Mesh(mesh) = &mut n.kind {
@@ -2648,7 +2656,7 @@ mod tests {
     /// every creature casts. At Fast every one casts either way.
     #[test]
     fn creatures_capped_at_high_alone_where_asked() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let model = |skinned: bool| {
             let mut m = crate::probe::quad("caster", 0.5, 1.0, [1.0; 3], skinned);
             for n in &mut m.nodes {
@@ -2755,7 +2763,7 @@ mod tests {
     /// shadows at all).
     #[test]
     fn an_instance_that_is_nowhere_changes_no_shadow() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let model = |m| std::sync::Arc::new(crate::GpuModel::new(&gpu, std::sync::Arc::new(m)));
         let mut caster = crate::probe::quad("rigid", 1.0, 1.0, [1.0; 3], false);
         for n in &mut caster.nodes {
@@ -2816,7 +2824,7 @@ mod tests {
     /// after the shadows are laid and so darkened by none, lowers neither.
     #[test]
     fn the_sun_and_the_lights_take_one_floor() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let model = |m| std::sync::Arc::new(crate::GpuModel::new(&gpu, std::sync::Arc::new(m)));
         let mut caster = crate::probe::quad("rigid", 1.0, 1.0, [1.0; 3], false);
         for n in &mut caster.nodes {
@@ -2881,7 +2889,7 @@ mod tests {
     /// one left out (Fade Geometry's) does not.
     #[test]
     fn a_receiver_s_mesh_receives_as_it_is_drawn() {
-        let Some(gpu) = mg_testkit::gpu::open(crate::Gpu::headless) else { return };
+        let Some(gpu) = crate::test_gpu() else { return };
         let mut two = crate::probe::quad("two", 1.0, 0.0, [1.0; 3], false);
         let mesh_node = two.nodes.iter().position(|n| matches!(n.kind, mg_mdl::NodeKind::Mesh(_)));
         let mesh_node = mesh_node.expect("a mesh");

@@ -66,12 +66,14 @@ icons! {
     SHOW_ALL = Eye;
     SHOW_NONE = EyeOff;
     /// Together (turning several as one), To Scratch, Onto Objects (what is
-    /// placed goes onto the placeable or door under the pointer), and the
+    /// placed goes onto the placeable or door under the pointer), Stick to
+    /// Ground (what is dragged is set on the floor under it), and the
     /// dropdowns' icons where the header shows them alone (Fade Geometry,
     /// Snap, Turn).
     TOGETHER = Together;
     TO_SCRATCH = ToScratch;
     ONTO_OBJECTS = OntoObjects;
+    STICK_TO_GROUND = StickToGround;
     FADE = Fade;
     SNAP = Magnet;
     TURN = Rotate;
@@ -180,53 +182,6 @@ pub(crate) mod editor {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Tools {
     pub(crate) icons_only: bool,
-}
-
-/// The area header's controls that can be hidden (Options › Area ›
-/// Header, the header's right-click menu), by the names the retired area
-/// toolbar gave them, kept so that a stored list keeps its meaning
-/// (`area_view::header`); the objects' filters are [`area_tool_kind`]'s.
-pub(crate) const AREA_TOOLS: [&str; 34] = [
-    "Start",
-    "All",
-    "None",
-    "Night",
-    "Lighting",
-    "Shadows",
-    "Fog",
-    "Player's Light",
-    "Fade Geometry",
-    "Animations",
-    "Grass",
-    "Tile Border",
-    "Sky",
-    "Shaders",
-    "Grid",
-    "Minimap",
-    "Alignment Guides",
-    "Traps",
-    "Sounds",
-    "Sound Ranges",
-    "Ambient",
-    "Music",
-    "Snap",
-    "Turn",
-    "Together",
-    "Onto Objects",
-    "Walkmesh…",
-    "Select Tiles",
-    "Paint",
-    "Ruler",
-    "Area Properties",
-    "Reorient Camera",
-    "Go to Start Location",
-    "To Scratch",
-];
-
-/// The name an objects' filter of the area header is hidden by: "Show
-/// Creatures" (the play-sounds button is "Sounds").
-pub(crate) fn area_tool_kind(label: &str) -> String {
-    format!("Show {label}")
 }
 
 impl Tools {
@@ -370,6 +325,7 @@ mod tests {
             SHOW_NONE,
             TOGETHER,
             ONTO_OBJECTS,
+            STICK_TO_GROUND,
             TO_SCRATCH,
             PREFABS,
             LIGHTS,

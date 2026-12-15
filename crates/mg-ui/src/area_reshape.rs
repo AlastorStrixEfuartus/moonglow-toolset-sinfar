@@ -50,6 +50,7 @@ pub(crate) fn windows(app: &mut Moonglow, ctx: &egui::Context) {
     resize_window(app, ctx);
     rotate_window(app, ctx);
     shift_window(app, ctx);
+    crate::tile_heights::flatten_window(app, ctx);
     tileset_window(app, ctx);
 }
 
@@ -168,11 +169,42 @@ fn resize(app: &mut Moonglow, d: &ResizeDraft) {
         &mut rng,
         &mut lights,
     );
-    let Some(r) = reshaped else {
+    let Some(mut r) = reshaped else {
         app.log.error("Resize Area: the area's tiles are not its tileset's");
         return;
     };
-    app.actions.push(Action::Apply(Command::new("Resize Area", r.edits)));
+    // The module's start location, in this area, moves with its tile. On
+    // a tile cut away it is left where it was, and said (Aurora then
+    // refuses to save the module).
+    if let Some((at, _)) = crate::area_view::start_location(app, d.area) {
+        let (w, h, edges) = (d.columns, d.rows, d.edges);
+        match mg_area::reshape::point_after(&are, w, h, edges, (at.x, at.y)) {
+            Some((x, y)) if r.moved != [0.0; 2] => {
+                r.edits.extend(crate::area_view::start_at(glam::Vec3::new(x, y, at.z)));
+            }
+            Some(_) => {}
+            None => app.log.warn(
+                "Resize Area: the module's start location stood on a tile that was cut away. \
+                 Place it again in the area.",
+            ),
+        }
+    }
+    // (One held for an answer says so in its window.)
+    if let Err(e) = app.apply(Command::new("Resize Area", r.edits)) {
+        if !std::mem::take(&mut app.claims.held) {
+            app.log.error(e.to_string());
+        }
+        return;
+    }
+    // The camera stays over the same tiles: rows and columns that come at
+    // the south and west move them north and east in the area. Undo and
+    // Redo move it back and again (`follow`).
+    if r.moved != [0.0; 2] {
+        move_camera(app, d.area, r.moved, 1.0);
+        if let Some(step) = app.ws.as_ref().and_then(|w| w.last_step()) {
+            app.resize_steps.push((step, d.area, r.moved));
+        }
+    }
     if r.deleted > 0 {
         app.log.warn(format!(
             "Some objects were deleted as a result of this operation ({}). \
@@ -180,6 +212,27 @@ fn resize(app: &mut Moonglow, d: &ResizeDraft) {
             r.deleted
         ));
     }
+}
+
+/// Area `area`'s camera moved `by` east and north, `sign` times.
+fn move_camera(app: &mut Moonglow, area: ResRef, by: [f32; 2], sign: f32) {
+    if let Some(o) = app.area_views.get_mut(&area).and_then(|v| v.orbit.as_mut()) {
+        o.target += glam::Vec3::new(by[0], by[1], 0.0) * sign;
+    }
+}
+
+/// After Undo (`redo`: Redo) of step `step`: where it was a Resize Area
+/// that moved the area's tiles, the camera goes back (or again) with them.
+pub(crate) fn follow(app: &mut Moonglow, step: Option<u64>, redo: bool) {
+    match &app.ws {
+        Some(ws) => app.resize_steps.retain(|(s, ..)| ws.has_step(*s)),
+        None => app.resize_steps.clear(),
+    }
+    let Some(step) = step else { return };
+    let Some(&(_, area, by)) = app.resize_steps.iter().find(|(s, ..)| *s == step) else {
+        return;
+    };
+    move_camera(app, area, by, if redo { 1.0 } else { -1.0 });
 }
 
 fn rotate(app: &mut Moonglow, d: &RotateDraft) {
@@ -414,6 +467,12 @@ pub struct ShiftDraft {
     /// Only the selected tiles (`cells`); all the area's tiles when off,
     /// the only choice when none is selected.
     pub selected: bool,
+    /// Keep connections: the tiles around follow, so the ground stays
+    /// joined (`tile_heights::shift_keeping`); with Selected only, off by
+    /// default and kept in the settings (the owner's ruling KC-3 A).
+    pub keep: bool,
+    /// What OK would change with Keep connections, shown in the view.
+    pub preview: Option<crate::tile_heights::HeightPreview>,
     /// Why the last OK was refused, shown in the window.
     pub refused: Option<String>,
 }
@@ -430,7 +489,9 @@ pub const SHIFT_HEIGHT: &str = "Shift Height";
 /// all of them).
 pub fn open_shift(app: &mut Moonglow, area: ResRef, cells: Vec<(u32, u32)>) {
     let selected = !cells.is_empty();
-    app.shift_height = Some(ShiftDraft { area, by: 1, cells, selected, refused: None });
+    let keep = app.settings.keep_connections;
+    app.shift_height =
+        Some(ShiftDraft { area, by: 1, cells, selected, keep, preview: None, refused: None });
 }
 
 /// The most steps Shift Height asks for at once: twice the heights a
@@ -439,6 +500,13 @@ const SHIFT_RANGE: i32 = 2 * mg_area::edit::SHIFT_LIMIT;
 
 fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
     let Some(mut d) = app.shift_height.take() else { return };
+    let heights = app.area_views.get(&d.area).is_some_and(crate::tile_heights::offered);
+    let keeping = d.keep && d.selected && heights && !d.cells.is_empty();
+    d.preview = if keeping && d.by != 0 {
+        crate::tile_heights::keep_preview(app, d.area, &d.cells, d.by, d.preview.take())
+    } else {
+        None
+    };
     let mut open = true;
     let footed = crate::widgets::dialog(ctx, SHIFT_HEIGHT, &mut open)
         .collapsible(false)
@@ -477,9 +545,46 @@ fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
                         .on_hover_text("Every tile of the area, each from its own height");
                 });
                 ui.end_row();
+                ui.label("");
+                let enabled = d.selected && heights;
+                ui.add_enabled_ui(enabled, |ui| {
+                    let tip = if heights {
+                        crate::tile_heights::KEEP_TIP
+                    } else {
+                        crate::tile_heights::NO_HEIGHTS
+                    };
+                    let before = d.keep;
+                    ui.check_box(&mut d.keep, crate::tile_heights::KEEP_CONNECTIONS)
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text(if heights {
+                            "Only with Selected: all the tiles of the area keep their connections"
+                        } else {
+                            crate::tile_heights::NO_HEIGHTS
+                        });
+                    if d.keep != before {
+                        d.refused = None;
+                        app.settings.keep_connections = d.keep;
+                    }
+                });
+                ui.end_row();
+                if let Some(p) = d.preview.as_ref().filter(|_| keeping) {
+                    ui.label("");
+                    let around = p.changed.iter().filter(|c| !d.cells.contains(c)).count();
+                    match &p.why {
+                        Some(why) => {
+                            ui.colored_label(ui.visuals().error_fg_color, format!("Refused: {why}"))
+                        }
+                        None => ui.label(format!(
+                            "{around} tile{} around change",
+                            if around == 1 { "" } else { "s" }
+                        )),
+                    };
+                    ui.end_row();
+                }
             });
+            let blocked = keeping && d.preview.as_ref().is_some_and(|p| p.why.is_some());
             let mut foot = crate::widgets::Foot::new()
-                .main("OK", d.by != 0)
+                .main("OK", d.by != 0 && !blocked)
                 .tip("Raise or lower the tiles and what stands on them")
                 .cancel_discard();
             if let Some(why) = &d.refused {
@@ -538,6 +643,10 @@ fn shift(app: &mut Moonglow, d: &ShiftDraft) -> Result<(), String> {
                 return Err(GROUP_PARTIAL.into());
             }
         }
+    }
+    if d.selected && d.keep && app.area_views.get(&d.area).is_some_and(crate::tile_heights::offered)
+    {
+        return crate::tile_heights::shift_keeping(app, d.area, &d.cells, d.by);
     }
     let Some(ws) = app.ws.as_mut() else { return Err("No module is open".into()) };
     let git = ws.doc(&git_key).map(|g| g.root.clone()).unwrap_or_default();

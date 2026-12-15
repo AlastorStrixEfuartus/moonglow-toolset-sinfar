@@ -8,6 +8,7 @@
 //! listed once per change of a fold ([`Tree::changes`]), never per frame,
 //! and each row's meaning is found the first time it shows and kept.
 
+use mg_uikit::PopupMenu as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -508,8 +509,7 @@ pub(crate) fn ui(
                     Node::Item { .. } => None,
                 };
                 let focused = r.has_focus();
-                let keyed = focused
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+                let keyed = focused && crate::row_copy::menu_key(ui);
                 let copy = focused
                     && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
                 if copy && let Some((_, raw)) = field.and_then(value_copy) {
@@ -535,7 +535,7 @@ pub(crate) fn ui(
                 let was_open = menu.is_open();
                 let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
                 let menu = menu.at_position(at.unwrap_or(r.rect.left_bottom()));
-                menu.show(|ui| {
+                menu.style(mg_uikit::menu_style).show_menu(|ui| {
                     mg_uikit::menu_rows(ui);
                     let mut first = keyed;
                     let mut copy = |ui: &mut Ui, words: &str, text: &dyn Fn() -> String| {

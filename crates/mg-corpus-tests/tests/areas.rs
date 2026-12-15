@@ -15,26 +15,13 @@ use std::time::Instant;
 use mg_area::{AreaModel, AreaScene, ObjectKind, View, overview};
 use mg_core::{ResRef, ResType};
 use mg_gff::{Gff, Struct};
-use mg_render::{Gpu, Renderer};
+use mg_render::Renderer;
 use mg_resman::{GameInstall, ResKey};
 use mg_rules::GameData;
 use mg_set::Tileset;
 use mg_testkit::corpus;
 
-use crate::area_common::{each_module, shared_game};
-
-fn gpu() -> Option<Gpu> {
-    mg_testkit::gpu::hold();
-    static BASE: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
-    let base = BASE.get_or_init(|| {
-        let g = Gpu::headless();
-        if g.is_none() {
-            eprintln!("skipped: no GPU adapter");
-        }
-        g
-    });
-    base.as_ref().map(|g| Gpu::new(g.device.clone(), g.queue.clone()))
-}
+use crate::area_common::{each_module, gpu, shared_game, shared_gpu};
 
 #[test]
 fn every_shipped_area_opens_and_renders() {
@@ -288,7 +275,7 @@ fn an_area_reads_again_only_the_objects_an_edit_changed() {
 #[test]
 fn waypoints_show_their_flags() {
     let root = corpus!();
-    let game = GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    let game = crate::shared_game::open_install(&GameInstall::new(&root, None, "en"));
     let flag = |appearance: u8| {
         let mut w = mg_module::instances::walk_waypoint(b"WP", [0.0; 3]);
         w.set("Appearance", mg_gff::Value::Byte(appearance));
@@ -308,7 +295,7 @@ fn waypoints_show_their_flags() {
 #[test]
 fn stores_show_their_marker() {
     let root = corpus!();
-    let game = GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    let game = crate::shared_game::open_install(&GameInstall::new(&root, None, "en"));
     let store = Struct::new(0);
     let o = mg_area::AreaObject::read(&game, ObjectKind::Store, 0, &store);
     assert_eq!(o.problem, None);
@@ -321,7 +308,7 @@ fn stores_show_their_marker() {
 #[test]
 fn sounds_show_their_markers() {
     let root = corpus!();
-    let game = GameData::open(&GameInstall::new(&root, None, "en")).unwrap();
+    let game = crate::shared_game::open_install(&GameInstall::new(&root, None, "en"));
     let marker = |positional: u8, random: u8| {
         let mut s = Struct::new(0);
         s.set("Positional", mg_gff::Value::Byte(positional));
@@ -393,10 +380,7 @@ fn a_model_that_fails_is_left_out_and_the_area_still_drawn() {
     let root = corpus!();
     // Alone across this test because mg_render::guard::fail_on is process-global.
     mg_testkit::gpu::alone();
-    let Some(gpu) = Gpu::headless() else {
-        eprintln!("skipped: no GPU adapter");
-        return;
-    };
+    let Some(gpu) = shared_gpu() else { return };
     let game = shared_game(&root);
     let mut rng = fastrand::Rng::with_seed(3);
     let mut m = new_module(&game, "Fails", &mut rng).unwrap();
@@ -458,10 +442,7 @@ fn a_tile_that_fails_is_left_out_with_its_grass() {
     let root = corpus!();
     // Alone across this test because mg_render::guard::fail_on is process-global.
     mg_testkit::gpu::alone();
-    let Some(gpu) = Gpu::headless() else {
-        eprintln!("skipped: no GPU adapter");
-        return;
-    };
+    let Some(gpu) = shared_gpu() else { return };
     let game = shared_game(&root);
     let mut rng = fastrand::Rng::with_seed(3);
     let mut m = new_module(&game, "Fails", &mut rng).unwrap();
@@ -832,4 +813,67 @@ fn water_ripples_with_time() {
     assert_eq!(moved(None), 0, "grass holds still");
     let water = moved(Some("ttr01_b20_01"));
     assert!(water > 500, "water moves: {water} pixels changed");
+}
+
+/// Chapter 1's prison floors' light shadows, by night, are drawn by a
+/// renderer that drew the Prelude first as by a fresh one. (The Prelude's
+/// `m0q1b` casts 106 maps; the lights' atlas kept the tiles of 256 texels
+/// it took for them, and `prisonmainfloor` and `prisonsecondflr` differed
+/// from a fresh renderer's by 24 and 17 pixels at 512 by 384.)
+#[test]
+fn light_shadows_after_a_big_area_are_drawn_as_by_a_fresh_renderer() {
+    use mg_module::Module;
+    let root = corpus!();
+    let Some(gpu) = gpu() else { return };
+    let install = GameInstall::new(&root, None, "en");
+    let open = |name: &str| {
+        let module = Module::open(&root.join("data/nwm").join(name)).unwrap();
+        let mut game = shared_game(&root);
+        let _ = module.stack_onto(&mut game.resman, &install);
+        (module, game)
+    };
+    let model = |game: &GameData, area: ResRef| {
+        let gff = |t: ResType| Gff::read(&game.resman.get(&ResKey::new(area, t)).unwrap()).unwrap();
+        let (are, git) = (gff(ResType::ARE), gff(ResType::GIT));
+        let set = are.root.resref("Tileset").and_then(|r| mg_area::tileset(game, r).ok());
+        AreaModel::read(game, &are.root, &git.root, set.as_ref())
+    };
+    let view = |m: &AreaModel| View {
+        night: true,
+        shadows: true,
+        creature_shadows: true,
+        light_shadows: true,
+        ..View::of(m)
+    };
+    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let mut used = Renderer::new(&gpu, fmt, 1);
+    let (pm, pg) = open("Prelude.nwm");
+    let mut most = 0;
+    for area in pm.areas().unwrap() {
+        let md = model(&pg, area);
+        let loaded = AreaScene::new(&gpu, &pg, &md);
+        let scene = loaded.scene(&md, &view(&md));
+        used.render_image(&gpu, &pg.resman, &scene, &overview(&md), 512, 384);
+        most = most.max(used.drawn.light_maps_drawn);
+    }
+    assert!(most > 64, "an area of more than 64 maps first: {most}");
+    used.clear_textures();
+    let (_, cg) = open("Chapter1.nwm");
+    let (mut differ, mut drawn) = (Vec::new(), 0);
+    for area in ["prisonmainfloor", "prisonsecondflr", "prisonthirdfloor"] {
+        let area = ResRef::from_str(area).unwrap();
+        let md = model(&cg, area);
+        let loaded = AreaScene::new(&gpu, &cg, &md);
+        let scene = loaded.scene(&md, &view(&md));
+        let a = used.render_image(&gpu, &cg.resman, &scene, &overview(&md), 512, 384);
+        let mut fresh = Renderer::new(&gpu, fmt, 1);
+        let b = fresh.render_image(&gpu, &cg.resman, &scene, &overview(&md), 512, 384);
+        drawn += used.drawn.light_maps_drawn;
+        let d = a.data.chunks(4).zip(b.data.chunks(4)).filter(|(x, y)| x != y).count();
+        if d > 0 {
+            differ.push(format!("{area}: {d} pixels"));
+        }
+    }
+    assert!(drawn > 0, "light shadows drawn");
+    assert!(differ.is_empty(), "differ from a fresh renderer's: {differ:?}");
 }

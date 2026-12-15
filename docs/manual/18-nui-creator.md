@@ -3,7 +3,7 @@ type: Manual Page
 title: NUI Creator
 description: The NUI Creator - designing an Enhanced Edition UI window (JUI) on a canvas with the game's skin and fonts, images, keys, binds, swap layout variants, event handlers (or one event script for several windows), the settings file, building its scripts, making windows without the window (render, layout, import), and what the game refuses or does on its own.
 tags: [manual, nui, scripts]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-03T08:22:55Z }
+generated: { by: claude-code/claude-sonnet-5-5, at: 2026-12-12T16:13:26Z }
 sources:
   - id: mg-nui
     resource: crates/mg-nui
@@ -102,7 +102,14 @@ The group's header holds these items:
   makes the script.
 
 The text has line numbers, one for each line, in the font and colors of
-the script editor.
+the script editor. While the source group is in front, **View › Wrap
+Lines** wraps the lines that are wider than the group, as it wraps them
+in the script editor ([Scripts](07-scripts.md#the-script-editor)). A long
+string, such as a label's text, then shows whole. Only the first row of
+a line has a number, and the mark of the cursor's line covers all of its
+rows. Moonglow keeps this setting for the source apart from the setting
+for scripts. The command has no key at first. You can give it one in
+Options › Keyboard, and that key works in both editors.
 
 Moonglow sets what you type in the source when you leave the source. You
 leave it when you choose another position of the switch, click elsewhere,
@@ -913,6 +920,8 @@ not pack them, and where Moonglow does not read them back. `new`,
 `validate`, New NUI Window, and Verify (the `nui-sources` check) say so.
 They give the `include` line that takes the files in. **Build › Add
 Left-Out Files to nasher.cfg** adds that line once the files are saved.
+If only another target of `nasher.cfg` (a hak, for example) packs a
+window's files, `validate` and Verify name that target and give no line.
 
 ## What the game refuses, and what it does on its own
 

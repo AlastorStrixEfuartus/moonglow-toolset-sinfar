@@ -10,6 +10,7 @@
 //! change is one undoable command.
 
 use mg_uikit::Controls as _;
+use mg_uikit::PopupMenu as _;
 use std::collections::HashSet;
 
 use egui::{Color32, RichText, Ui};
@@ -24,6 +25,7 @@ use mg_module::dialog::{
 use mg_resman::ResKey;
 use mg_schema::{GffValue, StructExt, jrl};
 
+use crate::menu::{self, MenuGroup};
 use crate::text::{decode, encode, with_edited_text};
 use crate::widgets::{FieldTarget, LocStringEdit, commit_text, resref_field};
 use crate::{Action, Moonglow, Tab};
@@ -111,6 +113,9 @@ pub struct DialogView {
     /// Find: the pointer over it or its tree with the keys, nothing typed
     /// in), and its tree's own (`*`: the tree with the keys).
     pub(crate) keys_took: (bool, bool),
+    /// The context menu's key pressed with the tree's keys: the selected
+    /// line's menu opens as that line is drawn, in this frame.
+    menu_key: bool,
     /// Its rows' words as laid out cut to the tree's width ([`cut_words`]),
     /// by what they were cut from and to: those of this frame, and those
     /// of the frame before, which a row takes again where nothing changed.
@@ -1334,6 +1339,54 @@ fn follow_view(
     }
 }
 
+/// A Save Conversation As, kept by its step of Undo.
+pub(crate) struct SavedAs {
+    step: u64,
+    from: ResKey,
+    to: ResKey,
+    /// What `from`'s window had changed, for its Cancel.
+    window: Option<crate::blueprint::WindowChanges>,
+    /// Undo moved the editor back to `from`: Redo moves it again.
+    moved: bool,
+}
+
+/// Moves the conversation editor on `was`, with its view, to `now`.
+fn move_editor(app: &mut Moonglow, was: ResKey, now: ResKey) {
+    for (_, tab) in app.dock.iter_all_tabs_mut() {
+        if *tab == Tab::Dialog(was) {
+            *tab = Tab::Dialog(now);
+        }
+    }
+    if let Some(view) = app.dialog_views.remove(&was) {
+        app.dialog_views.insert(now, view);
+    }
+    app.dialog_keys = Some(now);
+}
+
+/// Undo or Redo of `step`: where it is a Save Conversation As, its editor
+/// goes back to the original (with what its Cancel took back then), or to
+/// the copy again.
+pub(crate) fn save_as_stepped(app: &mut Moonglow, step: u64, redo: bool) {
+    let Some(at) = app.dialog_saves.iter().position(|s| s.step == step) else { return };
+    let SavedAs { from, to, ref window, moved, .. } = app.dialog_saves[at];
+    let window = window.clone();
+    let (was, now) = if redo { (from, to) } else { (to, from) };
+    let open = |app: &Moonglow, key| app.dock.find_tab(&Tab::Dialog(key)).is_some();
+    let moves = (!redo || moved) && open(app, was) && !open(app, now);
+    app.dialog_saves[at].moved = !redo && moves;
+    if moves {
+        move_editor(app, was, now);
+        if !redo && let Some(changes) = window {
+            app.properties_changed.insert((from, GffPath::root()), changes);
+        } else {
+            app.properties_changed.remove(&(from, GffPath::root()));
+        }
+    } else if !redo && app.ws.as_ref().is_some_and(|ws| !ws.module.contains(&to)) {
+        // (The original open already: the copy's editor has nothing left.)
+        crate::tabs::close_tabs(&mut app.dock, |t| *t != Tab::Dialog(to));
+    }
+}
+
 /// What the header asked for that the editor does ([`header`]).
 #[derive(Default)]
 struct HeaderAsked {
@@ -1347,6 +1400,7 @@ struct HeaderAsked {
     down: bool,
     expand: bool,
     collapse: bool,
+    save_as: bool,
     export: Option<mg_module::dialog_io::Format>,
     import: bool,
     test: bool,
@@ -1459,6 +1513,10 @@ fn header(
         )
         .right(Item::separator())
         .right(
+            Item::button(icon::SAVE_AS, "Save As…")
+                .tip("Save the conversation under another name and edit that one"),
+        )
+        .right(
             Item::menu(Some(icon::EXPORT), "Export", formats)
                 .words_icon(true)
                 .tip("Export the lines as plain text, CSV, Twine or Ink"),
@@ -1476,6 +1534,7 @@ fn header(
     HeaderAsked {
         add: out.clicked("Add"),
         copy: out.clicked("Copy"),
+        save_as: out.clicked("Save As…"),
         cut: out.clicked("Cut"),
         paste: out.clicked("Paste"),
         paste_link: out.clicked("Paste As Link"),
@@ -1531,6 +1590,9 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             crate::palette_view::give_arrows(ui.ctx(), false);
+        } else if view.selected.is_some() && ui.input_mut(mg_uikit::take_menu_key) {
+            // (Brought into sight, its menu under it.)
+            (view.menu_key, view.reveal) = (true, true);
         } else {
             let names = !app.settings.dialog_hide_names;
             tree_keys(ui, app.game.as_deref(), &g, &mut view, &app.keymap, names);
@@ -1790,6 +1852,9 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
             Err(e) => app.log.error(format!("{}: {e}", path.display())),
         }
     }
+    if h.save_as {
+        app.dialog_save_as = Some((key, key.resref.to_string()));
+    }
     if h.test {
         view.test = Some(Vec::new());
     }
@@ -1839,9 +1904,23 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
     // The tree, in the Options' colours.
     let hl = view.highlight;
     let mut dropped: Option<Drop> = None;
-    let mut look =
-        Look::new(&app.settings, ui.visuals().dark_mode, mg_uikit::tokens(ui.ctx()).text_3);
+    let colors = theme_colors(ui.ctx(), ui.visuals().dark_mode);
+    let mut look = Look::new(&app.settings, colors, mg_uikit::tokens(ui.ctx()).text_3);
     look.bookmark_key = app.keymap.label(crate::keys::Cmd::DialogBookmark, ui.ctx());
+    look.line_keys = {
+        // (Cut, Copy, and Paste are the platform's, as `copy_cut_paste` reads them.)
+        let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+        let platform = |key| {
+            crate::keys::shown(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key), mac)
+        };
+        LineKeys {
+            add: app.keymap.label(crate::keys::Cmd::AddLine, ui.ctx()),
+            delete: app.keymap.label(crate::keys::Cmd::DeleteLine, ui.ctx()),
+            cut: platform(egui::Key::X),
+            copy: platform(egui::Key::C),
+            paste: platform(egui::Key::V),
+        }
+    };
     // (Each line cut at the tree's right edge, the owner's ruling 29: the
     // tree scrolls up and down only. What was laid out the frame before is
     // taken again where nothing changed: `cut_words`.)
@@ -1969,6 +2048,8 @@ fn editor(app: &mut Moonglow, ui: &mut Ui, key: ResKey) -> Option<crate::bluepri
     if view.collapsed.len() > folds {
         view.selected = in_sight(&g, &view.collapsed, view.selected);
     }
+    // (A line not drawn after all: no menu later, out of the blue.)
+    view.menu_key = false;
     if keys_here {
         crate::palette_view::keys_outline(ui, shown.inner_rect, crate::palette_view::Keys::Dialog);
     }
@@ -2285,7 +2366,7 @@ pub(crate) fn search_forward(app: &mut Moonglow) {
 /// next frame is asked for, once; a panel not drawn asks for nothing (the
 /// endless redraw of M4's U12 review must not come back through them).
 fn follow_panels(app: &Moonglow, ctx: &egui::Context, key: ResKey, view: &DialogView) {
-    let pass = ctx.cumulative_pass_nr();
+    let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let data = view.data_drawn.is_some_and(|(p, was)| p == pass && was != view.selected);
     let bar =
         (view.bar_drawn.get()).is_some_and(|(p, was)| p == pass && was != view.selected.is_some());
@@ -2383,7 +2464,8 @@ pub(crate) fn node_data(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) {
         return;
     };
     let focus = take_focus(app, keys);
-    view.data_drawn = Some((ui.ctx().cumulative_pass_nr(), view.selected));
+    view.data_drawn =
+        Some((ui.ctx().cumulative_pass_nr_for(egui::ViewportId::ROOT), view.selected));
     let mut actions = Vec::new();
     let scroll = egui::ScrollArea::vertical().id_salt(("dlg-node-data", key)).auto_shrink(false);
     scroll.show(ui, |ui| {
@@ -2852,6 +2934,20 @@ struct Look {
     /// Toggle Bookmark's key (Options › Keyboard), beside its entry in a
     /// row's right-click menu; empty where it has none.
     bookmark_key: String,
+    /// The keys of Add, Delete, Cut, Copy, and Paste, beside their entries
+    /// in a row's right-click menu.
+    line_keys: LineKeys,
+}
+
+/// The keys the conversation editor reads for a line's commands, as a
+/// menu shows them (empty where a command has none).
+#[derive(Default)]
+struct LineKeys {
+    add: String,
+    delete: String,
+    cut: String,
+    copy: String,
+    paste: String,
 }
 
 /// The NPC's and the player's text colors by default, for the dark theme
@@ -2864,14 +2960,26 @@ pub(crate) fn default_colors(dark: bool) -> ([u8; 3], [u8; 3]) {
     }
 }
 
+/// The NPC's and the player's text colors where Options › Conversation
+/// Editor chooses none: the applied theme's (a user theme's
+/// `[conversation]`), else [`default_colors`] of its lightness.
+pub(crate) fn theme_colors(ctx: &egui::Context, dark: bool) -> ([u8; 3], [u8; 3]) {
+    let (npc, pc) = default_colors(dark);
+    let editors = mg_uikit::editor_colors(ctx);
+    let rgb = |c: Option<Color32>, d: [u8; 3]| c.map_or(d, |c| [c.r(), c.g(), c.b()]);
+    (rgb(editors.npc, npc), rgb(editors.pc, pc))
+}
+
 impl Look {
-    /// `link`: a link's lines' color (the theme's weak text).
-    fn new(s: &crate::Settings, dark: bool, link: Color32) -> Look {
+    /// `link`: a link's lines' color (the theme's weak text); `colors`:
+    /// the NPC's and the player's where Options chooses none
+    /// ([`theme_colors`]).
+    fn new(s: &crate::Settings, colors: ([u8; 3], [u8; 3]), link: Color32) -> Look {
         let rgb = |c: Option<[u8; 3]>, [r, g, b]: [u8; 3]| {
             let [r, g, b] = c.unwrap_or([r, g, b]);
             Color32::from_rgb(r, g, b)
         };
-        let (npc, pc) = default_colors(dark);
+        let (npc, pc) = colors;
         Look {
             names: !s.dialog_hide_names,
             scripts: !s.dialog_hide_scripts,
@@ -2881,6 +2989,7 @@ impl Look {
             levels: usize::MAX,
             least: 0.0,
             bookmark_key: String::new(),
+            line_keys: LineKeys::default(),
         }
     }
 }
@@ -3297,40 +3406,94 @@ fn draw_flat_row(
                 ui.painter().rect_stroke(r.rect, 2.0, stroke, egui::StrokeKind::Inside);
             }
         }
-        mg_uikit::context_menu(&r, |ui| {
+        let keyed = view.menu_key && view.selected == Some(row);
+        view.menu_key &= !keyed;
+        mg_uikit::context_menu_keyed(&r, keyed, |ui| {
             view.selected = Some(row);
-            if linked
-                && ui
-                    .button("Go to Linked")
-                    .on_hover_text("The line this row links to, where it is owned")
-                    .clicked()
-            {
-                go_to_line(view, g, kind, index);
-                ui.close();
-            }
-            for (label, asked) in [
-                ("Add", Asked::Add),
-                ("Copy", Asked::Copy),
-                ("Cut", Asked::Cut),
-                ("Paste", Asked::Paste),
-                ("Paste As Link", Asked::PasteLink),
-                ("Delete", Asked::Delete),
-            ] {
-                if ui.button(label).clicked() {
-                    view.menu = Some(asked);
+            if menu::rulings::CONVERSATION_IN_AURORA_ORDER {
+                if linked
+                    && ui
+                        .button("Go to Linked")
+                        .on_hover_text("The line this row links to, where it is owned")
+                        .clicked()
+                {
+                    go_to_line(view, g, kind, index);
                     ui.close();
                 }
+                for (label, asked) in [
+                    ("Add", Asked::Add),
+                    ("Copy", Asked::Copy),
+                    ("Cut", Asked::Cut),
+                    ("Paste", Asked::Paste),
+                    ("Paste As Link", Asked::PasteLink),
+                    ("Delete", Asked::Delete),
+                ] {
+                    if ui.button(label).clicked() {
+                        view.menu = Some(asked);
+                        ui.close();
+                    }
+                }
+                mg_uikit::menu_separator(ui);
+                let mut entry = egui::Button::new("Bookmark");
+                if !look.bookmark_key.is_empty() {
+                    let keys = mg_uikit::MenuKeys::new(ui, look.bookmark_key.clone());
+                    entry = entry.shortcut_text(keys.atom());
+                }
+                if ui.add(entry).on_hover_text(BOOKMARK_TIP).clicked() {
+                    view.menu = Some(Asked::Bookmark);
+                    ui.close();
+                }
+                return;
             }
-            mg_uikit::menu_separator(ui);
-            let mut entry = egui::Button::new("Bookmark");
-            if !look.bookmark_key.is_empty() {
-                let keys = mg_uikit::MenuKeys::new(ui, look.bookmark_key.clone());
-                entry = entry.shortcut_text(keys.atom());
-            }
-            if ui.add(entry).on_hover_text(BOOKMARK_TIP).clicked() {
-                view.menu = Some(Asked::Bookmark);
-                ui.close();
-            }
+            let keys = &look.line_keys;
+            menu::menu_groups(ui, |ui, group| match group {
+                MenuGroup::Open => {
+                    if linked
+                        && ui
+                            .button("Go to Linked")
+                            .on_hover_text("The line this row links to, where it is owned")
+                            .clicked()
+                    {
+                        go_to_line(view, g, kind, index);
+                        ui.close();
+                    }
+                }
+                MenuGroup::Clipboard => {
+                    for (label, key, asked) in [
+                        (menu::labels::CUT, keys.cut.as_str(), Asked::Cut),
+                        (menu::labels::COPY, keys.copy.as_str(), Asked::Copy),
+                        (menu::labels::PASTE, keys.paste.as_str(), Asked::Paste),
+                        ("Paste As Link", "", Asked::PasteLink),
+                    ] {
+                        if menu::keyed(ui, label, key).clicked() {
+                            view.menu = Some(asked);
+                            ui.close();
+                        }
+                    }
+                }
+                MenuGroup::New => {
+                    if menu::keyed(ui, "Add", &keys.add).clicked() {
+                        view.menu = Some(Asked::Add);
+                        ui.close();
+                    }
+                }
+                MenuGroup::View => {
+                    if menu::keyed(ui, "Bookmark", &look.bookmark_key)
+                        .on_hover_text(BOOKMARK_TIP)
+                        .clicked()
+                    {
+                        view.menu = Some(Asked::Bookmark);
+                        ui.close();
+                    }
+                }
+                MenuGroup::Delete
+                    if menu::keyed(ui, menu::labels::DELETE, &keys.delete).clicked() =>
+                {
+                    view.menu = Some(Asked::Delete);
+                    ui.close();
+                }
+                _ => {}
+            });
         });
         let r = match cond {
             Some(c) => r.on_hover_text(format!("Appears when {c} returns TRUE")),
@@ -3677,7 +3840,7 @@ fn script_with_params(
         let add_set = mg_uikit::KitButton::new(None, "Add Set").opens(open).tip(tip);
         let add_set = ui.add(add_set.text_size(size));
         let menu = egui::Popup::menu(&add_set).id(popup).style(mg_uikit::menu_style);
-        menu.show(|ui| {
+        menu.show_menu(|ui| {
             mg_uikit::menu_rows(ui);
             match crate::widgets::sets_menu(ui, &mut app.log, &PARAMETER_SETS, dir.as_deref()) {
                 Some(SetChoice::Add(set)) => chosen.push(set),
@@ -4164,6 +4327,31 @@ pub(crate) fn new_file() -> Vec<u8> {
 
 /// The New Conversation window.
 pub(crate) fn windows(app: &mut Moonglow, ui: &mut Ui) {
+    if let Some((from, mut name)) = app.dialog_save_as.clone() {
+        let window = NameWindow {
+            new: false,
+            title: "Save Conversation As",
+            label: "New name (up to 16 characters)",
+            restype: ResType::DLG,
+            taken: "The module has a conversation of this name; it will be replaced.",
+            replaces: true,
+            own: Some(from),
+            button: "Save",
+        };
+        let module = app.ws.as_ref().map(|w| &w.module);
+        app.dialog_save_as = match window.show(ui.ctx(), module, &mut name) {
+            Named::Open => Some((from, name)),
+            Named::Cancelled => None,
+            Named::Chosen(to) => {
+                // (Its own name: what the workspace holds is what there is.)
+                if to != from {
+                    app.save_conversation_as(from, to);
+                }
+                None
+            }
+        };
+    }
+
     use crate::widgets::{NameWindow, Named};
     let Some(mut name) = app.new_dialog.clone() else { return };
     let window = NameWindow {
@@ -4173,6 +4361,7 @@ pub(crate) fn windows(app: &mut Moonglow, ui: &mut Ui) {
         restype: ResType::DLG,
         taken: "The module already has a conversation of this name.",
         replaces: false,
+        own: None,
         button: "Create",
     };
     let module = app.ws.as_ref().map(|w| &w.module);
@@ -4377,6 +4566,45 @@ fn search_pane(
 }
 
 impl Moonglow {
+    /// Save Conversation As (Aurora's Save As): the conversation as it is
+    /// now is written as `to`, `from` is set back as its window found it
+    /// (as its Cancel would), in one Undo step, and the editor moves on to
+    /// the copy.
+    fn save_conversation_as(&mut self, from: ResKey, to: ResKey) {
+        // (One only looked at is not the module's: as the editor shows it.)
+        let Some(ws) = &mut self.ws else { return };
+        let data = match ws.is_viewed(&from) {
+            true => ws.doc(&from).ok().and_then(|g| g.to_bytes().ok()),
+            false => self.copy_source(from),
+        };
+        let Some(data) = data else { return };
+        let window = (from, GffPath::root());
+        let mut edits = vec![Edit::SetResource { key: to, data: Some(data) }];
+        // (Saved with the window open: back to what is on disk, which the
+        // next save then leaves as it is.)
+        if self.properties_changed.get(&window).is_some_and(|c| c.saved) {
+            if let Some(on_disk) = self.ws.as_ref().and_then(|ws| ws.saved().get(&from)) {
+                edits.push(Edit::SetResource { key: from, data: Some(on_disk.to_vec()) });
+            }
+        } else if let Some(mut back) = crate::blueprint::cancel_command(self, &window, false) {
+            back.edits.retain(|e| *e.key() == from);
+            edits.append(&mut back.edits);
+        }
+        if let Err(e) = self.apply(Command::new(format!("Save {from} as {to}"), edits)) {
+            return self.log.error(e.to_string());
+        }
+        let changes = self.properties_changed.remove(&window);
+        self.properties_changed.remove(&(to, GffPath::root()));
+        if let Some(step) = self.ws.as_ref().and_then(|ws| ws.last_step()) {
+            self.dialog_saves.push(SavedAs { step, from, to, window: changes, moved: false });
+        }
+        // (The one replaced, open in an editor of its own: this one takes
+        // its place.)
+        crate::tabs::close_tabs(&mut self.dock, |t| *t != Tab::Dialog(to));
+        move_editor(self, from, to);
+        self.log.info(format!("Saved {from} as {to}"));
+    }
+
     /// Brings conversation `key`'s Search to the front as Find (Ctrl+F)
     /// does, from the next frame ([`search_forward`]). For the window's
     /// tests.

@@ -2,10 +2,40 @@
 //! or made headless for offscreen rendering and tests.
 
 use crate::backend::AdapterChoice;
+use std::collections::HashMap;
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mg_image::Rgba;
+
+/// Cached immutable built-in WGSL render pipelines and layouts for a device,
+/// keyed by `(color_format, sample_count)`. Shared across fresh [`Gpu`]
+/// handles on the same device so tests and renderer rebuilds do not recompile
+/// all 36 built-in pipelines repeatedly.
+#[derive(Debug, Default)]
+pub struct BuiltinCache {
+    entries: Mutex<HashMap<(wgpu::TextureFormat, u32), Arc<crate::renderer::BuiltinPipelines>>>,
+}
+
+impl BuiltinCache {
+    pub(crate) fn get_or_build(
+        &self,
+        key: (wgpu::TextureFormat, u32),
+        build: impl FnOnce() -> crate::renderer::BuiltinPipelines,
+    ) -> Arc<crate::renderer::BuiltinPipelines> {
+        if let Some(found) = self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return found.clone();
+        }
+        let built = Arc::new(build());
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(|| built)
+            .clone()
+    }
+}
 
 /// The features a device is asked for where its adapter has them: BC
 /// textures (the game's are mostly BC-compressed: uploaded as they are),
@@ -40,10 +70,23 @@ pub struct Gpu {
     /// How many submissions went through [`Gpu::submit`] (this device's
     /// clones share them).
     submits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Immutable built-in WGSL pipelines cached per `(color_format, sample_count)`.
+    pub(crate) builtins: Arc<BuiltinCache>,
 }
 
 impl Gpu {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Gpu {
+        Gpu::with_builtins(device, queue, Arc::new(BuiltinCache::default()))
+    }
+
+    /// Creates a [`Gpu`] handle sharing an existing [`BuiltinCache`] for
+    /// `device` (all mutable state — mesh pool, texture limits, and submission
+    /// counts — starts fresh).
+    pub fn with_builtins(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        builtins: Arc<BuiltinCache>,
+    ) -> Gpu {
         Gpu {
             device,
             queue,
@@ -51,7 +94,15 @@ impl Gpu {
             texture_limit: Default::default(),
             keep_rgba: Default::default(),
             submits: Default::default(),
+            builtins,
         }
+    }
+
+    /// Returns a fresh [`Gpu`] handle on the same device and queue, sharing
+    /// only the immutable built-in pipeline cache (mesh pool, texture limits,
+    /// compression setting, and submission counter are isolated).
+    pub fn fresh(&self) -> Gpu {
+        Gpu::with_builtins(self.device.clone(), self.queue.clone(), self.builtins.clone())
     }
 
     /// Submits `buffers` to the queue, counted: the submission of an
@@ -276,15 +327,30 @@ fn headless_pick(choice: &AdapterChoice) -> Result<(wgpu::Adapter, crate::backen
     {
         eprintln!("{said}");
     }
-    let backends = from_environment.unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        backend_options: crate::dx12::backend_options(),
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
     let platform = crate::backend::Platform::current();
+    let enumerate = |backends: wgpu::Backends| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            backend_options: crate::dx12::backend_options(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        pollster::block_on(instance.enumerate_adapters(backends))
+    };
+    // (OpenGL only where nothing else draws: `instance_backends`. The
+    // last set it asked about is the one taken, most often: its adapters
+    // are kept rather than found again.)
+    let mut last: Option<(wgpu::Backends, Vec<wgpu::Adapter>)> = None;
+    let backends = crate::backend::instance_backends(from_environment, None, platform, |b| {
+        let found = enumerate(b);
+        let infos = found.iter().map(|a| a.get_info()).collect();
+        last = Some((b, found));
+        infos
+    });
+    let adapters = match last {
+        Some((b, found)) if b == backends => found,
+        _ => enumerate(backends),
+    };
+    let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
     let pick = crate::backend::pick_chosen(&infos, choice, from_environment.is_some(), platform)
         .map_err(|e| format!("no graphics adapter to draw with: {e}"))?;
     let adapter = adapters.into_iter().nth(pick.index).expect("picked among them");

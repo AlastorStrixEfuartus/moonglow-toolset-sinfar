@@ -3,7 +3,12 @@ type: Manual Page
 title: Modules
 description: Modules - opening and saving, where things are used and renaming, find and replace, advanced search, nasher projects, merging in git (mg merge-gff as the merge driver), the project file (moonglow.toml) and its field names ([fields.<type>]), your builder code, described variables (variables.toml, and their fields on the Project Variables page), claimed and protected areas (the claims table), the project's commands (File › Project, update and submit, one run as the module opens), recovering unsaved work, Module Properties, haks and talk tables, the hak editor, the 2DA editor, import and export.
 tags: [manual, modules, haks, nasher]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-06T16:08:41Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-14T11:57:57Z }
+sources:
+  - id: folder-save
+    resource: "crates/mg-ui/src/lib.rs, Action::SaveAsFolderDialog and Action::SaveAt"
+  - id: folder-destination
+    resource: "crates/mg-module/src/folder.rs, check_new_destination"
 ---
 
 # Modules
@@ -139,11 +144,22 @@ The sections below tell how to open and save a module.
   that it leaves the folder beside the `.mod` as it is.
 - **File › Save** (Ctrl+S) writes the module where it came from, as an
   archive or as a folder.
-  - **Save As…** writes the module as a `.mod` in another place. If you
-    give a name with no extension, it writes a module folder.
-  - Moonglow does not save into a folder that holds resources that are
-    not the module's, and it deletes nothing in that folder. Choose an
-    empty folder or the module's own folder.
+  - **File › Save As Folder…** saves the module as loose files, even
+    straight from the New Module wizard. Create a folder in the picker
+    or select an empty one. A name such as `Castle.v2` works. The folder
+    becomes the open module, and Ctrl+S saves there from then on.
+  - **Save As…** writes a `.mod` in another place. A name without an
+    extension still saves a folder if the file picker accepts it. Some
+    systems add `.mod` automatically.
+  - Both **Save As Folder…** and **Save As…** with no extension require a
+    new or empty folder for a copy. By default, saving `Castle.v2/` also
+    writes `Castle.v2.mod` beside it. Moonglow stops before saving the copy
+    if the archive, its temporary file or a backup it would use already
+    exists. Choose another folder name or turn off **Write a .mod beside
+    a module folder on save** in **Tools › Options › General**.
+  - These checks apply to copies. **Save** updates the open folder and
+    its companion archive as usual when that option is on. Choosing the
+    open folder in **Save As Folder…** works like **Save**.
   - For a new module, Moonglow offers `<name>.mod` in the user folder's
     `modules` folder. The game (and Test Module) finds it there.
 - **A `.mod` that another program saves while the module is open** (for
@@ -239,8 +255,8 @@ area, conversation, or blueprint.
   - Click a place to go there: the area with the object selected, the
     conversation line, or the script line.
   - Right-click a place (or press Shift+F10 when the keyboard is on it)
-    to open a menu. The menu has a plugin's commands for the place, then
-    **Copy** and **Copy All**.
+    to open a menu. The menu has **Copy** and **Copy All**, then a
+    plugin's commands for the place.
   - **Copy** copies the place, then the resource and field that name it,
     as one line.
   - **Copy All** copies every place in the list.
@@ -467,8 +483,8 @@ creature GUARD_01 › item OLD_SWORD`, `sword.uti`, `keep (area)`. Beside
 each place is what matched (`Skill Bonus: Hide +5`, `sDeidad (string) =
 "Ezra"`).
 - Click a result to go there.
-- Right-click a result for a plugin's commands for it, then **Copy** and
-  **Copy All**. **Copy** copies its place and what matched, as one line.
+- Right-click a result for **Copy** and **Copy All**, then a plugin's
+  commands for it. **Copy** copies its place and what matched, as one line.
   **Copy All** copies every result in the list, checked or not.
 - When the keyboard is on a result's place (Tab), Shift+F10 opens that
   menu and Ctrl+C copies the result.
@@ -593,21 +609,50 @@ into it directly. You do not unpack or pack between the toolset and git.
   that file, and the project would not read it back when you open the
   project again. Add the file's extension to the include (for example, a
   NUI window's `jui` and `txt`).
-- **Moonglow names the files that the include leaves out.** When you open
-  a project, and when a file is moved to a folder that the include does
-  not look in, the log lists these files. They are the files in the
-  source folders that Moonglow would read and that the include leaves
-  out. An example is a NUI window's `.txt` only beside its `.jui`.
-  Moonglow does not touch what an `exclude` leaves out.
-  - **Build › Add Left-Out Files to
-    nasher.cfg** adds a line for their kinds beside the include that they
-    lie under (`include = "src/**/*.{jui,txt}"`). Then Moonglow reads the
+- **Moonglow tells you about the files that the include leaves out.**
+  These are the files in the source folders that Moonglow would read,
+  that the edited target's include leaves out, and that no other target
+  of `nasher.cfg` packs. An example is a NUI window's `.txt` only beside
+  its `.jui`. When you open a project, and when a file is moved to a
+  folder that the include does not look in, the log counts these files by
+  type. **Problems** lists each of them under **nasher Sources**.
+- **Files that another target packs** are not listed. You can keep a
+  hak's files beside the module's scripts. The module's own kinds are the
+  exception, so that a NUI window moved out of the module's sources does
+  not go unnoticed. These kinds are `jui`, its `txt`, `nss`, `ncs`, the
+  files that nasher keeps as JSON, and `2da` if the module target packs
+  2DAs. If only another target packs such a file, the log and **Problems**
+  say which target.
+  - **Add Left-Out Files** (the button beside **nasher Sources** in
+    Problems, or **Build › Add Left-Out Files to nasher.cfg**) adds an
+    `include` line for the files' kinds beside the include that they lie
+    under (`include = "src/**/*.{jui,txt}"`). Then Moonglow reads the
     files, and nasher packs them from then on too.
+  - It never takes in a file that another target packs. Where one line
+    would, it adds a line for each folder, or for each file.
   - The line goes into the sources of the target that you edit. If that
     target has no includes of its own, it goes into the package's
     sources.
-  - If the line would not take the files in, Moonglow writes nothing, and
-    the log says so.
+  - If no line would take the files in, Moonglow writes nothing, and the
+    log says so.
+- **To quiet files that you leave out on purpose**, add an `exclude` to
+  the sources of the module target:
+
+  ```toml
+  [target]
+  name = "default"
+  file = "mymodule.mod"
+
+    [target.sources]
+    include = "src/**/*.{nss,json}"
+    exclude = "src/art/**"
+  ```
+
+  - Put it in the target's own `[target.sources]`, not in
+    `[package.sources]`. A hak target that has no `exclude` of its own
+    takes the package's, and would then leave those files out of the hak.
+  - A target's own `exclude` replaces the ones that it took from the
+    package or its parent. Write those lines in the target too.
 - **A file that Moonglow cannot read** (for example, JSON broken by a
   merge's conflict markers) stays out of the module, and the log says so.
   The rest of the project opens. Repair or delete the file. A save never
@@ -1248,7 +1293,7 @@ characters. `{a,b}` matches either alternative.
 | `[resrefs] pattern` | How Moonglow makes the ResRefs that it proposes. `{name}` occurs once. `{code}` (the builder's code) and `{kind}` (the kind's text, by `kinds`) occur at most once each. The rest is letters, digits, and `_` (`"{name}_{code}"`, `"t{code}{name}"`). Without `{code}`, the pattern is the team's prefix, for everyone, with a code or not (`"tdod_{name}"`, `"tdod_{kind}{name}"`). | `"{code}_{name}"`, where a builder has a code. |
 | `[resrefs] kinds` | The text that `{kind}` stands for, by the kind of resource: `area`, `creature`, `door`, `encounter`, `item`, `placeable`, `sound`, `store`, `trigger`, `waypoint`, `script`, `conversation` (`{ creature = "n_", item = "i_" }`). A kind that is not named has no text. | No `{kind}` text. |
 | `[used] scripts`, `conversations`, `blueprints` | What [Unused](09-build-and-test.md#what-counts-as-used) (Build Module, `mg verify --unused`) counts as used, although nothing in the module names it. Examples: a script that `ExecuteScript` runs by a name made at run time (`"j_ai_" + sMode`), a blueprint that `CreateObject` makes in that way (any type, by its ResRef), and a conversation started in that way. Names and globs follow the rule of Verify's leave-outs (`*`, `?`, `[abc]`, `[a-z]`, `[!abc]`, `{a,b}`, case not important), on the ResRef. Build Module's **Mark as Used** and **Counted as Used** write this key, and so does `mg used`. They keep the rest of the file as it is written. Aurora never touches the file. | None. |
-| `[verify] skip` | What [Verify](09-build-and-test.md#verify-module) leaves out for everyone who works on the module: the words of **Options › Verify**'s **Also leave out** and `mg verify --skip`. These are groups, checks, categories of references, haks, folders, resources, and globs of resources (`"ashto_*.mdl"`, `"[tz]cn01.set"`: a glob matches the whole name with its extension, and case is not important). Use it for a list of known-bad content in the team's haks, which the module does not use. Verify leaves out these and each builder's own Options (or `--skip`), both. Its summary line and the JSON's `skipped` say where each thing was given (`from the project`). A word that Verify cannot read gives a warning with its line, and Moonglow does not use it. A word that leaves nothing out gives a warning when Verify runs. The section is the team's: in `.moonglow/user.toml`, it gives a warning. Moonglow 5.18.0 gives the warning "[verify] is not a section Moonglow reads", and reads the rest of the file. | Nothing is left out but what each builder leaves out. |
+| `[verify] skip` | What [Verify](09-build-and-test.md#verify-module) leaves out for everyone who works on the module: the words of **Options › Verify**'s **Also leave out** and `mg verify --skip`. These are groups, checks, categories of references, haks, folders, resources, globs of haks (`"hak:cep2*"`), and globs of resources (`"ashto_*.mdl"`, `"[tz]cn01.set"`: a glob matches the whole name with its extension, and case is not important). Use it for a list of known-bad content in the team's haks, which the module does not use. Verify leaves out these and each builder's own Options (or `--skip`), both. Its summary line and the JSON's `skipped` say where each thing was given (`from the project`). A word that Verify cannot read gives a warning with its line when the module opens and again when Verify runs, and Moonglow does not use it. A word that leaves nothing out gives a warning when Verify runs. The section is the team's: in `.moonglow/user.toml`, it gives a warning. Moonglow 5.18.0 gives the warning "[verify] is not a section Moonglow reads", and reads the rest of the file. | Nothing is left out but what each builder leaves out. |
 | `[tilesets] hidden` | Tilesets, by resref or glob (`["zcn01", "z*"]`, and case is not important), that the [Area Wizard](04-areas.md) and Change Tileset leave out of their lists. Use it for another version of a set that the team does not want builders to pick (the game's set, its EE facelift, or a hak's copy). These tilesets stay in the game's load order. An area on one of them opens, draws, and is named as any other. **Show hidden tilesets** in either window lists them all the same. It is off when the window opens. Change Tileset always lists the area's own tileset. | Every tileset is listed. |
 | `[pack] compile_models` | A nasher project's **Build › Pack** (and `mg build`) compiles the models kept as text (ASCII `.mdl`) into the target's file as they go in. It does this as **Compile Models** does for a hak's models. Each model compiles against its supermodel from the project, its haks, or the game. If a model cannot compile (errors in its text, or its supermodel is found nowhere), it goes in as the text that it is, and the log says why. The project's sources stay as text. | The models go in as text. |
 | `[lights] generated` | Sets [Custom Light](04-areas.md#lights-of-any-color-and-reach) on (`true`) or off (`false`) for everyone who works on the module, whatever their Tools › Options › Area say. Custom Light makes lights of any color and reach, as a model and a placeables.2da row written into a hak. | Each builder's Tools › Options › Area (off by default). |
@@ -1562,7 +1607,7 @@ gives a note, and the `label` and `tooltip` apply.
 | `row:Text bubble` | door, placeable, creature | The **Text bubble** row (`TextBubbleType` and `TextBubbleText`). |
 | `MiscVisuals/UiDiscoverMask` | door, placeable, creature | The **Shown** row. |
 | `MiscVisuals/VisibleDistance` | door, placeable, creature | The **Visible distance** row. |
-| `row:Scale` | placeable, creature | The **Scale** row (a creature's only when it is placed). |
+| `row:Scale` | placeable, creature | The **Scale** row (a creature's only when it is placed). The names **ScaleX**, **ScaleY**, and **ScaleZ** in the row do not change. |
 | `row:Tint` | placeable | The **Tint** section on the Visuals page. |
 
 A page is hidden only when the project hides all of its lists. A
@@ -1687,7 +1732,8 @@ These use the pattern:
 - **Reuse › Add to Palette** (`ab_wswls003` for a placed `nw_wswls001`);
 - **Setup Store**'s conversation and script (`ab_store001`,
   `ab_openstore001`);
-- **Copy…** and **Edit Copy…** (`ab_nw_chicken001`);
+- **Edit Copy…** in the module tree and in the palette
+  (`ab_nw_chicken001`);
 - the Script Wizard's names (`ab_sc_001`, `ab_at_001`);
 - **New Script…**, **New Conversation…**, **New NUI Window…**, and **Add
   Popup Text…**. Their name starts with the code, and the cursor is where
@@ -3075,7 +3121,10 @@ You can then look it over and save it.
   other way. Size sorts the largest first.
   - Click to select. Ctrl+click adds to the selection. Shift+click
     selects from the one clicked last to this one.
-  - Right-click for **View**, **Edit Table** (a 2DA), **Rename…**,
+  - Right-click for **View**, **Edit Table** (a 2DA), **Open in
+    Moonglow Viewer** (a model, a walkmesh, a texture, or a blueprint,
+    as the hak has it now: see [Open in Moonglow
+    Viewer](02-main-window.md#open-in-moonglow-viewer)), **Rename…**,
     **Extract…**, and **Remove**. If the row is selected, **Extract…**
     and **Remove** apply to all the selected rows. If it is not
     selected, they apply to that row only.
@@ -3304,6 +3353,17 @@ tables:
   **Browse…** there takes a file anywhere else (for example, in an
   `override` or `development` folder). With no module open, Moonglow
   asks for the file at once.
+
+The tab of a table that you edit in a hak names the hak, as the tab of
+a read-only copy names its layer: `appearance.2da from hak:myhak`. For a
+hak that you did not save yet, the tab says `from New hak`. The tooltip
+of the tab says the hak's file: `appearance.2da in the hak myhak.hak`.
+Thus you can tell apart two tables of one name that you edit in two
+haks. If two haks that you edit tables in have one file name (for
+example, `x.hak` in two folders), the tooltip also says the folder of
+the hak. For a hak that you did not save yet, it says `not saved yet`.
+The tab of a table of the module, or of a file, shows the name of the
+table alone.
 
 The table is a grid. As it scrolls, the column names stay at the top,
 and the rows' numbers stay at the left. Over the grid is the editor's

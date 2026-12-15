@@ -922,6 +922,7 @@ pub(crate) fn contents_ui(
                 header = header.open(Some(true));
             }
             let links = keys.links.as_deref();
+            let (menu, cursor) = (keys.menu, keys.cursor);
             let (clicked, hovered) = (&mut keys.clicked, &mut keys.hovered);
             let (picked, together) = (&mut keys.picked, &mut keys.together);
             let (shown_header, eye) = header.show_eyed(ui, |ui| {
@@ -1020,87 +1021,107 @@ pub(crate) fn contents_ui(
                     if r.hovered() {
                         *hovered = Some(TreeAt::Object(area, *kind, index));
                     }
-                    mg_uikit::context_menu(&r, |ui| {
-                        // Several chosen, this one among them: what is
-                        // done to them together.
+                    let keyed = keys_menu(ui, menu, cursor, TreeAt::Object(area, *kind, index));
+                    mg_uikit::context_menu_keyed(&r, keyed, |ui| {
+                        use crate::menu::{self, MenuGroup, labels};
+                        // (The kinds of those chosen, for the plugins'
+                        // commands: its own, or of all chosen.)
+                        let mut kinds = vec![mg_plugin::Target::Placed(*kind)];
                         if several {
-                            let n = chosen.map_or(0, BTreeSet::len);
-                            mg_uikit::menu_note(ui, format!("{n} objects chosen"));
-                            mg_uikit::menu_separator(ui);
+                            let all = chosen.into_iter().flatten();
+                            kinds = all.map(|(k, _)| mg_plugin::Target::Placed(*k)).collect();
+                            kinds.sort();
+                            kinds.dedup();
                         }
-                        // Variables and Properties last, as in Aurora;
-                        // Adjust Location… after Go To, as the area
-                        // view's menu has it near the top.
-                        for (label, asked) in [
-                            ("Go To", Asked::Go),
-                            ("Adjust Location…", Asked::Adjust),
-                            ("Preview", Asked::Preview),
-                            ("Find in Palette", Asked::FindInPalette),
-                            ("Copy", Asked::Copy),
-                            ("Delete", Asked::Delete),
-                            ("Export as Blueprint…", Asked::Export),
-                            ("Variables…", Asked::Variables),
-                            ("Properties", Asked::Properties),
-                        ] {
-                            if asked == Asked::Preview && (several || !previewable(*kind)) {
-                                continue;
+                        // What was asked, and the object a Go to link leads
+                        // to.
+                        let (mut asked, mut led) = (None, None);
+                        let one = !several;
+                        // Several chosen, this one among them: what is done
+                        // to them together; one at a time, its blueprint,
+                        // its variables; Properties of several of one kind.
+                        // Variables and Properties last, as in Aurora.
+                        menu::menu_groups(ui, |ui, group| match group {
+                            MenuGroup::About if several => {
+                                let n = chosen.map_or(0, BTreeSet::len);
+                                mg_uikit::menu_note(ui, format!("{n} objects chosen"));
                             }
-                            if asked == Asked::Adjust && read_only {
-                                continue;
-                            }
-                            if asked == Asked::Variables {
-                                // (The plugins' commands for it, or for
-                                // the kinds of those chosen, before.)
-                                let mut kinds = vec![mg_plugin::Target::Placed(*kind)];
-                                if several {
-                                    let all = chosen.into_iter().flatten();
-                                    kinds =
-                                        all.map(|(k, _)| mg_plugin::Target::Placed(*k)).collect();
-                                    kinds.sort();
-                                    kinds.dedup();
+                            MenuGroup::Open => {
+                                if ui.button(labels::GO_TO).clicked() {
+                                    asked = Some(Asked::Go);
                                 }
+                                let preview = menu::row_if(
+                                    ui,
+                                    one && previewable(*kind),
+                                    labels::PREVIEW,
+                                );
+                                let tip = menu::PREVIEW_TIP;
+                                if preview.is_some_and(|r| r.on_hover_text(tip).clicked()) {
+                                    asked = Some(Asked::Preview);
+                                }
+                                let find = menu::row_if(ui, one, labels::FIND_IN_PALETTE);
+                                if find.is_some_and(|r| {
+                                    r.on_hover_text(menu::FIND_IN_PALETTE_TIP).clicked()
+                                }) {
+                                    asked = Some(Asked::FindInPalette);
+                                }
+                                // (Go to Destination, Go to What Leads
+                                // Here: one object at a time.)
+                                if one && let Some(links) = links {
+                                    let placed =
+                                        mg_edit::transition::Placed::new(area, *kind, index);
+                                    led = crate::destination::menu_items(ui, links, placed);
+                                }
+                            }
+                            MenuGroup::Edit if !read_only => {
+                                if ui.button("Adjust Location…").clicked() {
+                                    asked = Some(Asked::Adjust);
+                                }
+                            }
+                            MenuGroup::Clipboard => {
+                                if ui.button(labels::COPY).clicked() {
+                                    asked = Some(Asked::Copy);
+                                }
+                            }
+                            MenuGroup::Export => {
+                                let export = menu::row_if(ui, one, "Export as Blueprint…");
+                                let tip = "Write it into an .erf as a blueprint, with its items, \
+                                           for another module";
+                                if export.is_some_and(|r| r.on_hover_text(tip).clicked()) {
+                                    asked = Some(Asked::Export);
+                                }
+                            }
+                            MenuGroup::Plugins => {
                                 if let Some(i) = crate::plugins::menu_commands(ui, commands, &kinds)
                                 {
-                                    *go = Some((area, *kind, index, Asked::Plugin(i)));
-                                    *together = several;
+                                    asked = Some(Asked::Plugin(i));
                                 }
-                                mg_uikit::menu_separator(ui);
                             }
-                            // (One at a time: its variables, and a
-                            // blueprint of it; Properties of several of one
-                            // kind.)
-                            let one = matches!(
-                                asked,
-                                Asked::Export | Asked::Variables | Asked::FindInPalette
-                            );
-                            if several && (one || (asked == Asked::Properties && !one_kind)) {
-                                continue;
+                            MenuGroup::Delete => {
+                                if ui.button(labels::DELETE).clicked() {
+                                    asked = Some(Asked::Delete);
+                                }
                             }
-                            let mut b = ui.button(label);
-                            if asked == Asked::Export {
-                                b = b.on_hover_text(
-                                    "Write it into an .erf as a blueprint, with its items, for \
-                                     another module",
-                                );
+                            MenuGroup::Properties => {
+                                let variables = menu::row_if(ui, one, labels::VARIABLES);
+                                if variables.is_some_and(|r| r.clicked()) {
+                                    asked = Some(Asked::Variables);
+                                }
+                                let properties =
+                                    menu::row_if(ui, one || one_kind, labels::PROPERTIES);
+                                if properties.is_some_and(|r| r.clicked()) {
+                                    asked = Some(Asked::Properties);
+                                }
                             }
-                            if b.clicked() {
-                                *go = Some((area, *kind, index, asked));
-                                *together = several;
-                                ui.close();
-                            }
-                            // (Go to Destination, Go to What Leads Here:
-                            // after Find in Palette, as the area view's
-                            // menu has them; one object at a time.)
-                            if asked == Asked::FindInPalette
-                                && let Some(links) = links
-                                && let Some(to) = crate::destination::menu_items(
-                                    ui,
-                                    links,
-                                    mg_edit::transition::Placed::new(area, *kind, index),
-                                )
-                            {
-                                *go = Some((to.area, to.kind, to.index, Asked::Go));
-                            }
+                            _ => {}
+                        });
+                        if let Some(asked) = asked {
+                            *go = Some((area, *kind, index, asked));
+                            *together = several;
+                            ui.close();
+                        }
+                        if let Some(to) = led {
+                            *go = Some((to.area, to.kind, to.index, Asked::Go));
                         }
                     });
                 }
@@ -1197,15 +1218,22 @@ fn start_row(
     if keys.cursor == Some(at) && keys.moved {
         bring_into_view(ui, r.rect);
     }
-    mg_uikit::context_menu(&r, |ui| {
-        if ui.button("Go To").clicked() {
-            keys.start_asked = Some(Asked::Go);
-            ui.close();
-        }
-        if !read_only && ui.button("Adjust Location…").clicked() {
-            keys.start_asked = Some(Asked::Adjust);
-            ui.close();
-        }
+    let keyed = keys_menu(ui, keys.menu, keys.cursor, at);
+    mg_uikit::context_menu_keyed(&r, keyed, |ui| {
+        use crate::menu::{self, MenuGroup};
+        menu::menu_groups(ui, |ui, group| match group {
+            MenuGroup::Open => {
+                if ui.button(menu::labels::GO_TO).clicked() {
+                    keys.start_asked = Some(Asked::Go);
+                    ui.close();
+                }
+            }
+            MenuGroup::Edit if !read_only && ui.button("Adjust Location…").clicked() => {
+                keys.start_asked = Some(Asked::Adjust);
+                ui.close();
+            }
+            _ => {}
+        });
     });
     keys.start_listed = true;
 }
@@ -1268,6 +1296,9 @@ pub(crate) fn object_label(name: &str, tag: &str) -> String {
 pub(crate) struct ContentKeys {
     pub(crate) cursor: Option<TreeAt>,
     pub(crate) moved: bool,
+    /// The list whose keys these are: its cursor row opens its menu by
+    /// the context menu's key (`palette_view::menu_asked`).
+    pub(crate) menu: Option<crate::palette_view::Keys>,
     pub(crate) fold: Option<(TreeAt, bool)>,
     pub(crate) clicked: Option<TreeAt>,
     pub(crate) hovered: Option<TreeAt>,
@@ -1312,6 +1343,17 @@ fn spacing_gap(ui: &Ui) -> f32 {
 /// window F2 opens, Delete's question): what is typed there is the
 /// dialog's alone, its Escape and Enter too, and the tree is as it was
 /// once it closes (its cursor at the same row, the keys still its own).
+/// Whether the row `at` is to open its menu by the context menu's key:
+/// the cursor's row of `list` ([`crate::palette_view::menu_asked`]).
+fn keys_menu(
+    ui: &Ui,
+    list: Option<crate::palette_view::Keys>,
+    cursor: Option<TreeAt>,
+    at: TreeAt,
+) -> bool {
+    cursor == Some(at) && list.is_some_and(|l| crate::palette_view::menu_asked(ui.ctx(), l))
+}
+
 pub(crate) fn keys_free(ui: &Ui) -> bool {
     !ui.ctx().egui_wants_keyboard_input() && !crate::widgets::dialog_open(ui.ctx())
 }
@@ -1553,7 +1595,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         ui.data_mut(|d| d.insert_temp(typed_hidden, alone && typed));
     }
     let late = !alone && ui.data_mut(|d| d.remove_temp(typed_hidden).unwrap_or(false));
-    let fold = fold.or((typed || late).then_some(true));
+    let fold = fold.or(typed.then_some(true));
     // (The tree's whole height, for the Areas group's well: a scroll bar
     // across its foot, there or not, leaves the well's rows as they are.)
     let view = ui.available_height();
@@ -1586,7 +1628,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
         // only widening the pane showed long names whole).
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let left = ui.min_rect().left();
-        tree_rows(app, ui, &filter, fold, view);
+        tree_rows(app, ui, &filter, fold, late, view);
         // (Rows out of sight are not laid out: the widest drawn since the
         // filter changed keeps the width scrolled through, which then
         // doesn't change as rows go by.)
@@ -1618,19 +1660,7 @@ pub(crate) fn module_tree(app: &mut Moonglow, ui: &mut Ui, fold: Option<bool>) {
     // would be over it).
     let seen = rows.inner_rect;
     let foot = ui.data(|d| d.get_temp::<WellFoot>(well_foot()));
-    let foot = match shown_hidden(app, ui) {
-        false => foot,
-        // (With the groups hidden, a bar at the panel's foot, whatever the
-        // areas are: closed, few, none. It is the way back.)
-        true => {
-            let row = mg_uikit::row_height(ui);
-            let y = (seen.top() + (view / row).floor() * row).min(seen.bottom() - 3.0);
-            Some(WellFoot { foot: y, ..foot.unwrap_or_default() })
-        }
-    };
-    if let Some(foot) = foot {
-        well_handle(app, ui, foot, seen, (!filter.is_empty(), view));
-    }
+    well_handle(app, ui, foot, seen, (!filter.is_empty(), view));
     crate::palette_view::keys_outline(ui, rows.inner_rect, crate::palette_view::Keys::Tree);
     let pitch = mg_uikit::row_pitch(ui);
     crate::list_keys::keep_page(ui.ctx(), page_id("module-tree"), rows.inner_rect.height(), pitch);
@@ -1731,8 +1761,7 @@ const WELL_HANDLE_ALONE_TIP: &str = "Drag up or double-click to show the other g
 /// [`WELL_LEAST_ROWS`]), down to the tree's foot (the owner's ruling of
 /// 2026-12-01): taller than the fitted well, the groups under it are
 /// pushed down ([`under_the_well`]), and in the last row
-/// ([`WELL_SNAP_ROWS`]) they are hidden. Opened out it is not dragged: no
-/// resize cursor, not lit. A double click, as that drag,
+/// ([`WELL_SNAP_ROWS`]) they are hidden. A double click, as that drag,
 /// hides the groups under the areas ([`Settings::areas_alone`]),
 /// the handle then a bar at the tree's foot, whose double click shows them
 /// again as they were, and a drag up as far as it is dragged. Its right click has the Areas group's heights and
@@ -1747,7 +1776,7 @@ const WELL_HANDLE_ALONE_TIP: &str = "Drag up or double-click to show the other g
 fn well_handle(
     app: &mut Moonglow,
     ui: &mut Ui,
-    foot: WellFoot,
+    foot: Option<WellFoot>,
     view: egui::Rect,
     (filtered, tree): (bool, f32),
 ) {
@@ -1755,10 +1784,16 @@ fn well_handle(
     let row = mg_uikit::row_height(ui);
     let height = app.settings.areas_height;
     let least = WELL_LEAST_ROWS * row;
-    let given = height != AreasHeight::Fit && foot.content > foot.auto + 0.5;
     let id = egui::Id::unique("tree-well-handle");
-    // (Held, kept whatever the well becomes and wherever its foot goes.)
     let held = ui.ctx().dragged_id() == Some(id) || ui.ctx().drag_stopped_id() == Some(id);
+    // A folded group has no well. Keep the bottom bar alive for the
+    // entire gesture, even after the first move brings the groups back.
+    let folded = foot.is_none();
+    if folded && !alone && !held {
+        return;
+    }
+    let foot = foot.unwrap_or_default();
+    let given = height != AreasHeight::Fit && foot.content > foot.auto + 0.5;
     let fits =
         !held && !alone && !foot.tall && (foot.content <= least + 0.5 || !(foot.scrolls || given));
     if fits {
@@ -1768,7 +1803,16 @@ fn well_handle(
             return;
         }
     }
-    let y = foot.foot;
+    // Two rows above the well for Module Properties and Areas.
+    let y = if alone || folded {
+        let rows = match (alone, height) {
+            (false, AreasHeight::Rows(n)) => f32::from(n),
+            _ => well_room(tree, row),
+        };
+        (view.top() + (rows + 2.0) * row).min(view.bottom() - 3.0)
+    } else {
+        foot.foot
+    };
     if !held && !view.y_range().contains(y) {
         return;
     }
@@ -1778,8 +1822,7 @@ fn well_handle(
     }
     // (A press and a drag alone, never the keyboard's Tab: the docks'
     // seams'.)
-    // (Not dragged opened out, the owner's ruling: there is no well to
-    // size. Nor where what the Filter finds fits.)
+    // A short filtered list still takes a double click.
     let fixed = !alone && fits;
     let sense = match fixed {
         true => egui::Sense::CLICK,
@@ -1804,6 +1847,16 @@ fn well_handle(
     painter.rect_filled(line_at, 0.0, line);
     let pill = egui::Rect::from_center_size(egui::pos2(view.center().x, y), egui::vec2(28.0, 4.0));
     painter.rect_filled(pill, 2.0, grip_color);
+    if folded && r.dragged_by(egui::PointerButton::Primary) {
+        let text = match (alone, height) {
+            (false, AreasHeight::Rows(n)) => format!("Areas: {n} rows"),
+            _ => "Open Out".to_owned(),
+        };
+        let badge = mg_uikit::Badge::new(text).kind(mg_uikit::BadgeKind::Accent).tag();
+        let size = egui::vec2(badge.width(ui), mg_uikit::marks::MARK_HEIGHT);
+        let pos = egui::pos2(view.left() + 6.0, (y - size.y - 4.0).max(view.top()));
+        badge.paint(&painter, &t, egui::Rect::from_min_size(pos, size));
+    }
     let tip = match (alone, height) {
         (true, _) => WELL_HANDLE_ALONE_TIP,
         (false, _) if fits => WELL_HANDLE_FITS_TIP,
@@ -1826,7 +1879,7 @@ fn well_handle(
     // them, as fitted.)
     let most = well_most(tree, row);
     let all = (foot.content / row).ceil().max(WELL_LEAST_ROWS);
-    let short = !alone && !foot.tall && foot.content <= foot.auto + 0.5;
+    let short = !folded && !alone && !foot.tall && foot.content <= foot.auto + 0.5;
     let Some(at) = r.interact_pointer_pos() else { return };
     // (By how far the pointer has gone since it was pressed (not since the
     // drag began, a few points on), from the rows shown then: taken from
@@ -1844,7 +1897,8 @@ fn well_handle(
     let start = ui.ctx().data(|d| d.get_temp::<(f32, f32, AreasHeight, bool)>(taken));
     let Some((from, shown, before, was_alone)) = start else { return };
     let rows = shown + ((at.y - from) / row).round();
-    if r.dragged_by(egui::PointerButton::Primary) {
+    if r.dragged_by(egui::PointerButton::Primary) || r.drag_stopped_by(egui::PointerButton::Primary)
+    {
         // (In a panel too low for the least well, down from where it is.)
         let last = if was_alone { most } else { most.max(WELL_LEAST_ROWS) };
         let hide = rows > last;
@@ -2513,12 +2567,24 @@ fn past_deleted_resource(was: &[ResKey], now: &[ResKey], gone: ResKey) -> Option
     next.or_else(|| was[..at].iter().rev().find(|k| still.contains(k))).copied()
 }
 
-fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool>, view: f32) {
+fn tree_rows(
+    app: &mut Moonglow,
+    ui: &mut Ui,
+    filter: &Needle,
+    fold: Option<bool>,
+    late: bool,
+    view: f32,
+) {
     follow_selection(app);
     // A group the keys opened or closed (the rows shown, for the keys,
     // once the groups' lists are in hand).
     let mut outs = Outs::new();
     let folded = app.tree_fold.take();
+    // (The context menu's key: the cursor's row brought into view, its
+    // menu opened as it is drawn.)
+    if crate::palette_view::ask_menu(ui.ctx(), crate::palette_view::Keys::Tree) {
+        app.tree_cursor_moved = true;
+    }
     let cursor = app.tree_cursor;
     let cursor_moved = std::mem::take(&mut app.tree_cursor_moved);
     let mut clicked = None;
@@ -2538,6 +2604,7 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
     let start_area = crate::area_view::start_area(app);
     let mut start_asked = None;
     let links = menu_links(app, ui);
+    let viewer_found = app.viewer_found();
     let Some(ws) = &app.ws else { return };
     let revision = ws.revision();
     // Areas opened out whose contents are to be read (after the tree is
@@ -2789,531 +2856,626 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             let at_group = cursor == Some(TreeAt::Group(name));
             // (The group's row: its kind's icon, its name and its count.)
             let header = mg_uikit::TreeGroup::new(name, *name)
-            .kind_icon(group_icon(types))
-            .count(keys.len())
-            .default_open(*name == "Areas")
-            // (The keys' cursor on a group shows as its row marked.)
-            .marked(at_group)
-            // A resource to bring into view opens its group (a filter
-            // typed opens every group, through `fold`); the keys open and
-            // close the one they are at.
-            .open(
-                (app.tree_reveal.is_some_and(|(k, _)| types.contains(&k.restype)))
-                    .then_some(true)
-                    .or(folded.filter(|(g, _)| *g == TreeAt::Group(name)).map(|(_, open)| open))
-                    .or(fold),
-            )
-            .show(ui, |ui| {
-              // (The Areas group's rows scroll by themselves.)
-              let well = types == &[ResType::ARE];
-              in_well(ui, well, (view, others, !filter.is_empty(), areas_height, tall), |ui| {
-                // (A group with nothing to bring into view, an area's or
-                // the keys': the rows above the view passed over in one
-                // space, and those below it once the rows reach its foot.
-                // Looked at one by one, a world's 8,000 items' rows out of
-                // sight took 0.6 ms a frame while their group was open.)
-                let height = ui.spacing().interact_size.y;
-                let gap = ui.spacing().item_spacing.y;
-                let step = height + gap;
-                let ours = |k: &ResKey| types.contains(&k.restype);
-                let skips = !well
-                    && !app.tree_reveal.is_some_and(|(k, _)| ours(&k))
-                    && !(cursor_moved
-                        && matches!(cursor, Some(TreeAt::Resource(k)) if ours(&k)));
-                let clip = ui.clip_rect();
-                let mut from = 0;
-                if skips {
-                    let above = ((clip.top() - height - ui.cursor().top()) / step).floor();
-                    from = (above.max(0.0) as usize).min(keys.len());
-                    if from > 0 {
-                        ui.allocate_space(egui::vec2(1.0, from as f32 * step - gap));
-                    }
-                }
-                for (i, &k) in keys.iter().enumerate().skip(from) {
-                    if skips && ui.cursor().top() > clip.bottom() {
-                        ui.allocate_space(egui::vec2(1.0, (keys.len() - i) as f32 * step - gap));
-                        break;
-                    }
-                    // Blueprints drag into an area, as from the palette.
-                    let blueprint = mg_area::ObjectKind::from_restype(k.restype).is_some();
-                    let sense = if blueprint {
-                        egui::Sense::click_and_drag()
-                    } else {
-                        egui::Sense::click()
-                    };
-                    // An area opens out to what is placed in it.
-                    let opened = egui::Id::unique(("tree-area-open", k.resref));
-                    let is_area = k.restype == ResType::ARE;
-                    let mut out = is_area && ui.data(|d| d.get_temp(opened).unwrap_or(false));
-                    // (Shown opened out while the Filter finds what is
-                    // placed in it, until it is closed: then closed until
-                    // what is typed changes. It was held open, a click on
-                    // its arrow undone the next frame, a builder's report.)
-                    let closed_for = egui::Id::unique(("tree-area-filter-closed", k.resref));
-                    let by_filter = is_area
-                        && !filter.is_empty()
-                        && holds(&k)
-                        && ui.data(|d| {
-                            let now = d.get_temp::<u64>(egui::Id::unique("tree-filter-changes"));
-                            d.get_temp::<Option<u64>>(closed_for) != Some(now)
-                        });
-                    out |= by_filter;
-                    // Opened out or closed by hand (its arrow, the keys):
-                    // closed, it stays closed while the Filter has the same.
-                    let set_out = |ui: &mut Ui, open: bool| {
-                        ui.data_mut(|d| {
-                            d.insert_temp(opened, open);
-                            if open {
-                                d.remove_temp::<Option<u64>>(closed_for);
-                            } else {
-                                let now = d.get_temp::<u64>(egui::Id::unique("tree-filter-changes"));
-                                d.insert_temp(closed_for, now);
+                .kind_icon(group_icon(types))
+                .count(keys.len())
+                .default_open(*name == "Areas")
+                // (The keys' cursor on a group shows as its row marked.)
+                .marked(at_group)
+                // A resource to bring into view opens its group (a filter
+                // typed opens every group, through `fold`); the keys open and
+                // close the one they are at.
+                .open(
+                    (app.tree_reveal.is_some_and(|(k, _)| types.contains(&k.restype)))
+                        .then_some(true)
+                        .or(folded.filter(|(g, _)| *g == TreeAt::Group(name)).map(|(_, open)| open))
+                        .or(fold)
+                        // Only the other groups missed the filter while hidden.
+                        .or((late && *name != "Areas").then_some(true)),
+                )
+                .show(ui, |ui| {
+                    // (The Areas group's rows scroll by themselves.)
+                    let well = types == &[ResType::ARE];
+                    in_well(
+                        ui,
+                        well,
+                        (view, others, !filter.is_empty(), areas_height, tall),
+                        |ui| {
+                            // (A group with nothing to bring into view, an area's or
+                            // the keys': the rows above the view passed over in one
+                            // space, and those below it once the rows reach its foot.
+                            // Looked at one by one, a world's 8,000 items' rows out of
+                            // sight took 0.6 ms a frame while their group was open.)
+                            let height = ui.spacing().interact_size.y;
+                            let gap = ui.spacing().item_spacing.y;
+                            let step = height + gap;
+                            let ours = |k: &ResKey| types.contains(&k.restype);
+                            let skips = !well
+                                && !app.tree_reveal.is_some_and(|(k, _)| ours(&k))
+                                && !(cursor_moved
+                                    && matches!(cursor, Some(TreeAt::Resource(k)) if ours(&k)));
+                            let clip = ui.clip_rect();
+                            let mut from = 0;
+                            if skips {
+                                let above =
+                                    ((clip.top() - height - ui.cursor().top()) / step).floor();
+                                from = (above.max(0.0) as usize).min(keys.len());
+                                if from > 0 {
+                                    ui.allocate_space(egui::vec2(1.0, from as f32 * step - gap));
+                                }
                             }
-                        });
-                    };
-                    if let Some((_, open)) =
-                        folded.filter(|f| is_area && f.0 == TreeAt::Resource(k))
-                    {
-                        out = open;
-                        set_out(ui, out);
-                    }
-                    // The resource to bring into view (a tab chosen, or
-                    // its menu's Show in Module Tree, which opens an area
-                    // out too).
-                    let reveal = app.tree_reveal.filter(|(key, _)| *key == k);
-                    if let Some((key, open_out)) = reveal {
-                        app.tree_marked = Some(key);
-                        if is_area {
-                            app.tree_area = Some(k.resref);
-                        }
-                        if open_out && is_area && !out {
-                            out = true;
-                            ui.data_mut(|d| d.insert_temp(opened, true));
-                        }
-                    }
-                    let in_hand = app.tree_marked == Some(k);
-                    let at_row = cursor == Some(TreeAt::Resource(k));
-                    let chosen = app.tree_selected.len() > 1 && app.tree_selected.contains(&k);
-                    // A row out of sight takes its room only (a module can
-                    // list thousands of a kind: laid out every frame, they
-                    // slowed everything down while their group was open).
-                    let height = ui.spacing().interact_size.y;
-                    // (Up and down only: scrolled sideways past its start,
-                    // a long name's row is still in sight.)
-                    let top = ui.cursor().top();
-                    let room =
-                        egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), top..=top + height);
-                    // (The keys' row out of sight is drawn, to scroll to it.)
-                    let sought = at_row && cursor_moved;
-                    if !out && reveal.is_none() && !sought && !ui.is_rect_visible(room) {
-                        ui.allocate_space(egui::vec2(1.0, height));
-                        continue;
-                    }
-                    // (Made when first drawn, kept with the group's list:
-                    // [`Rows`].)
-                    let words = names.get(&k);
-                    let layout = egui::Layout::left_to_right(egui::Align::Center);
-                    // (The row's fill under the arrow drawn before it.)
-                    let fill = ui.painter().add(egui::Shape::Noop);
-                    if is_area {
-                        // An area's arrow in the row's arrow column
-                        // (centered on it, the name after it), before the
-                        // row: the keyboard's focus comes to it first.
-                        let arrow = match out {
-                            true => mg_uikit::Icon::ChevronDown,
-                            false => mg_uikit::Icon::ChevronRight,
-                        };
-                        let at = egui::Rect::from_center_size(
-                            mg_uikit::tree::arrow_column(ui).center(),
-                            egui::vec2(mg_uikit::metrics::ICON_BUTTON, height),
-                        );
-                        let mut on =
-                            ui.new_child(egui::UiBuilder::new().max_rect(at).layout(layout));
-                        // (Lit only under the pointer: a column of them,
-                        // filled, read as a stack of tiles.) (Named with
-                        // its area, said open or not.)
-                        let mut button = crate::widgets::icon_only(arrow, "Placed Objects")
-                            .name(format!("Placed Objects in {}", words.name))
-                            .expanded(out);
-                        // (On the marked row's fill, in its words' color,
-                        // as the kit's rows draw their arrows.)
-                        if in_hand || at_row || chosen {
-                            use mg_uikit::TokensExt as _;
-                            button = button.fill(ui.tokens().accent_fill);
-                        }
-                        let toggle =
-                            on.add(button).on_hover_text("What is placed in the area, by kind");
-                        if toggle.clicked() {
-                            out = !out;
-                            set_out(ui, out);
-                        }
-                    }
-                    // (The kit's row: its fill across the whole row, the
-                    // name after the arrow's column, as the board's; what
-                    // follows the name dimmed, as the Outliner's tag, and
-                    // the two cut with an ellipsis to the dock's width,
-                    // the whole in the tip, as the Outliner's rows.)
-                    let marked = in_hand || at_row || chosen;
-                    let mut row = mg_uikit::TreeRow::new(words.name.as_str())
-                        .label(words.label.as_str())
-                        .selected(marked)
-                        .sense(sense)
-                        .fill_under(fill)
-                        .fit();
-                    if !words.second.is_empty() {
-                        row = row.second(words.second.as_str());
-                    }
-                    // (An area's marks after its words, their room kept
-                    // for them, at most half the row's, so that a long
-                    // name keeps enough of itself to be told by; the marks
-                    // are cut then. The unlisted mark measured this frame;
-                    // the claims mark, which claims.rs draws, as wide as
-                    // it was the frame before.)
-                    let marks_id = egui::Id::unique(("tree-area-marks", k.resref));
-                    let is_unlisted = is_area && unlisted.contains(&k.resref);
-                    if is_area {
-                        let claims = ui.data(|d| d.get_temp::<f32>(marks_id)).unwrap_or(0.0);
-                        let mut marks = claims;
-                        if is_unlisted {
-                            let w = *unlisted_mark_w.get_or_insert_with(|| {
-                                let text = egui::RichText::new("(not in the area list)").weak();
-                                egui::WidgetText::from(text)
-                                    .into_galley(
-                                        ui,
-                                        Some(egui::TextWrapMode::Extend),
-                                        f32::INFINITY,
-                                        egui::TextStyle::Body,
-                                    )
-                                    .size()
-                                    .x
-                            });
-                            let gap = if claims > 0.0 { ui.spacing().item_spacing.x } else { 0.0 };
-                            marks += gap + w;
-                        }
-                        let marks = if marks > 0.0 { marks + mg_uikit::tree::ROW_GAP } else { 0.0 };
-                        let share = ui.available_width() * 0.5;
-                        row = row.arrow_apart().keep_after(marks.min(share));
-                    }
-                    let row = row.show_parts(ui);
-                    // (A row out of sight is given this height.)
-                    debug_assert!(
-                        (row.response.rect.height() - height).abs() < 0.5,
-                        "a tree row is {} high, not {height}",
-                        row.response.rect.height()
-                    );
-                    if is_area {
-                        let unlisted_mark = is_unlisted
-                            .then(|| egui::RichText::new("(not in the area list)").weak());
-                        // Who holds it (the project's claims table), and
-                        // an ARE the module's area list leaves out (the
-                        // game doesn't load it), after its name, to the
-                        // row's right end. (The room given them is not
-                        // taken from the row's layout.)
-                        let right = (row.response.rect.right() - mg_uikit::tree::ROW_GAP).max(row.after_words.x);
-                        let after = egui::Rect::from_min_max(
-                            row.after_words,
-                            egui::pos2(right, row.after_words.y + height),
-                        );
-                        let mut on =
-                            ui.new_child(egui::UiBuilder::new().max_rect(after).layout(layout));
-                        // (Their words not selectable: a click on them is
-                        // the row's, as their tips are theirs.)
-                        on.style_mut().interaction.selectable_labels = false;
-                        crate::claims::tree_mark(crate::claims::of(&app.ws), &mut on, k.resref);
-                        let claims = on.min_rect().width();
-                        if let Some(text) = unlisted_mark {
-                            on.add(egui::Label::new(text).truncate()).on_hover_text(UNLISTED_TIP);
-                        }
-                        // (The claims mark's width kept for the next frame:
-                        // a row laid out again only when it changes.)
-                        let kept = ui.data(|d| d.get_temp::<f32>(marks_id)).unwrap_or(0.0);
-                        if (claims - kept).abs() > 0.5 {
-                            ui.data_mut(|d| d.insert_temp(marks_id, claims));
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    let mut r = row.response;
-                    // (Opened out with its object marked: the object's row
-                    // is brought into view instead, not the area's, which
-                    // may be far above it.)
-                    let object_here =
-                        out && app.tree_object.is_some_and(|(a, ..)| a == k.resref);
-                    if reveal.is_some() && object_here {
-                        app.tree_object_pending = true;
-                    } else if reveal.is_some() {
-                        reveal_into_view(ui, r.rect);
-                    }
-                    if sought {
-                        bring_into_view(ui, r.rect);
-                    }
-                    if r.clicked() {
-                        clicked = Some(TreeAt::Resource(k));
-                        let m = ui.input(|i| i.modifiers);
-                        picked = Some((TreeAt::Resource(k), m.command || m.ctrl, m.shift));
-                    }
-                    if out {
-                        let now = read_of(ws, k.resref);
-                        let access = ws.module.project_file.access(k.resref);
-                        let read_only = matches!(access, mg_module::claims::Access::ReadOnly(_));
-                        match app.area_contents.get(&k.resref).filter(|c| c.0 == now) {
-                            Some((_, contents)) => {
-                                let in_hand = app
-                                    .tree_object
-                                    .filter(|(a, ..)| *a == k.resref)
-                                    .map(|(_, kind, i)| (kind, i, app.tree_object_pending));
-                                let chosen = (app.tree_objects.as_ref())
-                                    .filter(|(a, set)| *a == k.resref && set.len() > 1)
-                                    .map(|(_, set)| set);
-                                let mut keys = ContentKeys {
-                                    cursor,
-                                    moved: cursor_moved,
-                                    fold: folded,
-                                    clicked: None,
-                                    hovered: None,
-                                    picked: None,
-                                    together: false,
-                                    listed: Vec::new(),
-                                    links: links.clone(),
-                                    ..Default::default()
+                            for (i, &k) in keys.iter().enumerate().skip(from) {
+                                if skips && ui.cursor().top() > clip.bottom() {
+                                    ui.allocate_space(egui::vec2(
+                                        1.0,
+                                        (keys.len() - i) as f32 * step - gap,
+                                    ));
+                                    break;
+                                }
+                                // Blueprints drag into an area, as from the palette.
+                                let blueprint =
+                                    mg_area::ObjectKind::from_restype(k.restype).is_some();
+                                let sense = if blueprint {
+                                    egui::Sense::click_and_drag()
+                                } else {
+                                    egui::Sense::click()
                                 };
-                                let found = found_of(k.resref);
-                                let start = (start_area == Some(k.resref)).then(|| StartRow {
-                                    marked: (app.area_views.get(&k.resref))
-                                        .is_some_and(|v| v.start_is_selected()),
-                                    shown: true,
-                                    reveal: false,
-                                });
-                                let went = contents_ui(
-                                    ui,
-                                    k.resref,
-                                    contents,
-                                    found.as_ref().map(|f| f.as_slice()),
-                                    &mut go,
-                                    in_hand,
-                                    chosen,
-                                    &mut keys,
-                                    &menu_commands,
-                                    Look::Tree { hide_empty, tags },
-                                    read_only,
-                                    start,
-                                );
-                                if let Some(asked) = keys.start_asked {
-                                    start_asked = Some((k.resref, asked));
+                                // An area opens out to what is placed in it.
+                                let opened = egui::Id::unique(("tree-area-open", k.resref));
+                                let is_area = k.restype == ResType::ARE;
+                                let mut out =
+                                    is_area && ui.data(|d| d.get_temp(opened).unwrap_or(false));
+                                // (Shown opened out while the Filter finds what is
+                                // placed in it, until it is closed: then closed until
+                                // what is typed changes. It was held open, a click on
+                                // its arrow undone the next frame, a builder's report.)
+                                let closed_for =
+                                    egui::Id::unique(("tree-area-filter-closed", k.resref));
+                                let by_filter = is_area
+                                    && !filter.is_empty()
+                                    && holds(&k)
+                                    && ui.data(|d| {
+                                        let now = d.get_temp::<u64>(egui::Id::unique(
+                                            "tree-filter-changes",
+                                        ));
+                                        d.get_temp::<Option<u64>>(closed_for) != Some(now)
+                                    });
+                                out |= by_filter;
+                                // Opened out or closed by hand (its arrow, the keys):
+                                // closed, it stays closed while the Filter has the same.
+                                let set_out = |ui: &mut Ui, open: bool| {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(opened, open);
+                                        if open {
+                                            d.remove_temp::<Option<u64>>(closed_for);
+                                        } else {
+                                            let now = d.get_temp::<u64>(egui::Id::unique(
+                                                "tree-filter-changes",
+                                            ));
+                                            d.insert_temp(closed_for, now);
+                                        }
+                                    });
+                                };
+                                if let Some((_, open)) =
+                                    folded.filter(|f| is_area && f.0 == TreeAt::Resource(k))
+                                {
+                                    out = open;
+                                    set_out(ui, out);
                                 }
-                                picked = keys.picked.or(picked);
-                                together |= keys.together;
-                                if went {
-                                    app.tree_object_pending = false;
-                                } else if in_hand.is_some_and(|h| h.2) {
-                                    // (Its kind's list is still opening:
-                                    // gone to once its rows are laid out.)
-                                    object_waits = true;
-                                    ui.ctx().request_repaint();
-                                }
-                                clicked = keys.clicked.or(clicked);
-                                pointed_object = keys.hovered.or(pointed_object);
-                                outs.insert(k.resref, (keys.start_listed, keys.listed));
-                            }
-                            None => {
-                                read.push(k.resref);
-                                outs.insert(k.resref, (false, Vec::new()));
-                            }
-                        }
-                    }
-                    // (The whole, a line each: for a row cut short, and for
-                    // the file's type where its extension is not shown.)
-                    r = r.on_hover_text(words.tip.as_str());
-                    if blueprint && r.drag_started() {
-                        r.dnd_set_drag_payload(crate::palette_view::Dragged(k));
-                    }
-                    if r.double_clicked() {
-                        open = Some(k);
-                    }
-                    // Delete on the row under the pointer asks, as its
-                    // menu's Delete… does (not while text is typed): of
-                    // those chosen, when it is one of them. (With the keys
-                    // in the tree, the key is read below.)
-                    if r.hovered() {
-                        pointed = Some(k);
-                    }
-                    if r.hovered()
-                        && cursor.is_none()
-                        && keys_free(ui)
-                        && ui.input(|i| i.key_pressed(egui::Key::Delete))
-                    {
-                        app.actions.push(delete_asked(&app.tree_selected, k));
-                    }
-                    mg_uikit::context_menu(&r, |ui| {
-                        if chosen {
-                            let keys: Vec<ResKey> = app.tree_selected.iter().copied().collect();
-                            let asked = several_menu(ui, &keys, &menu_commands, &mut app.actions);
-                            plugin_several = asked.or(plugin_several);
-                            return;
-                        }
-                        if let (Some(id), Some(label)) = (new, &new_label) {
-                            if ui.button(label).clicked() {
-                                make = Some(id);
-                            }
-                            mg_uikit::menu_separator(ui);
-                        }
-                        if k.restype != ResType::ARE {
-                            if ui.button("Edit").clicked() {
-                                open = Some(k);
-                            }
-                            if crate::model_view::previewable(k.restype)
-                                && ui
-                                    .button("Preview")
-                                    .on_hover_text("See it in the 3D viewer")
-                                    .clicked()
-                            {
-                                app.actions.push(Action::OpenTab(Tab::Model(k)));
-                            }
-                            mg_uikit::menu_separator(ui);
-                        }
-                        if k.restype == ResType::ARE && unlisted.contains(&k.resref) {
-                            if ui
-                                .button("Add to the Module's Area List")
-                                .on_hover_text(
-                                    "The game loads only the areas the module's list names",
-                                )
-                                .clicked()
-                                && let Some(add) = app.ws.as_ref().and_then(|w| list_area(w, k.resref))
-                            {
-                                app.actions.push(Action::Apply(add));
-                            }
-                            mg_uikit::menu_separator(ui);
-                        }
-                        if k.restype == ResType::ARE {
-                            if ui
-                                .button("Edit Areas Together…")
-                                .on_hover_text(
-                                    "Choose more areas to set their properties with this one's",
-                                )
-                                .clicked()
-                            {
-                                app.area_chooser =
-                                    Some(crate::area_props::AreaChooser::of([k.resref]));
-                                // (Shown with its keys, open or not: M4's U29.)
-                                app.tools.bring = Some(crate::shell::Panel::AreasTogether);
-                            }
-                            if ui.button("View Area").clicked() {
-                                app.actions.push(Action::OpenTab(Tab::Area(k.resref)));
-                            }
-                            let p = crate::claims::of(&app.ws);
-                            crate::claims::menu_items(p, &mut app.actions, ui, k.resref);
-                            let areas = [k.resref];
-                            placeables_menu(ui, &areas, "of the area", &mut app.actions);
-                            // Its two files' fields, as the game reads them.
-                            mg_uikit::menu_button(ui, "Fields", |ui| {
-                                for t in [ResType::ARE, ResType::GIT] {
-                                    let g = ResKey::new(k.resref, t);
-                                    if ui.button(format!("Fields of {g}")).clicked() {
-                                        app.actions.push(Action::OpenTab(Tab::Gff(g)));
+                                // The resource to bring into view (a tab chosen, or
+                                // its menu's Show in Module Tree, which opens an area
+                                // out too).
+                                let reveal = app.tree_reveal.filter(|(key, _)| *key == k);
+                                if let Some((key, open_out)) = reveal {
+                                    app.tree_marked = Some(key);
+                                    if is_area {
+                                        app.tree_area = Some(k.resref);
+                                    }
+                                    if open_out && is_area && !out {
+                                        out = true;
+                                        ui.data_mut(|d| d.insert_temp(opened, true));
                                     }
                                 }
-                            });
-                            mg_uikit::menu_separator(ui);
-                        }
-                        if mg_module::rename::renamable(k.restype) {
-                            if ui.button("Find References").clicked() {
-                                app.actions.push(Action::FindReferences(k));
-                            }
-                            if ui.button("Rename…").clicked() {
-                                app.actions.push(Action::RenameDialog(k));
-                            }
-                        } else if k.restype == ResType::JUI
-                            && ui
-                                .button("Rename…")
-                                .on_hover_text(
-                                    "With its settings and its scripts, and the scripts that open it",
-                                )
-                                .clicked()
-                        {
-                            app.actions.push(Action::RenameDialog(k));
-                        }
-                        if ui
-                            .button("Copy…")
-                            .on_hover_text("A copy in the module, under a ResRef you give")
-                            .clicked()
-                        {
-                            app.actions.push(Action::CopyDialog(k));
-                        }
-                        if ui.button("Delete…").clicked() {
-                            app.actions.push(Action::DeleteDialog(k));
-                        }
-                        // The ways of writing it out, together.
-                        mg_uikit::menu_button(ui, "Export", |ui| {
-                            if ui.button("Export…").clicked() {
-                                app.actions.push(Action::ExportDialog(vec![k]));
-                            }
-                            let with = match k.restype {
-                                ResType::NSS => " (with its compiled script)",
-                                ResType::ARE => " (with its .git and .gic)",
-                                _ => "",
-                            };
-                            if ui
-                                .button("Export as Files…")
-                                .on_hover_text(format!("Write {k} into a folder{with}"))
-                                .clicked()
-                            {
-                                app.actions.push(Action::ExportFiles {
-                                    keys: vec![k],
-                                    dependencies: false,
-                                    scratch: false,
+                                let in_hand = app.tree_marked == Some(k);
+                                let at_row = cursor == Some(TreeAt::Resource(k));
+                                let chosen =
+                                    app.tree_selected.len() > 1 && app.tree_selected.contains(&k);
+                                // A row out of sight takes its room only (a module can
+                                // list thousands of a kind: laid out every frame, they
+                                // slowed everything down while their group was open).
+                                let height = ui.spacing().interact_size.y;
+                                // (Up and down only: scrolled sideways past its start,
+                                // a long name's row is still in sight.)
+                                let top = ui.cursor().top();
+                                let room = egui::Rect::from_x_y_ranges(
+                                    ui.clip_rect().x_range(),
+                                    top..=top + height,
+                                );
+                                // (The keys' row out of sight is drawn, to scroll to it.)
+                                let sought = at_row && cursor_moved;
+                                if !out && reveal.is_none() && !sought && !ui.is_rect_visible(room)
+                                {
+                                    ui.allocate_space(egui::vec2(1.0, height));
+                                    continue;
+                                }
+                                // (Made when first drawn, kept with the group's list:
+                                // [`Rows`].)
+                                let words = names.get(&k);
+                                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                                // (The row's fill under the arrow drawn before it.)
+                                let fill = ui.painter().add(egui::Shape::Noop);
+                                if is_area {
+                                    // An area's arrow in the row's arrow column
+                                    // (centered on it, the name after it), before the
+                                    // row: the keyboard's focus comes to it first.
+                                    let arrow = match out {
+                                        true => mg_uikit::Icon::ChevronDown,
+                                        false => mg_uikit::Icon::ChevronRight,
+                                    };
+                                    let at = egui::Rect::from_center_size(
+                                        mg_uikit::tree::arrow_column(ui).center(),
+                                        egui::vec2(mg_uikit::metrics::ICON_BUTTON, height),
+                                    );
+                                    let mut on = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(at).layout(layout),
+                                    );
+                                    // (Lit only under the pointer: a column of them,
+                                    // filled, read as a stack of tiles.) (Named with
+                                    // its area, said open or not.)
+                                    let mut button =
+                                        crate::widgets::icon_only(arrow, "Placed Objects")
+                                            .name(format!("Placed Objects in {}", words.name))
+                                            .expanded(out);
+                                    // (On the marked row's fill, in its words' color,
+                                    // as the kit's rows draw their arrows.)
+                                    if in_hand || at_row || chosen {
+                                        use mg_uikit::TokensExt as _;
+                                        button = button.fill(ui.tokens().accent_fill);
+                                    }
+                                    let toggle = on
+                                        .add(button)
+                                        .on_hover_text("What is placed in the area, by kind");
+                                    if toggle.clicked() {
+                                        out = !out;
+                                        set_out(ui, out);
+                                    }
+                                }
+                                // (The kit's row: its fill across the whole row, the
+                                // name after the arrow's column, as the board's; what
+                                // follows the name dimmed, as the Outliner's tag, and
+                                // the two cut with an ellipsis to the dock's width,
+                                // the whole in the tip, as the Outliner's rows.)
+                                let marked = in_hand || at_row || chosen;
+                                let mut row = mg_uikit::TreeRow::new(words.name.as_str())
+                                    .label(words.label.as_str())
+                                    .selected(marked)
+                                    .sense(sense)
+                                    .fill_under(fill)
+                                    .fit();
+                                if !words.second.is_empty() {
+                                    row = row.second(words.second.as_str());
+                                }
+                                // (An area's marks after its words, their room kept
+                                // for them, at most half the row's, so that a long
+                                // name keeps enough of itself to be told by; the marks
+                                // are cut then. The unlisted mark measured this frame;
+                                // the claims mark, which claims.rs draws, as wide as
+                                // it was the frame before.)
+                                let marks_id = egui::Id::unique(("tree-area-marks", k.resref));
+                                let is_unlisted = is_area && unlisted.contains(&k.resref);
+                                if is_area {
+                                    let claims =
+                                        ui.data(|d| d.get_temp::<f32>(marks_id)).unwrap_or(0.0);
+                                    let mut marks = claims;
+                                    if is_unlisted {
+                                        let w = *unlisted_mark_w.get_or_insert_with(|| {
+                                            let text =
+                                                egui::RichText::new("(not in the area list)")
+                                                    .weak();
+                                            egui::WidgetText::from(text)
+                                                .into_galley(
+                                                    ui,
+                                                    Some(egui::TextWrapMode::Extend),
+                                                    f32::INFINITY,
+                                                    egui::TextStyle::Body,
+                                                )
+                                                .size()
+                                                .x
+                                        });
+                                        let gap = if claims > 0.0 {
+                                            ui.spacing().item_spacing.x
+                                        } else {
+                                            0.0
+                                        };
+                                        marks += gap + w;
+                                    }
+                                    let marks = if marks > 0.0 {
+                                        marks + mg_uikit::tree::ROW_GAP
+                                    } else {
+                                        0.0
+                                    };
+                                    let share = ui.available_width() * 0.5;
+                                    row = row.arrow_apart().keep_after(marks.min(share));
+                                }
+                                let row = row.show_parts(ui);
+                                // (A row out of sight is given this height.)
+                                debug_assert!(
+                                    (row.response.rect.height() - height).abs() < 0.5,
+                                    "a tree row is {} high, not {height}",
+                                    row.response.rect.height()
+                                );
+                                if is_area {
+                                    let unlisted_mark = is_unlisted.then(|| {
+                                        egui::RichText::new("(not in the area list)").weak()
+                                    });
+                                    // Who holds it (the project's claims table), and
+                                    // an ARE the module's area list leaves out (the
+                                    // game doesn't load it), after its name, to the
+                                    // row's right end. (The room given them is not
+                                    // taken from the row's layout.)
+                                    let right = (row.response.rect.right()
+                                        - mg_uikit::tree::ROW_GAP)
+                                        .max(row.after_words.x);
+                                    let after = egui::Rect::from_min_max(
+                                        row.after_words,
+                                        egui::pos2(right, row.after_words.y + height),
+                                    );
+                                    let mut on = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(after).layout(layout),
+                                    );
+                                    // (Their words not selectable: a click on them is
+                                    // the row's, as their tips are theirs.)
+                                    on.style_mut().interaction.selectable_labels = false;
+                                    crate::claims::tree_mark(
+                                        crate::claims::of(&app.ws),
+                                        &mut on,
+                                        k.resref,
+                                    );
+                                    let claims = on.min_rect().width();
+                                    if let Some(text) = unlisted_mark {
+                                        on.add(egui::Label::new(text).truncate())
+                                            .on_hover_text(UNLISTED_TIP);
+                                    }
+                                    // (The claims mark's width kept for the next frame:
+                                    // a row laid out again only when it changes.)
+                                    let kept =
+                                        ui.data(|d| d.get_temp::<f32>(marks_id)).unwrap_or(0.0);
+                                    if (claims - kept).abs() > 0.5 {
+                                        ui.data_mut(|d| d.insert_temp(marks_id, claims));
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                                let mut r = row.response;
+                                // (Opened out with its object marked: the object's row
+                                // is brought into view instead, not the area's, which
+                                // may be far above it.)
+                                let object_here =
+                                    out && app.tree_object.is_some_and(|(a, ..)| a == k.resref);
+                                if reveal.is_some() && object_here {
+                                    app.tree_object_pending = true;
+                                } else if reveal.is_some() {
+                                    reveal_into_view(ui, r.rect);
+                                }
+                                if sought {
+                                    bring_into_view(ui, r.rect);
+                                }
+                                if r.clicked() {
+                                    clicked = Some(TreeAt::Resource(k));
+                                    let m = ui.input(|i| i.modifiers);
+                                    picked =
+                                        Some((TreeAt::Resource(k), m.command || m.ctrl, m.shift));
+                                }
+                                if out {
+                                    let now = read_of(ws, k.resref);
+                                    let access = ws.module.project_file.access(k.resref);
+                                    let read_only =
+                                        matches!(access, mg_module::claims::Access::ReadOnly(_));
+                                    match app.area_contents.get(&k.resref).filter(|c| c.0 == now) {
+                                        Some((_, contents)) => {
+                                            let in_hand = app
+                                                .tree_object
+                                                .filter(|(a, ..)| *a == k.resref)
+                                                .map(|(_, kind, i)| {
+                                                    (kind, i, app.tree_object_pending)
+                                                });
+                                            let chosen = (app.tree_objects.as_ref())
+                                                .filter(|(a, set)| *a == k.resref && set.len() > 1)
+                                                .map(|(_, set)| set);
+                                            let mut keys = ContentKeys {
+                                                cursor,
+                                                moved: cursor_moved,
+                                                menu: Some(crate::palette_view::Keys::Tree),
+                                                fold: folded,
+                                                clicked: None,
+                                                hovered: None,
+                                                picked: None,
+                                                together: false,
+                                                listed: Vec::new(),
+                                                links: links.clone(),
+                                                ..Default::default()
+                                            };
+                                            let found = found_of(k.resref);
+                                            let start =
+                                                (start_area == Some(k.resref)).then(|| StartRow {
+                                                    marked: (app.area_views.get(&k.resref))
+                                                        .is_some_and(|v| v.start_is_selected()),
+                                                    shown: true,
+                                                    reveal: false,
+                                                });
+                                            let went = contents_ui(
+                                                ui,
+                                                k.resref,
+                                                contents,
+                                                found.as_ref().map(|f| f.as_slice()),
+                                                &mut go,
+                                                in_hand,
+                                                chosen,
+                                                &mut keys,
+                                                &menu_commands,
+                                                Look::Tree { hide_empty, tags },
+                                                read_only,
+                                                start,
+                                            );
+                                            if let Some(asked) = keys.start_asked {
+                                                start_asked = Some((k.resref, asked));
+                                            }
+                                            picked = keys.picked.or(picked);
+                                            together |= keys.together;
+                                            if went {
+                                                app.tree_object_pending = false;
+                                            } else if in_hand.is_some_and(|h| h.2) {
+                                                // (Its kind's list is still opening:
+                                                // gone to once its rows are laid out.)
+                                                object_waits = true;
+                                                ui.ctx().request_repaint();
+                                            }
+                                            clicked = keys.clicked.or(clicked);
+                                            pointed_object = keys.hovered.or(pointed_object);
+                                            outs.insert(k.resref, (keys.start_listed, keys.listed));
+                                        }
+                                        None => {
+                                            read.push(k.resref);
+                                            outs.insert(k.resref, (false, Vec::new()));
+                                        }
+                                    }
+                                }
+                                // (The whole, a line each: for a row cut short, and for
+                                // the file's type where its extension is not shown.)
+                                r = r.on_hover_text(words.tip.as_str());
+                                if blueprint && r.drag_started() {
+                                    r.dnd_set_drag_payload(crate::palette_view::Dragged(k));
+                                }
+                                if r.double_clicked() {
+                                    open = Some(k);
+                                }
+                                // Delete on the row under the pointer asks, as its
+                                // menu's Delete… does (not while text is typed): of
+                                // those chosen, when it is one of them. (With the keys
+                                // in the tree, the key is read below.)
+                                if r.hovered() {
+                                    pointed = Some(k);
+                                }
+                                if r.hovered()
+                                    && cursor.is_none()
+                                    && keys_free(ui)
+                                    && ui.input(|i| i.key_pressed(egui::Key::Delete))
+                                {
+                                    app.actions.push(delete_asked(&app.tree_selected, k));
+                                }
+                                let at = TreeAt::Resource(k);
+                                let keyed = keys_menu(
+                                    ui,
+                                    Some(crate::palette_view::Keys::Tree),
+                                    cursor,
+                                    at,
+                                );
+                                mg_uikit::context_menu_keyed(&r, keyed, |ui| {
+                                    use crate::menu::{self, MenuGroup, labels, rulings};
+                                    if chosen {
+                                        let keys: Vec<ResKey> =
+                                            app.tree_selected.iter().copied().collect();
+                                        let scratch = app.settings.scratch_dir.as_deref();
+                                        let asked = several_menu(
+                                            ui,
+                                            &keys,
+                                            &menu_commands,
+                                            scratch,
+                                            &mut app.actions,
+                                        );
+                                        plugin_several = asked.or(plugin_several);
+                                        return;
+                                    }
+                                    let is_area = k.restype == ResType::ARE;
+                                    menu::menu_groups(ui, |ui, group| {
+                                        // New X… of the row's group.
+                                        if group == rulings::NEW_ON_A_ROW
+                                            && let (Some(id), Some(label)) = (new, &new_label)
+                                            && ui.button(label).clicked()
+                                        {
+                                            make = Some(id);
+                                        }
+                                        match group {
+                                            MenuGroup::Open => {
+                                                // (An area's opens its view.)
+                                                if ui.button(labels::EDIT).clicked() {
+                                                    match is_area {
+                                                        true => app.actions.push(Action::OpenTab(
+                                                            Tab::Area(k.resref),
+                                                        )),
+                                                        false => open = Some(k),
+                                                    }
+                                                }
+                                                if is_area
+                                        && ui
+                                            .button("Edit Areas Together…")
+                                            .on_hover_text(
+                                                "Choose more areas to set their properties with \
+                                                 this one's",
+                                            )
+                                            .clicked()
+                                    {
+                                        app.area_chooser =
+                                            Some(crate::area_props::AreaChooser::of([k.resref]));
+                                        // (Shown with its keys, open or not: M4's U29.)
+                                        app.tools.bring = Some(crate::shell::Panel::AreasTogether);
+                                    }
+                                                let previewable =
+                                                    crate::model_view::previewable(k.restype);
+                                                let preview =
+                                                    menu::row_if(ui, previewable, labels::PREVIEW);
+                                                let tip = menu::PREVIEW_TIP;
+                                                if preview
+                                                    .is_some_and(|r| r.on_hover_text(tip).clicked())
+                                                {
+                                                    app.actions
+                                                        .push(Action::OpenTab(Tab::Model(k)));
+                                                }
+                                                if crate::open_in_viewer::is_blueprint(k.restype)
+                                                    && crate::open_in_viewer::menu_row(
+                                                        ui,
+                                                        viewer_found,
+                                                        crate::open_in_viewer::reads(k.restype),
+                                                    )
+                                                {
+                                                    let source =
+                                                        crate::model_view::Source::Resource(k);
+                                                    app.actions.push(Action::OpenInViewer(source));
+                                                }
+                                                if mg_module::rename::renamable(k.restype)
+                                                    && menu::find_references(ui).clicked()
+                                                {
+                                                    app.actions.push(Action::FindReferences(k));
+                                                }
+                                                // An area's two files' fields, as the
+                                                // game reads them.
+                                                if is_area {
+                                                    mg_uikit::menu_button(ui, "Fields", |ui| {
+                                                        for t in [ResType::ARE, ResType::GIT] {
+                                                            let g = ResKey::new(k.resref, t);
+                                                            if ui
+                                                                .button(format!("Fields of {g}"))
+                                                                .clicked()
+                                                            {
+                                                                app.actions.push(Action::OpenTab(
+                                                                    Tab::Gff(g),
+                                                                ));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            MenuGroup::Edit => {
+                                                if is_area
+                                        && unlisted.contains(&k.resref)
+                                        && ui
+                                            .button("Add to the Module's Area List")
+                                            .on_hover_text(
+                                                "The game loads only the areas the module's list \
+                                                 names",
+                                            )
+                                            .clicked()
+                                        && let Some(add) =
+                                            app.ws.as_ref().and_then(|w| list_area(w, k.resref))
+                                    {
+                                        app.actions.push(Action::Apply(add));
+                                    }
+                                                if mg_module::rename::renamable(k.restype) {
+                                        if ui.button(labels::RENAME).clicked() {
+                                            app.actions.push(Action::RenameDialog(k));
+                                        }
+                                    } else if k.restype == ResType::JUI
+                                        && ui
+                                            .button(labels::RENAME)
+                                            .on_hover_text(
+                                                "With its settings and its scripts, and the \
+                                                 scripts that open it",
+                                            )
+                                            .clicked()
+                                    {
+                                        app.actions.push(Action::RenameDialog(k));
+                                    }
+                                            }
+                                            MenuGroup::Kind if is_area => {
+                                                let p = crate::claims::of(&app.ws);
+                                                crate::claims::menu_items(
+                                                    p,
+                                                    &mut app.actions,
+                                                    ui,
+                                                    k.resref,
+                                                );
+                                                let areas = [k.resref];
+                                                placeables_menu(
+                                                    ui,
+                                                    &areas,
+                                                    "of the area",
+                                                    &mut app.actions,
+                                                );
+                                            }
+                                            MenuGroup::Clipboard => {
+                                                let tip =
+                                                    "A copy in the module, under a ResRef you give";
+                                                if ui
+                                                    .button(labels::EDIT_COPY)
+                                                    .on_hover_text(tip)
+                                                    .clicked()
+                                                {
+                                                    app.actions.push(Action::CopyDialog(k));
+                                                }
+                                            }
+                                            MenuGroup::Export => {
+                                                let scratch = app.settings.scratch_dir.as_deref();
+                                                export_menu(ui, &[k], scratch, &mut app.actions);
+                                            }
+                                            MenuGroup::Plugins => {
+                                                // (For an area, a blueprint.)
+                                                let target = crate::plugins::selected_at(
+                                                    k,
+                                                    &mg_edit::GffPath::root(),
+                                                )
+                                                .target();
+                                                if let Some(t) = target
+                                                    && let Some(i) = crate::plugins::menu_commands(
+                                                        ui,
+                                                        &menu_commands,
+                                                        &[t],
+                                                    )
+                                                {
+                                                    plugin_on = Some((i, k));
+                                                }
+                                            }
+                                            MenuGroup::Delete => {
+                                                if ui.button(labels::DELETE_ASKS).clicked() {
+                                                    app.actions.push(Action::DeleteDialog(k));
+                                                }
+                                            }
+                                            // An area's Properties last, as in Aurora.
+                                            MenuGroup::Properties
+                                                if is_area
+                                                    && ui.button(labels::PROPERTIES).clicked() =>
+                                            {
+                                                app.actions.push(Action::OpenTab(
+                                                    Tab::AreaProperties(k.resref),
+                                                ));
+                                            }
+                                            _ => {}
+                                        }
+                                    });
                                 });
                             }
-                            if k.restype == ResType::ARE
-                                && ui
-                                    .button("Export Model Files…")
-                                    .on_hover_text(
-                                        "Write the tileset, models and textures the area is drawn \
-                                         with into a folder",
-                                    )
-                                    .clicked()
-                            {
-                                app.actions.push(Action::ExportAreaFiles(k.resref));
-                            }
-                            let tip = crate::transfer::scratch_tip(
-                                app.settings.scratch_dir.as_deref(),
-                                &format!("{k}{with}"),
-                            );
-                            if k.restype == ResType::ARE {
-                                minimap_items(ui, &[k.resref], &mut app.actions);
-                            }
-                            if ui.button("Copy to Scratch Folder").on_hover_text(tip).clicked() {
-                                app.actions.push(Action::ExportFiles {
-                                    keys: vec![k],
-                                    dependencies: false,
-                                    scratch: true,
-                                });
-                            }
-                            story_items(ui, &[k], &mut app.actions);
-                        });
-                        // The plugins' commands for it (an area, a
-                        // blueprint), before an area's Properties.
-                        let target = crate::plugins::selected_at(k, &mg_edit::GffPath::root())
-                            .target();
-                        if let Some(t) = target
-                            && let Some(i) = crate::plugins::menu_commands(ui, &menu_commands, &[t])
-                        {
-                            plugin_on = Some((i, k));
-                        }
-                        // An area's Properties last, as in Aurora.
-                        if k.restype == ResType::ARE {
-                            mg_uikit::menu_separator(ui);
-                            if ui.button("Properties").clicked() {
-                                app.actions.push(Action::OpenTab(Tab::AreaProperties(k.resref)));
-                            }
-                        }
-                    });
-                }
-              })
-            });
+                        },
+                    )
+                });
             if *name == "Areas" {
                 // (No handle along the foot of a group opening or closing: its
                 // rows are cut where it is drawn to.)
                 if header.openness < 1.0 {
                     ui.data_mut(|d| d.remove::<WellFoot>(well_foot()));
+                }
+                if alone && header.fully_closed() {
+                    ui.add_space(4.0);
+                    if ui.button("Show Other Groups").clicked() {
+                        app.settings.set_areas_hidden(false);
+                        ui.ctx().request_repaint();
+                    }
                 }
                 // The object selected was gone to if its area is opened out;
                 // if not (or the areas are folded away), the tree stays as it
@@ -3355,50 +3517,60 @@ fn tree_rows(app: &mut Moonglow, ui: &mut Ui, filter: &Needle, fold: Option<bool
             let group_kinds = group_kind.as_slice();
             let group_has =
                 !group_kinds.is_empty() && menu_commands.iter().any(|c| c.fits(group_kinds));
-            if new.is_none() && group_has {
-                mg_uikit::context_menu(&header.header_response, |ui| {
-                    if let Some(i) = crate::plugins::menu_commands(ui, &menu_commands, group_kinds)
-                    {
-                        plugin_group = Some((i, listed_keys.to_vec()));
-                    }
+            // New X…, an Areas group's commands for every area, and the
+            // plugins' commands for every one of the group.
+            if new.is_some() || group_has {
+                use crate::menu::{self, MenuGroup, rulings};
+                let areas = types.contains(&ResType::ARE);
+                let keyed = keys_menu(
+                    ui,
+                    Some(crate::palette_view::Keys::Tree),
+                    cursor,
+                    TreeAt::Group(name),
+                );
+                mg_uikit::context_menu_keyed(&header.header_response, keyed, |ui| {
+                    menu::menu_groups(ui, |ui, group| {
+                        if group == rulings::NEW_IN_A_CONTAINER
+                            && let (Some(id), Some(label)) = (new, &new_label)
+                            && ui.button(label).clicked()
+                        {
+                            make = Some(id);
+                        }
+                        match group {
+                            MenuGroup::Kind if areas => {
+                                if ui
+                                    .button("Make Placeables Static in Every Area")
+                                    .on_hover_text(STATIC_TIP)
+                                    .clicked()
+                                {
+                                    let areas =
+                                        ws.module.keys_of(ResType::ARE).map(|k| k.resref).collect();
+                                    app.actions.push(Action::StaticPlaceables(areas));
+                                }
+                                if ui
+                                    .button("Make Placeables Dynamic in Every Area")
+                                    .on_hover_text("Clears Static on every placeable of the module")
+                                    .clicked()
+                                {
+                                    let areas =
+                                        ws.module.keys_of(ResType::ARE).map(|k| k.resref).collect();
+                                    app.actions.push(Action::DynamicPlaceables(areas));
+                                }
+                            }
+                            MenuGroup::View if areas => areas_height_menu(ui, &mut app.settings),
+                            MenuGroup::Plugins if group_has => {
+                                if let Some(i) =
+                                    crate::plugins::menu_commands(ui, &menu_commands, group_kinds)
+                                {
+                                    plugin_group = Some((i, listed_keys.to_vec()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
                 });
             }
             shown.push((*name, !header.fully_closed(), listed_keys.clone()));
-            if let (Some(id), Some(label)) = (new, &new_label) {
-                mg_uikit::context_menu(&header.header_response, |ui| {
-                    if group_has
-                        && let Some(i) =
-                            crate::plugins::menu_commands(ui, &menu_commands, group_kinds)
-                    {
-                        plugin_group = Some((i, listed_keys.to_vec()));
-                    }
-                    if ui.button(label).clicked() {
-                        make = Some(id);
-                    }
-                    if types.contains(&ResType::ARE)
-                        && ui
-                            .button("Make Placeables Static in Every Area")
-                            .on_hover_text(STATIC_TIP)
-                            .clicked()
-                    {
-                        let areas = ws.module.keys_of(ResType::ARE).map(|k| k.resref).collect();
-                        app.actions.push(Action::StaticPlaceables(areas));
-                    }
-                    if types.contains(&ResType::ARE)
-                        && ui
-                            .button("Make Placeables Dynamic in Every Area")
-                            .on_hover_text("Clears Static on every placeable of the module")
-                            .clicked()
-                    {
-                        let areas = ws.module.keys_of(ResType::ARE).map(|k| k.resref).collect();
-                        app.actions.push(Action::DynamicPlaceables(areas));
-                    }
-                    if types.contains(&ResType::ARE) {
-                        mg_uikit::menu_separator(ui);
-                        areas_height_menu(ui, &mut app.settings);
-                    }
-                });
-            }
             // (All of the areas' rows, for the well's height while filtered.)
             if *name == "Areas"
                 && filter.is_empty()
@@ -3886,7 +4058,13 @@ pub(crate) fn act_on_object(
             if let Some(anchor) = objects.first().map(|o| o.0.position) {
                 let n = objects.len();
                 let what = if n == 1 { "1 object".to_string() } else { format!("{n} objects") };
-                app.object_clip = Some(crate::area_view::ObjectClip { objects, anchor });
+                match crate::area_view::ObjectClip::capture(ws, area, objects, anchor) {
+                    Ok(clip) => app.object_clip = Some(clip),
+                    Err(e) => {
+                        app.log.error(e.to_string());
+                        return;
+                    }
+                }
                 crate::widgets::mark_clipboard(ui.ctx(), &what);
                 app.log.info(format!("{what} copied: paste in an area (Ctrl+V)"));
             }
@@ -4043,74 +4221,121 @@ fn minimap_items(ui: &mut Ui, areas: &[ResRef], actions: &mut Vec<Action>) {
     }
 }
 
-/// The right-click menu of a row among several resources chosen in the
-/// module tree (`keys`): what is done to them together. Edit Together for
-/// blueprints of one kind or for areas (Properties of several); Export…,
-/// Export as Files…, Copy to Scratch Folder (and, for conversations,
-/// Export as Ink…, Twine…, Text… and CSV…); Delete…; for areas, Make
-/// Placeables Static and Dynamic; the plugins' commands for them all (the
-/// one chosen returned).
-fn several_menu(
+/// The Export submenu of a resource's row in the module tree, one or
+/// several chosen (`keys`), in one order: Export…, Export as Files… and
+/// Copy to Scratch Folder, then the kind's own after a separator: for
+/// areas, Export Model Files… (one area) and the minimaps; for
+/// conversations, Export as Ink…, Twine…, Text… and CSV….
+fn export_menu(
     ui: &mut Ui,
     keys: &[ResKey],
-    commands: &[crate::plugins::PluginCommand],
+    scratch: Option<&std::path::Path>,
     actions: &mut Vec<Action>,
-) -> Option<usize> {
-    let n = keys.len();
-    mg_uikit::menu_note(ui, format!("{n} resources chosen"));
-    mg_uikit::menu_separator(ui);
-    let first = keys.first()?.restype;
-    let one_type = keys.iter().all(|k| k.restype == first);
-    let areas: Vec<ResRef> = keys.iter().map(|k| k.resref).collect();
-    let together = "One editor: what you change is set on each";
-    if one_type && first == ResType::ARE {
-        if ui.button(format!("Edit {n} Together")).on_hover_text(together).clicked() {
-            actions.push(Action::OpenTab(Tab::AreasProperties(areas.clone())));
-            ui.close();
-        }
-        placeables_menu(ui, &areas, "of the areas", actions);
-        mg_uikit::menu_separator(ui);
-    } else if one_type
-        && mg_area::ObjectKind::from_restype(first).is_some()
-        && ui.button(format!("Edit {n} Together")).on_hover_text(together).clicked()
-    {
-        actions.push(Action::OpenTab(Tab::Blueprints(keys.to_vec())));
-        ui.close();
-    }
-    // The ways of writing them out, together (as one's menu has them).
+) {
+    let Some(first) = keys.first() else { return };
+    let one = (keys.len() == 1).then_some(*first);
+    let areas = keys.iter().all(|k| k.restype == ResType::ARE);
     mg_uikit::menu_button(ui, "Export", |ui| {
         mg_uikit::menu_rows(ui);
         if ui.button("Export…").clicked() {
             actions.push(Action::ExportDialog(keys.to_vec()));
             ui.close();
         }
-        let files = "Write them into a folder as loose files";
+        // (What is written with it: its compiled script, its .git and .gic.)
+        let with = match one.map(|k| k.restype) {
+            Some(ResType::NSS) => " (with its compiled script)",
+            Some(ResType::ARE) => " (with its .git and .gic)",
+            _ => "",
+        };
+        let (files, what) = match one {
+            Some(k) => (format!("Write {k} into a folder{with}"), format!("{k}{with}")),
+            None => ("Write them into a folder as loose files".to_string(), "them".to_string()),
+        };
         if ui.button("Export as Files…").on_hover_text(files).clicked() {
             let keys = keys.to_vec();
             actions.push(Action::ExportFiles { keys, dependencies: false, scratch: false });
             ui.close();
         }
-        if ui.button("Copy to Scratch Folder").clicked() {
+        let tip = crate::transfer::scratch_tip(scratch, &what);
+        if ui.button("Copy to Scratch Folder").on_hover_text(tip).clicked() {
             let keys = keys.to_vec();
             actions.push(Action::ExportFiles { keys, dependencies: false, scratch: true });
             ui.close();
         }
-        if one_type && first == ResType::ARE {
+        if areas {
             mg_uikit::menu_separator(ui);
-            minimap_items(ui, &areas, actions);
+            if let Some(k) = one
+                && ui
+                    .button("Export Model Files…")
+                    .on_hover_text(
+                        "Write the tileset, models and textures the area is drawn with into a \
+                         folder",
+                    )
+                    .clicked()
+            {
+                actions.push(Action::ExportAreaFiles(k.resref));
+                ui.close();
+            }
+            let resrefs: Vec<ResRef> = keys.iter().map(|k| k.resref).collect();
+            minimap_items(ui, &resrefs, actions);
         }
         story_items(ui, keys, actions);
     });
-    let delete = "Delete them from the module in one step, asked first";
-    if ui.button("Delete…").on_hover_text(delete).clicked() {
-        actions.push(Action::DeleteChosenDialog(keys.to_vec()));
-        ui.close();
-    }
+}
+
+/// The right-click menu of a row among several resources chosen in the
+/// module tree (`keys`): what is done to them together. Edit Together for
+/// blueprints of one kind or for areas (Properties of several); for areas,
+/// Make Placeables Static and Dynamic; Export ([`export_menu`]); the
+/// plugins' commands for them all (the one chosen returned); Delete….
+fn several_menu(
+    ui: &mut Ui,
+    keys: &[ResKey],
+    commands: &[crate::plugins::PluginCommand],
+    scratch: Option<&std::path::Path>,
+    actions: &mut Vec<Action>,
+) -> Option<usize> {
+    use crate::menu::{self, MenuGroup, labels};
+    let n = keys.len();
+    let first = keys.first()?.restype;
+    let one_type = keys.iter().all(|k| k.restype == first);
+    let are = one_type && first == ResType::ARE;
+    let blueprints = one_type && mg_area::ObjectKind::from_restype(first).is_some();
+    let areas: Vec<ResRef> = keys.iter().map(|k| k.resref).collect();
     // The plugins' commands for them, where they are of one kind (areas,
     // or blueprints of one type).
     let root = mg_edit::GffPath::root();
-    let target = (one_type).then(|| crate::plugins::selected_at(keys[0], &root).target()).flatten();
-    target.and_then(|t| crate::plugins::menu_commands(ui, commands, &[t]))
+    let target = one_type.then(|| crate::plugins::selected_at(keys[0], &root).target()).flatten();
+    let mut chosen = None;
+    menu::menu_groups(ui, |ui, group| match group {
+        MenuGroup::About => {
+            mg_uikit::menu_note(ui, format!("{n} resources chosen"));
+        }
+        MenuGroup::Open if are || blueprints => {
+            let together = "One editor: what you change is set on each";
+            if ui.button(format!("Edit {n} Together")).on_hover_text(together).clicked() {
+                actions.push(Action::OpenTab(match are {
+                    true => Tab::AreasProperties(areas.clone()),
+                    false => Tab::Blueprints(keys.to_vec()),
+                }));
+                ui.close();
+            }
+        }
+        MenuGroup::Kind if are => placeables_menu(ui, &areas, "of the areas", actions),
+        MenuGroup::Export => export_menu(ui, keys, scratch, actions),
+        MenuGroup::Plugins => {
+            chosen = target.and_then(|t| crate::plugins::menu_commands(ui, commands, &[t]));
+        }
+        MenuGroup::Delete => {
+            let delete = "Delete them from the module in one step, asked first";
+            if ui.button(labels::DELETE_ASKS).on_hover_text(delete).clicked() {
+                actions.push(Action::DeleteChosenDialog(keys.to_vec()));
+                ui.close();
+            }
+        }
+        _ => {}
+    });
+    chosen
 }
 
 /// Make Placeables Static and Make Placeables Dynamic on `areas`, in a

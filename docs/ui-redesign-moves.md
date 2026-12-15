@@ -3,7 +3,7 @@ type: Checklist
 title: 'Where every control goes: today''s screens and their homes in the UI redesign'
 description: The checklist implementation of the UI redesign works from - every control of today's Moonglow Toolset and Moonglow Viewer screens, grouped by screen as the three "Where Things Moved" boards group them, with its home in the redesign, what is new and what the mockups do not draw.
 tags: [ui-redesign, mapping, checklist, toolset, viewer]
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-06T16:22:36Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-09T13:14:10Z }
 status: stable
 stale_after: 2027-06-01T00:00:00Z
 sources:
@@ -67,9 +67,9 @@ Every control of today's screens and its home in the mockups, by the names the c
 | Snap, Turn | Header combos (magnet and rotate icons) ✓ M4 U3 (each as wide as its value) |
 | Together, Onto Objects | Header icon toggles beside Turn ✓ M4 U3 |
 | Night | Header, Day \| Night ✓ M4 U3 |
-| Lighting, Shadows and their kinds and quality, Fog, Fade Geometry | Lighting popover ✓ M4 U3 (Lighting its switch; in the wide row one Shadows toggle with the kinds held or right-clicked) |
+| Lighting, Shadows and their kinds and quality, Fog, Fade Geometry | Lighting popover ✓ M4 U3 (Lighting its switch; in the wide row one Shadows toggle with the kinds held or right-clicked; since BR91 a Shadows switch with its own arrow, as Lighting's) |
 | Shaders, Grass, Tile Border, Animations | Lighting popover ✓ M4 U3 (in the wide board's order: Animations, Grass, Tile border, Shaders) |
-| Grid, Minimap, Ground walkmesh, Object walkmeshes, Sound Ranges | Overlays popover, with a master switch ✓ M4 U3 (Walkmesh… folded into its two rows; one Walkmesh toggle in the wide row; M5 W2, ruling 11: the popover's rows without icons, as the board, the toggles unfolded into the row keeping theirs) |
+| Grid, Minimap, Ground walkmesh, Object walkmeshes, Sound Ranges | Overlays popover, with a master switch ✓ M4 U3 (Walkmesh… folded into its two rows; one Walkmesh toggle in the wide row; M5 W2, ruling 11: the popover's rows without icons, as the board, the toggles unfolded into the row keeping theirs; since BR91 the two walkmeshes are a Walkmesh button of their own after Overlays, outside its switch) |
 | Sounds, Ambient, Music | Audio popover ✓ M4 U3 |
 | Area Properties | Header, right end ✓ M4 U3 |
 | To Scratch, Save as Prefab… | Header, More button ✓ M4 U3 (Select Tiles, Paint, Reorient Camera and Go to Start Location were there too until U4's shelf and compass) |
@@ -409,7 +409,7 @@ Every control of the screens mocked in the second round and its home in the mock
 
 - Top bar: below a window width of 1300, Compile, Verify and Test Module become icons and Quick Open is capped at 300 px. If it would fall under 240 px, it becomes an icon button. ✓ M3 T2 (the icons), T8 (Quick Open)
 - Left Dock: below 1500, it folds to its 24 px strip. The user can unfold it, and the compact header still fits. ✓ M3 T14; the compact header M4 U3
-- Right Dock: below 1400, it narrows from 320 to 280 px and its panels become tabs. Under 300 px of panel width, the palette's type strip becomes a combo. ✓ M3 T14 (the combo with the type's icon), M4 U6 (Standard and Custom beside it)
+- Right Dock: below 1400, it narrows from 320 to 280 px and its panels become tabs. Under 300 px of panel width, the palette's type strip becomes a combo. ✓ M3 T14 (the combo with the type's icon), M4 U6 (Standard and Custom beside it) (Note: the Right Dock can be dragged wider under 1400, up to two fifths of the window, a width chosen kept (owner's ruling 12 Dec 2026, reverses part of M3 task 14).)
 - Header: below an editor width of 990, it goes compact. Below 550, Snap and Turn lose their value text. Below 490, Together and Onto Objects move into More. At 1280 the editor is 974 wide. ✓ M4 U3 (the area's header, `area_view::header`, by `Yields` of its own row's width)
 - Status Bar: below a window width of 1400, the panel switches become icons. Then the game folder drops, then hints drop from the end. At 1280 all six hints fit. ✓ M3 T14; from 1400 up, the hints drop whole before the switches lose their words (U13's review, the proposal's M4 disagreements, row 18)
 - Built: the Top Bar's in M3 T2 and T8; the Left Dock's, the Right Dock's and the Status Bar's in M3 T14, from one `Yields` decided once a frame. T14 adds what no board draws: below 796 the Right Dock folds to its strip too (the editor area's least, 490, beside the Left Dock's strip), and below 962 a dock unfolded by hand folds the other. The header's (E 990, 550, 490) are M4's area header.
