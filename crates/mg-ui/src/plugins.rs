@@ -2,16 +2,18 @@
 //! which of them are enabled, their commands (run as jobs, their edits one
 //! undoable command) and their checks (run with Verify Module).
 //!
-//! A plugin is off until enabled here. Its code runs sandboxed
-//! (`mg_plugin`): what it can do is read the open module and the game
-//! data, hand back edits, write to the log and ask the user something,
-//! which the job's window shows.
+//! An installed plugin starts disabled. Its script runs in the Luau
+//! sandbox. It can read the open module and the game data, hand back
+//! edits, write to the log and ask questions in the job's window.
 //!
 //! A project's own plugins (`plugins/` of its checkout) are listed beside
 //! those installed, and run only once the user allows them: when the
 //! project is opened, Moonglow asks about each it has no answer for, or
 //! that changed since it was allowed. A plugin's settings are edited in a
 //! form of their own, and kept where each one's scope says.
+//!
+//! A plugin whose code is an external program, installed or the project's,
+//! needs a permission of its own on top ([`crate::plugin_programs`]).
 
 use mg_uikit::Controls as _;
 use std::cell::RefCell;
@@ -64,10 +66,25 @@ pub struct SettingsForm {
     pub values: std::collections::BTreeMap<String, mg_plugin::SettingValue>,
 }
 
+/// How many previews a plugin supplies values for, and what remains to be drawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewStatus {
+    pub contributing: usize,
+    pub pending: usize,
+    pub deferred: usize,
+    pub failed: usize,
+    pub error: Option<String>,
+    pub shaders: bool,
+}
+
 /// The plugins as the Plugins tab has them.
 #[derive(Debug, Default)]
 pub struct Plugins {
     pub installed: Vec<Installed>,
+    /// Active providers by plugin ID, even with previews or Shaders switched off.
+    pub preview_status: BTreeMap<String, PreviewStatus>,
+    /// Plugin IDs whose failed previews the builder asked to retry.
+    pub preview_retry: Vec<String>,
     /// The console's code, and what its last run said.
     pub console: String,
     pub console_output: Vec<(Level, String)>,
@@ -114,6 +131,8 @@ pub struct Plugins {
     /// are read again for a change in their folder, until the project is
     /// next opened or the plugin itself changes.
     put_off: Vec<(String, Option<String>)>,
+    /// The external programs' permissions, and the questions about them.
+    pub programs: crate::plugin_programs::Programs,
     /// A plugin's settings being edited.
     pub settings_form: Option<SettingsForm>,
     /// The plugins' lines in the Status Bar (`ctx.ui:status`).
@@ -176,6 +195,11 @@ impl Plugins {
     #[doc(hidden)]
     pub fn events_waiting(&self) -> usize {
         self.events.len()
+    }
+
+    /// Whether the project's plugins were read for the project at `root`.
+    pub(crate) fn read_for(&self, root: Option<&Path>) -> bool {
+        root.is_some() && self.project_root.as_ref().map(|(r, _)| r.as_path()) == root
     }
 }
 
@@ -256,9 +280,11 @@ fn grants_name(p: &Plugin) -> String {
 }
 
 /// What an installed plugin's grants were kept under before Moonglow
-/// 4.0.0: its id and version (none for a project's).
+/// 4.0.0: its id and version (none for a project's, nor for an external
+/// program, which no Moonglow before ran).
 fn old_grants_name(p: &Plugin) -> Option<String> {
-    (!p.is_project()).then(|| format!("{} {}", p.manifest.id, p.manifest.version))
+    (!p.is_project() && !p.manifest.is_external())
+        .then(|| format!("{} {}", p.manifest.id, p.manifest.version))
 }
 
 /// Moves what the settings keep under `old` to `name`, once: what is kept
@@ -457,6 +483,11 @@ pub(crate) fn menu_on(
     }
 }
 
+/// Shared by plugin commands, panel entries and their submenus.
+pub(crate) fn menu_tip(name: &str, hint: &str) -> String {
+    if hint.is_empty() { format!("From {name}") } else { format!("{hint}\nFrom {name}") }
+}
+
 /// The plugins' commands for what a right-click menu is on (`kinds`),
 /// the rows of the menu's Plugins group (`MenuGroup::Plugins`, which the
 /// kit sets apart: after the menu's own commands, above Delete, Variables
@@ -489,10 +520,7 @@ fn nested_commands(
     let mut made: Vec<&str> = Vec::new();
     for &(i, c) in commands {
         let Some(name) = c.menu.get(depth) else {
-            let tip = match c.hint.as_str() {
-                "" => format!("A command of the plugin {}", c.plugin_name),
-                hint => format!("{hint}\nA command of the plugin {}", c.plugin_name),
-            };
+            let tip = crate::plugins::menu_tip(&c.plugin_name, &c.hint);
             if ui.button(&c.title).on_hover_text(tip).clicked() {
                 *chosen = Some(i);
                 ui.close();
@@ -819,8 +847,10 @@ impl Moonglow {
     /// Reads the plugins folder again: who is installed (none of their
     /// code runs).
     pub fn load_plugins(&mut self) {
+        self.previews.reload();
         self.read_plugin_values();
         self.plugins.installed.clear();
+        self.drop_program_questions(true);
         if !self.no_plugins
             && let Some(dir) = &self.plugin_dir
         {
@@ -829,6 +859,7 @@ impl Moonglow {
                 self.plugins.installed.push(Installed::read(dir, plugin, false));
             }
         }
+        self.read_programs(false);
         self.read_project_plugins();
         self.plugins_changed();
     }
@@ -846,6 +877,7 @@ impl Moonglow {
     /// opened (or closed), so those put off with Decide Later too.
     pub fn load_project_plugins(&mut self) {
         self.plugins.put_off.clear();
+        self.forget_programs_put_off();
         self.read_project_plugins();
         self.plugins_changed();
     }
@@ -865,6 +897,7 @@ impl Moonglow {
     fn read_project_plugins(&mut self) {
         self.plugins.installed.retain(|i| !i.project);
         self.plugins.project_asking.clear();
+        self.drop_program_questions(false);
         self.plugins.project_root = None;
         self.plugins.project_stamp = None;
         let Some(root) = self.project_root().filter(|_| !self.no_plugins) else { return };
@@ -893,6 +926,8 @@ impl Moonglow {
         let asking: Vec<String> = (self.plugins.installed.iter())
             .filter(|i| i.project)
             .filter_map(|i| i.plugin.as_ref().ok())
+            // (A program is asked about by itself: `read_programs`.)
+            .filter(|p| !p.manifest.is_external())
             .filter(|p| self.project_trust(p).is_some_and(|t| t.to_ask()))
             // (Put off, and as it was then: asked at the next opening.)
             .filter(|p| {
@@ -902,6 +937,7 @@ impl Moonglow {
             .map(|p| p.manifest.id.clone())
             .collect();
         self.plugins.project_asking = asking;
+        self.read_programs(true);
         // What the project's files hold of plugins' settings that is not
         // as their manifests say.
         let Some(ws) = &self.ws else { return };
@@ -964,7 +1000,8 @@ impl Moonglow {
             self.log.info(format!(
                 "The project's plugins changed in {}: read again{}",
                 dir.display(),
-                if self.plugins.project_asking.is_empty() {
+                if self.plugins.project_asking.is_empty() && self.plugins.programs.asking.is_empty()
+                {
                     String::new()
                 } else {
                     " (those not as you allowed them are off until you answer)".to_string()
@@ -978,6 +1015,9 @@ impl Moonglow {
     /// it is no project's plugin, or no project is open).
     pub fn project_trust(&self, p: &Plugin) -> Option<mg_plugin::project::Trust> {
         let root = self.project_root().filter(|_| p.is_project())?;
+        if p.manifest.is_external() {
+            return Some(self.program_state(p));
+        }
         let answers = &self.plugins.trust_answers;
         Some(match &self.plugins.project_root {
             Some((r, canonical)) if *r == root => answers.trust_in(canonical, p),
@@ -996,11 +1036,16 @@ impl Moonglow {
     /// Allows one of the project's plugins as it is now, or keeps it off
     /// (`allow` false): the answer kept in the user's own part of the
     /// project, and asked again only if it was a yes and the plugin
-    /// changes.
+    /// changes. An external program is never allowed from here: a yes
+    /// opens its own question.
     pub fn allow_project_plugin(&mut self, id: &str, allow: bool) {
         let Some(root) = self.project_root() else { return };
         let found = self.project_plugins().into_iter().find(|p| p.manifest.id == id).cloned();
         let Some(p) = found else { return };
+        if p.manifest.is_external() {
+            self.turn_program(&p.dir, true, allow);
+            return;
+        }
         let m = &p.manifest;
         // (Kept in Moonglow's own folder, never in the project.)
         match &self.plugin_answers {
@@ -1155,6 +1200,7 @@ impl Moonglow {
     /// test` does: each on its fixture, with the game's data of the
     /// install (or none); the log says what each came to.
     pub fn run_plugin_tests(&mut self, plugin: Plugin) {
+        let Some(plugin) = self.cleared_to_run(plugin) else { return };
         let install = self.install.clone();
         let name = plugin.manifest.name.clone();
         self.start_job_anywhere(
@@ -1355,14 +1401,31 @@ impl Moonglow {
             self.enabled_plugins().iter().map(|p| p.manifest.id.clone()).collect();
         (self.plugins.statuses.lock().unwrap_or_else(|e| e.into_inner()))
             .retain(|id, _| on.contains(id));
+        // (What waits for a program that may not run now is dropped, not
+        // kept for when it, or other code under its id, is allowed.)
+        let stopped: Vec<&str> = (self.plugins.installed.iter())
+            .filter_map(|i| i.plugin.as_ref().ok())
+            .filter(|p| p.manifest.is_external() && !on.contains(&p.manifest.id))
+            .map(|p| p.manifest.id.as_str())
+            .collect();
+        self.plugins.events.retain(|(id, _, _)| !stopped.contains(&id.as_str()));
     }
 
     pub fn plugin_enabled(&self, id: &str) -> bool {
         self.settings.plugins_enabled.iter().any(|e| e == id)
     }
 
-    /// Enables or disables an installed plugin.
+    /// Enables or disables an installed plugin. Enabling an external
+    /// program opens its question, and it is off until that is a yes.
     pub fn enable_plugin(&mut self, id: &str, on: bool) {
+        if !self.enable_programs(id, on) {
+            self.set_plugin_enabled(id, on);
+        }
+    }
+
+    /// Keeps an installed plugin's id as enabled or not (which allows no
+    /// external program by itself).
+    pub(crate) fn set_plugin_enabled(&mut self, id: &str, on: bool) {
         self.forget_plugin_grants(id);
         self.settings.plugins_enabled.retain(|e| e != id);
         if on {
@@ -1408,6 +1471,7 @@ impl Moonglow {
 
     /// The plugins that run: those installed that are enabled, and the
     /// project's that the user allowed (over one installed of the same id).
+    /// An external program, of either, only with its own permission.
     pub fn enabled_plugins(&self) -> Vec<&Plugin> {
         let project: Vec<&Plugin> = (self.project_plugins().into_iter())
             .filter(|p| self.project_trust(p).is_some_and(|t| t.runs()))
@@ -1416,6 +1480,7 @@ impl Moonglow {
             .filter(|i| !i.project)
             .filter_map(|i| i.plugin.as_ref().ok())
             .filter(|p| self.plugin_enabled(&p.manifest.id))
+            .filter(|p| !p.manifest.is_external() || self.program_state(p).runs())
             .filter(|p| !project.iter().any(|q| q.manifest.id == p.manifest.id));
         installed.chain(project.iter().copied()).collect()
     }
@@ -1432,6 +1497,9 @@ impl Moonglow {
                 p.manifest.version.hash(&mut h);
                 p.digest().hash(&mut h);
                 p.manifest.commands.len().hash(&mut h);
+                if p.manifest.is_external() {
+                    self.program_state(p).runs().hash(&mut h);
+                }
             }
         }
         self.settings.plugins_enabled.hash(&mut h);
@@ -1464,7 +1532,7 @@ impl Moonglow {
             .flat_map(|p| {
                 p.manifest.commands.iter().map(|c| PluginCommand {
                     plugin: p.manifest.id.clone(),
-                    plugin_name: p.manifest.name.clone(),
+                    plugin_name: crate::plugin_programs::shown_name(&p.manifest),
                     command: c.id.clone(),
                     title: c.title.clone(),
                     hint: c.hint.clone(),
@@ -1696,7 +1764,9 @@ impl Moonglow {
             self.log.error(format!("{} has no command {command}", plugin.manifest.name));
             return;
         };
-        let (name, title) = (plugin.manifest.name.clone(), decl.title.clone());
+        let title = decl.title.clone();
+        let Some(plugin) = self.cleared_to_run(plugin) else { return };
+        let name = crate::plugin_programs::shown_name(&plugin.manifest);
         let command = command.to_string();
         let settings = Some(self.plugin_settings(&plugin));
         let keeper = plugin.clone();
@@ -1762,8 +1832,9 @@ impl Moonglow {
         self.keep_plugin_grants();
         let Some((id, event_id, event)) = self.plugins.events.pop_front() else { return };
         let found = self.enabled_plugins().into_iter().find(|p| p.manifest.id == id).cloned();
-        let Some(plugin) = found else { return };
-        let (name, title) = (plugin.manifest.name.clone(), event.kind.name().to_string());
+        let Some(plugin) = found.and_then(|p| self.cleared_to_run(p)) else { return };
+        let name = crate::plugin_programs::shown_name(&plugin.manifest);
+        let title = event.kind.name().to_string();
         // (By the plugin as it is now: what other code of its id was
         // allowed, a project's plugin changed and allowed again or one
         // replaced by hand or edited, answers none of this one's questions.)
@@ -1855,7 +1926,10 @@ impl Moonglow {
                     self.settings.plugins_enabled.retain(|e| e != &m.id);
                 }
                 self.load_plugins();
-                let state = if self.plugin_enabled(&m.id) {
+                let runs = self.enabled_plugins().iter().any(|p| p.manifest.id == m.id);
+                let state = if m.is_external() && !runs {
+                    "it is an external program, off until you allow it"
+                } else if self.plugin_enabled(&m.id) {
                     "it stays enabled"
                 } else {
                     "it is off until you enable it"
@@ -2061,40 +2135,29 @@ impl Moonglow {
         let (mut wrote, mut wrote_files) = (false, false);
         let mut written: Vec<mg_plugin::HakWritten> = Vec::new();
         let result = result.and_then(|outcome| {
-            let dir = self.install.as_ref().and_then(mg_resman::GameInstall::user_hak_dir);
-            for hak in &outcome.haks {
-                let Some(dir) = dir.clone() else {
-                    return Err(PluginError::Package(format!(
-                        "{name}: {title}: there is no user folder to write the hak {} into",
-                        hak.name
-                    )));
-                };
-                match hak.write_kept(&dir) {
-                    Ok(done) => {
-                        wrote = true;
-                        let undone = if outcome.edits.is_empty() {
-                            "with no edits, Undo doesn't take a hak back"
-                        } else {
-                            "Edit › Undo takes it back with the edits"
-                        };
-                        say(
-                            self,
-                            Level::Info,
-                            format!(
-                                "{name}: {title} put {} resources into {} ({} replaced; {undone})",
-                                done.added + done.replaced,
-                                done.path.display(),
-                                done.replaced,
-                            ),
-                        );
-                        written.push(done);
-                    }
-                    Err(e) => {
-                        return Err(PluginError::Package(format!(
-                            "{name}: {title}: the hak {} was not written: {e}",
-                            hak.name
-                        )));
-                    }
+            if !outcome.haks.is_empty() {
+                let dir = self.install.as_ref().and_then(mg_resman::GameInstall::user_hak_dir)
+                    .ok_or_else(|| PluginError::Package(format!("{name}: {title}: no user hak folder")))?;
+                // Check the entire group before writing its first archive.
+                for hak in &outcome.haks {
+                    let path = dir.join(format!("{}.hak", hak.name));
+                    crate::hak_view::require_closed(&self.haks, &path).map_err(PluginError::Package)?;
+                }
+                for hak in &outcome.haks {
+                    let done = hak.write_kept(&dir).map_err(|e| PluginError::Package(format!(
+                        "{name}: {title}: the hak {} was not written: {e}", hak.name
+                    )))?;
+                    wrote = true;
+                    let undone = if outcome.edits.is_empty() {
+                        "with no edits, Undo doesn't take a hak back"
+                    } else {
+                        "Edit › Undo takes it back with the edits"
+                    };
+                    say(self, Level::Info, format!(
+                        "{name}: {title} put {} resources into {} ({} replaced; {undone})",
+                        done.added + done.replaced, done.path.display(), done.replaced,
+                    ));
+                    written.push(done);
                 }
             }
             // Then the files for folders the user chose.
@@ -2386,12 +2449,10 @@ impl Moonglow {
         let Some((_, haks)) = self.plugins.hak_steps.iter_mut().find(|(s, _)| *s == step) else {
             return;
         };
-        let mut said = Vec::new();
         let mut changed = false;
-        let order: Vec<usize> =
-            if redo { (0..haks.len()).collect() } else { (0..haks.len()).rev().collect() };
-        for i in order {
-            let done = &mut haks[i];
+        let len = haks.len();
+        for i in 0..len {
+            let done = &mut haks[if redo { i } else { len - i - 1 }];
             match if redo { done.redo() } else { done.undo() } {
                 Ok(()) => {
                     changed = true;
@@ -2400,13 +2461,10 @@ impl Moonglow {
                         (false, true) => "as it was",
                         (false, false) => "taken away (the plugin made it)",
                     };
-                    said.push((Level::Info, format!("{}: {what}", done.path.display())));
+                    self.log.info(format!("{}: {what}", done.path.display()));
                 }
-                Err(e) => said.push((Level::Warning, e)),
+                Err(e) => self.log.warn(e),
             }
-        }
-        for (l, text) in said {
-            self.log.said(l, text);
         }
         if changed {
             self.reload_resources(false);
@@ -2684,7 +2742,8 @@ pub(crate) fn field_widget(
         FieldKind::Choice { choices, .. } => {
             let mut chosen = value.as_str().unwrap_or_default().to_string();
             let was = chosen.clone();
-            choice_box(ui, &mut chosen, choices);
+            let r = choice_box(ui, &mut chosen, choices);
+            drawn.editing = egui::Popup::is_id_open(ui.ctx(), r.id.with("popup"));
             drawn.set = chosen != was;
             *value = serde_json::json!(chosen);
         }
@@ -2723,55 +2782,60 @@ const SWATCH_ROOM: f32 = SWATCH + 6.0;
 
 /// A choice's dropdown: its options' texts, each with its swatch where it
 /// has a color (API 0.9), in the list and in the box.
-fn choice_box(ui: &mut egui::Ui, chosen: &mut String, choices: &[mg_plugin::Choice]) {
-    // (The options' texts are read where they are, none copied: a choice
-    // may have `mg_plugin::MAX_CHOICES` of them, and a panel's is drawn
-    // every frame.)
-    if choices.iter().all(|c| c.color.is_none()) {
-        let places: Vec<usize> = (0..choices.len()).collect();
-        let was = choices.iter().position(|c| c.text == *chosen).unwrap_or(usize::MAX);
-        let mut at = was;
-        crate::widgets::dropdown("choice").selected_text(chosen.as_str()).show(
-            ui,
-            &mut at,
-            &places,
-            |i| choices[*i].text.as_str(),
-        );
-        if at != was
-            && let Some(c) = choices.get(at)
-        {
-            chosen.clone_from(&c.text);
+fn choice_box(
+    ui: &mut egui::Ui,
+    chosen: &mut String,
+    choices: &[mg_plugin::Choice],
+) -> egui::Response {
+    let swatches = choices.iter().any(|c| c.color.is_some());
+    // Leave room on plain rows too, so all the labels line up.
+    let label = |ui: &egui::Ui, text: &str| -> egui::WidgetText {
+        if !swatches {
+            return text.to_owned().into();
         }
-        return;
-    }
-    // (Every text after the room for a swatch, those without one too, so
-    // that they line up.)
-    let room = |ui: &egui::Ui, text: &str| -> egui::WidgetText {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let mut job = egui::text::LayoutJob::default();
         job.append(text, SWATCH_ROOM, egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER));
         job.into()
     };
-    let color = |text: &str| choices.iter().find(|c| c.text == text).and_then(|c| c.color);
-    let r = crate::widgets::dropdown("choice").selected_text(room(ui, chosen)).show_with(
-        ui,
-        chosen,
-        || choices.iter().map(|c| c.text.clone()).collect(),
-        |ui, current| {
-            for c in choices {
-                let row = ui.selectable_label(*current == c.text, room(ui, &c.text));
-                if row.clicked() {
-                    current.clone_from(&c.text);
+    let row = |ui: &mut egui::Ui, c: &mg_plugin::Choice, selected: bool| {
+        let r = ui.selectable_label(selected, label(ui, &c.text));
+        if let Some(rgb) = c.color {
+            swatch(ui, r.rect, rgb);
+        }
+        r
+    };
+    // Keep indices while the list is open. Only the chosen text goes
+    // back to the plugin, never the filter or a position among matches.
+    let current = choices.iter().position(|c| c.text == *chosen);
+    let list = crate::widgets::dropdown("choice").selected_text(label(ui, chosen));
+    let (r, pick) = if choices.len() > crate::widgets::FILTERED_CHOICES {
+        list.show_filtered_choice(ui, choices, current, |c| &c.text, row)
+    } else {
+        let places = || (0..choices.len()).collect::<Vec<_>>();
+        let mut at = current.unwrap_or(usize::MAX);
+        let r = if swatches {
+            list.show_with(ui, &mut at, places, |ui, at| {
+                for (i, c) in choices.iter().enumerate() {
+                    if row(ui, c, i == *at).clicked() {
+                        *at = i;
+                    }
                 }
-                if let Some(rgb) = c.color {
-                    swatch(ui, row.rect, rgb);
-                }
-            }
-        },
-    );
-    if let Some(rgb) = color(chosen) {
+            })
+        } else {
+            list.show(ui, &mut at, &places(), |i| choices[*i].text.as_str())
+        };
+        (r, Some(at))
+    };
+    if let Some(rgb) = current.and_then(|i| choices[i].color) {
         swatch(ui, r.rect, rgb);
     }
+    if pick != current
+        && let Some(c) = pick.and_then(|i| choices.get(i))
+    {
+        chosen.clone_from(&c.text);
+    }
+    r
 }
 
 /// A choice's swatch, at the left of a row (or of the box) `rect`, in the
@@ -2806,11 +2870,80 @@ fn path_label(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
         .on_hover_text(whole)
 }
 
+enum PreviewAction {
+    Set(bool),
+    Retry,
+}
+
+/// A builder can switch off a plugin's display values without touching
+/// its settings or the permissions that enabling it again would reset.
+fn preview_controls(
+    ui: &mut egui::Ui,
+    status: &PreviewStatus,
+    mut on: bool,
+) -> Option<PreviewAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if ui
+            .check_box(&mut on, "Preview shader values")
+            .on_hover_text("Use this plugin's shader values in previews across all projects")
+            .changed()
+        {
+            action = Some(PreviewAction::Set(on));
+        }
+        if !on {
+            ui.weak("Previews off");
+        }
+        if !status.shaders {
+            ui.weak("Shaders off").on_hover_text("Turn on Shaders in the area view");
+        }
+        if !on || !status.shaders {
+            return;
+        }
+        // Wrap between counts, keeping each number with its label.
+        let applied = match status.contributing {
+            0 => "No previews affected".to_owned(),
+            1 => "Applied to 1 preview".to_owned(),
+            n => format!("Applied to {n} previews"),
+        };
+        ui.add(egui::Label::new(egui::RichText::new(applied).weak()).extend());
+        if status.pending > 0 {
+            ui.add(egui::Label::new(format!("{} pending", status.pending)).extend());
+        }
+        if status.deferred > 0 {
+            ui.add(egui::Label::new(format!("{} deferred", status.deferred)).extend())
+                .on_hover_text("Waiting for room to process more previews");
+        }
+        if status.failed > 0 {
+            let failed = egui::RichText::new(format!("{} failed", status.failed))
+                .color(ui.visuals().error_fg_color);
+            ui.add(egui::Label::new(failed).extend());
+            if ui
+                .small_button("Retry")
+                .on_hover_text("Try this plugin's failed previews again")
+                .clicked()
+            {
+                action = Some(PreviewAction::Retry);
+            }
+        }
+    });
+    if on
+        && status.shaders
+        && let Some(error) = &status.error
+    {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    action
+}
+
 pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
+    let mut preview_action = None;
     let (mut reload, mut toggle, mut run_console, mut install) = (false, None, false, false);
     let mut remove = None;
     let mut forgotten = None;
     let (mut toggle_project, mut open_settings, mut run_tests) = (None, None, None);
+    let mut toggle_program = None;
     let allowed: std::collections::HashMap<String, usize> = (app.plugins.installed.iter())
         .filter_map(|i| i.plugin.as_ref().ok())
         .map(|p| (p.manifest.id.clone(), app.plugin_grants(&p.manifest.id)))
@@ -2828,12 +2961,11 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
     crate::tool_sections::scrolled_in(ui, "plugins-tab", margin, |ui| {
         ui.set_max_width(PAGE_MOST.min(ui.available_width()));
         ui.label(
-            "A plugin adds commands and checks, and may add exporters, importers, wizards \
-                 and panels. It reads the open module and the game data \
-             and hands back changes that Undo takes back; it cannot reach your files, the \
-             network or other programs, but for a file or a folder you choose for it and \
-             what you allow it to write there. Each is off until you enable it.",
+            "A plugin adds commands and checks. Each starts disabled. A script runs in a sandbox. \
+             It can read the module and game data and send edits you can undo. It cannot reach \
+             your files unless you give it access.",
         );
+        crate::plugin_programs::tab_note(app, ui);
         ui.weak(format!(
             "Plugins are experimental: the plugin API ({}) is new, and a later release may \
                  change it.",
@@ -2843,10 +2975,8 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
         // wizard's Finish may take.
         ui.horizontal(|ui| {
             let mut seconds = app.plugin_event_budget().as_secs() as u32;
-            crate::widgets::field_label(ui, "Time within a save or a paste").on_hover_text(
-                "How long plugin handlers may run in a save, paste or wizard Finish. One \
-                 stopped at the limit lets the save, paste or wizard go on.",
-            );
+            crate::widgets::field_label(ui, "Time within a save or a paste")
+                .on_hover_text("Limit how long save, paste, and wizard Finish wait for plugins");
             let r = ui
                 .add(egui::DragValue::new(&mut seconds).range(1..=MOST_EVENT_SECONDS).suffix(" s"));
             if r.changed() {
@@ -2859,16 +2989,16 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             install = ui
                 .add_enabled(app.plugin_dir.is_some(), egui::Button::new("Install from File…"))
-                .on_hover_text("Install a plugin from its zip archive, off until you enable it")
+                .on_hover_text("Install a plugin from a ZIP file and leave it disabled")
                 .clicked();
             reload = ui
                 .button("Reload")
-                .on_hover_text("Read the folder again: a plugin copied in, or changed")
+                .on_hover_text("Reload new or changed plugins from the folder")
                 .clicked();
             if let Some(dir) = app.plugin_dir.clone()
                 && ui
                     .button("Open Folder")
-                    .on_hover_text("Open the plugins folder (it is made if it is not there)")
+                    .on_hover_text("Open the plugins folder, creating it if necessary")
                     .clicked()
             {
                 crate::widgets::open_folder(ui.ctx(), &dir, &mut app.log);
@@ -2910,7 +3040,7 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
                 let tip = if installed.from_archive {
                     "Delete this plugin's folder from the plugins folder"
                 } else {
-                    "Not installed from a file: to remove it, delete its folder (Open Folder)"
+                    "Use Open Folder to delete a manually installed plugin"
                 };
                 let button = egui::Button::new("Remove…").small();
                 if ui
@@ -2925,6 +3055,7 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
             // Those installed, then the open project's own.
             let ours = app.project_root();
             let mut project_heading = false;
+            let mut listed_previews = std::collections::HashSet::new();
             for installed in &app.plugins.installed {
                 if installed.project && !std::mem::replace(&mut project_heading, true) {
                     ui.separator();
@@ -2949,10 +3080,13 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
                     Ok(p) => {
                         let m = &p.manifest;
                         let trust = trusts.get(&m.id).filter(|_| installed.project);
+                        let external = m.is_external();
                         let mut on = match trust {
+                            _ if external => crate::plugin_programs::is_on(app, p),
                             Some(t) => t.runs(),
                             None => app.plugin_enabled(&m.id),
                         };
+                        let preview = app.plugins.preview_status.get(&m.id).filter(|_| on);
                         // (Wrapped: in a narrow tab its buttons ran past the
                         // edge, Settings… and Run Tests cut: M4's U29 review.)
                         ui.horizontal_wrapped(|ui| {
@@ -2960,15 +3094,21 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
                             if ui.check_box(&mut on, egui::RichText::new(&label).strong()).changed()
                             {
                                 match trust {
+                                    _ if external => {
+                                        let dir = installed.dir.clone();
+                                        toggle_program = Some((dir, installed.project, on));
+                                    }
                                     Some(_) => toggle_project = Some((m.id.clone(), on)),
                                     None => toggle = Some((m.id.clone(), on)),
                                 }
                             }
                             ui.weak(&m.id);
+                            if external {
+                                crate::plugin_programs::badge(ui);
+                            }
                             if installed.project {
                                 ui.weak("· the project's").on_hover_text(
-                                    "It comes with the project's checkout (its plugins \
-                                         folder): to remove it, the project removes it",
+                                    "Only the project can remove this plugin from its plugins folder",
                                 );
                             } else {
                                 remove_button(ui, installed, label);
@@ -2976,33 +3116,49 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
                             if !m.settings.is_empty()
                                 && ui
                                     .small_button("Settings…")
-                                    .on_hover_text("The values this plugin keeps")
+                                    .on_hover_text("Settings saved by this plugin")
                                     .clicked()
                             {
                                 open_settings = Some(m.id.clone());
                             }
                             // (Its own tests, as `mg plugin test` runs them.)
+                            // (A program's tests run its program: only once
+                            // it is allowed.)
                             if let Ok(p) = &installed.plugin
                                 && installed.has_tests
                                 && ui
-                                    .small_button("Run Tests")
-                                    .on_hover_text(
-                                        "Its own tests (tests/*.toml), on their fixtures: \
-                                             the log says what each came to",
+                                    .add_enabled(
+                                        !external || crate::plugin_programs::is_on(app, p),
+                                        egui::Button::new("Run Tests").small(),
                                     )
+                                    .on_hover_text(
+                                        "Run the plugin's tests/*.toml fixtures and log each result",
+                                    )
+                                    .on_disabled_hover_text("Allow the external program first")
                                     .clicked()
                             {
                                 run_tests = Some(p.clone());
                             }
                         });
-                        ui.indent(("plugin", &m.id, installed.project), |ui| {
-                            if let Some(t) = trust {
+                        ui.indent(("plugin", &installed.dir), |ui| {
+                            if external {
+                                crate::plugin_programs::listed(app, ui, p);
+                            } else if let Some(t) = trust {
                                 trust_line(ui, t);
-                            } else if shadowed.contains(&m.id) {
+                            }
+                            if !installed.project && shadowed.contains(&m.id) {
                                 ui.weak(
                                     "The project has a plugin of this id, which runs in \
                                          its stead while the project is open.",
                                 );
+                            } else if let Some(status) = preview
+                                && listed_previews.insert(m.id.as_str())
+                            {
+                                let enabled =
+                                    !app.settings.disabled_plugin_previews.contains(&m.id);
+                                if let Some(action) = preview_controls(ui, status, enabled) {
+                                    preview_action = Some((m.id.clone(), action));
+                                }
                             }
                             if !m.description.is_empty() {
                                 ui.label(&m.description);
@@ -3020,8 +3176,7 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
                                         "Allowed before, and not asked again: {allowed}"
                                     ));
                                     let forget = ui.small_button("Forget").on_hover_text(
-                                        "It asks again for the folder it writes into, \
-                                             and for your leave",
+                                        "Ask again for permission and the destination folder",
                                     );
                                     if forget.clicked() {
                                         forgotten = Some(m.id.clone());
@@ -3065,6 +3220,25 @@ pub(crate) fn tab(app: &mut Moonglow, ui: &mut egui::Ui) {
     if let Some((id, on)) = toggle {
         app.enable_plugin(&id, on);
     }
+    if let Some((id, action)) = preview_action {
+        let disabled = &mut app.settings.disabled_plugin_previews;
+        let retry = &mut app.plugins.preview_retry;
+        match action {
+            PreviewAction::Set(true) => disabled.retain(|p| p != &id),
+            PreviewAction::Set(false) => {
+                retry.retain(|p| p != &id);
+                disabled.push(id);
+            }
+            PreviewAction::Retry => {
+                if !retry.contains(&id) {
+                    retry.push(id);
+                }
+            }
+        }
+    }
+    if let Some((dir, project, on)) = toggle_program {
+        app.turn_program(&dir, project, on);
+    }
     if let Some((id, on)) = toggle_project {
         app.allow_project_plugin(&id, on);
     }
@@ -3099,7 +3273,7 @@ const PAGE_MOST: f32 = 760.0;
 /// What a plugin adds, as the Plugins tab and the project's question
 /// list it: its commands (and the menus they are in), checks, what it does
 /// by itself, and its settings (and where each is kept).
-fn adds(ui: &mut egui::Ui, m: &mg_plugin::Manifest) {
+pub(crate) fn adds(ui: &mut egui::Ui, m: &mg_plugin::Manifest) {
     for c in &m.commands {
         // (And the right-click menus it is in.)
         let menus = match c.targets.as_slice() {
@@ -3135,6 +3309,10 @@ fn adds(ui: &mut egui::Ui, m: &mg_plugin::Manifest) {
     }
     for e in &m.layers {
         ui.label(format!("Layer: {}", e.title)).on_hover_text(&e.hint);
+    }
+    if let Some(preview) = &m.preview {
+        let kinds = preview.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(", ");
+        ui.label(format!("Material previews for {kinds}"));
     }
     // Its settings, by where they are kept (the team's are written into
     // the project's moonglow.toml).
@@ -3184,6 +3362,7 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
     }
     let asked: Vec<Plugin> = (app.project_plugins().into_iter())
         .filter(|p| app.plugins.project_asking.contains(&p.manifest.id))
+        .filter(|p| !p.manifest.is_external())
         .cloned()
         .collect();
     if asked.is_empty() {
@@ -3194,6 +3373,8 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
         let f = mg_plugin::project::folder(&r, &ws.module.project_file);
         f.strip_prefix(&r).map(|p| p.display().to_string()).unwrap_or_default()
     });
+    // (Its external programs are asked about after this, each by itself.)
+    let programs = crate::plugin_programs::asked_next(app);
     let mut answers: Vec<(String, bool)> = Vec::new();
     let modal =
         crate::widgets::modal_window(ctx, egui::Id::unique("plugin-project")).show(ctx, |ui| {
@@ -3201,12 +3382,19 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
                 // (Never past the application's window: the modal holds it.)
                 ui.set_width(ui.available_width().min(520.0));
                 ui.label(format!(
-            "Its folder {}/ holds plugins the team shares. None of their code runs until you \
-             allow it, and what you allow is each plugin as it is now: if it changes (a pull \
-             brings another version), you are asked again. Your answers are yours alone, kept \
-             in Moonglow's own settings, never in the project.",
-            folder.unwrap_or_else(|| "plugins".into())
-        ));
+                    "The team shares plugins in {}/. Each plugin needs your permission to run. \
+                     If it changes, Moonglow asks again. Your choices stay in your settings.",
+                    folder.unwrap_or_else(|| "plugins".into())
+                ));
+                if let Some(names) = &programs {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "It also comes with external programs ({names}). They run with your rights. \
+                             This question covers only scripts. Each program needs your permission."
+                        ),
+                    );
+                }
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for p in &asked {
@@ -3235,7 +3423,7 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             if ui
                                 .button("Allow")
-                                .on_hover_text("Its code runs: as it is now")
+                                .on_hover_text("Allow this version of the plugin to run")
                                 .clicked()
                             {
                                 answers.push((m.id.clone(), true));
@@ -3243,7 +3431,7 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
                             if ui
                                 .button("Don't Allow")
                                 .on_hover_text(
-                                    "It stays off until you enable it on the Plugins tab",
+                                    "Keep it off until you enable it in Plugins",
                                 )
                                 .clicked()
                             {
@@ -3254,24 +3442,23 @@ pub(crate) fn project_window(app: &mut Moonglow, ctx: &egui::Context) {
                 });
                 ui.separator();
                 ui.weak(
-            "Like any plugin, an allowed one runs sandboxed: it reads the module and the game's \
-             data and hands back changes that Undo takes back, and it reads or writes a file of \
-             yours only when you choose it or allow it.",
-        );
+                    "These scripts run in a sandbox. They can read the module and game data \
+                     and send edits you can undo. You choose which other files they can read or write.",
+                );
                 let several = asked.len() > 1;
                 let foot = crate::widgets::Foot::new();
                 let foot = match several {
                     true => foot
                         .main("Allow All", true)
                         .no_enter()
-                        .tip("Each one's code runs: as it is now")
+                        .tip("Allow the current versions of these plugins to run")
                         .leave("Decide Later"),
                     false => foot.leave("Decide Later"),
                 };
                 (
                     (),
                     foot.tip(
-                        "They stay off now, and you are asked when the project is next opened",
+                        "Keep them off and ask again when the project reopens",
                     ),
                 )
             })
@@ -3314,6 +3501,9 @@ pub(crate) fn settings_window(app: &mut Moonglow, ctx: &egui::Context) {
         .default_width(460.0)
         .collapsible(false)
         .show_foot(ctx, |ui| {
+            if p.manifest.is_external() {
+                crate::plugin_programs::badge(ui);
+            }
             ui.weak(
                 "Each is kept where it says: yours (Moonglow's settings, for every module), the \
                  team's (the project's moonglow.toml, shared with the checkout), or yours for \
@@ -3358,11 +3548,11 @@ pub(crate) fn settings_window(app: &mut Moonglow, ctx: &egui::Context) {
                             }
                         };
                         if usable {
-                            note.on_hover_text(mg_plugin::settings::scope_words(d.scope));
+                            let words = mg_plugin::settings::scope_words(d.scope);
+                            note.on_hover_text(crate::text::capitalized(words));
                         } else {
                             note.on_hover_text(
-                                "No project is open (a module kept in one file has none): this \
-                                 is kept in a project's files",
+                                "Open a project to save this setting",
                             );
                         }
                         ui.end_row();
@@ -3387,8 +3577,7 @@ pub(crate) fn settings_window(app: &mut Moonglow, ctx: &egui::Context) {
                     tidy = ui
                         .button("Tidy Up")
                         .on_hover_text(
-                            "Remove invalid or default settings and move misplaced entries to \
-                             their proper scope file",
+                            "Remove invalid or default settings and move misplaced entries to the correct file",
                         )
                         .clicked();
                 });
@@ -3403,7 +3592,7 @@ pub(crate) fn settings_window(app: &mut Moonglow, ctx: &egui::Context) {
                 .main("Save", can_save)
                 .tip(save_tip)
                 .button("Defaults", true)
-                .tip("Put each back to the plugin's own value (Save keeps it)")
+                .tip("Restore the plugin defaults and choose Save to keep them")
                 .cancel();
             ((), foot)
         });
@@ -3576,7 +3765,10 @@ pub(crate) fn replace_window(app: &mut Moonglow, ctx: &egui::Context) {
                     version => format!("{} {version} is installed.", m.name),
                 };
                 ui.label(format!("{installed} Replace it with {} from {}?", m.version, r.file));
-                ui.label(if app.plugin_enabled(&m.id) {
+                ui.label(if m.is_external() {
+                    "The new version is an external program, which runs with your rights. Its \
+                     folder is replaced whole, and it is off until you allow it as it is now."
+                } else if app.plugin_enabled(&m.id) {
                     "Its folder is replaced whole. It is enabled, and stays enabled."
                 } else {
                     "Its folder is replaced whole. It stays off until you enable it."
@@ -3630,6 +3822,146 @@ pub(crate) fn remove_window(app: &mut Moonglow, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draw the tab itself so the editor's preview jobs cannot replace the
+    /// test's status or consume the retries.
+    fn preview_tab(app: Moonglow, width: f32) -> egui_kittest::Harness<'static, Moonglow> {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(width, 900.0))
+            .with_context_setup(|ctx| mg_uikit::apply(ctx, mg_uikit::Theme::Dark))
+            .build_ui_state(|ui, app| tab(app, ui), app);
+        h.run();
+        h
+    }
+
+    fn preview_plugin(dir: &Path, id: &str, name: &str, provider: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut manifest = format!(
+            "[plugin]\nid = {id}\nname = {name}\nversion = 1.0.0\napi = 0.18\nlicense = MIT\n\
+             [setting]\nid = season\nlabel = Season\nscope = user\n"
+        );
+        if provider {
+            manifest.push_str("[preview]\nid = color\nkinds = creature\n");
+        }
+        std::fs::write(dir.join("plugin.cfg"), manifest).unwrap();
+        std::fs::write(dir.join("main.luau"), "").unwrap();
+    }
+
+    #[test]
+    fn preview_controls_fit_a_narrow_tab_and_leave_the_plugin_alone() {
+        use egui_kittest::kittest::Queryable;
+        let dir = mg_testkit::scratch_dir("plugin-preview-controls");
+        let id = "test.colors";
+        let switch = "Preview shader values";
+        let error = "The material on the guard has no value for the current season.";
+        preview_plugin(&dir.join("colors"), id, "Seasonal colors", true);
+        preview_plugin(&dir.join("tags"), "test.tags", "Tags", false);
+        let mut app = applying_app();
+        app.plugin_dir = Some(dir.clone());
+        app.load_plugins();
+        app.enable_plugin(id, true);
+        app.enable_plugin("test.tags", true);
+        app.settings.plugin_grants.push((format!("{id} 1.0.0"), "question".into(), "yes".into()));
+        app.settings
+            .plugin_settings
+            .entry(id.into())
+            .or_default()
+            .insert("season".into(), "Fall".into());
+        app.plugins.preview_status.insert(
+            id.into(),
+            PreviewStatus {
+                contributing: 2,
+                pending: 3,
+                deferred: 4,
+                failed: 1,
+                shaders: true,
+                error: Some(error.into()),
+            },
+        );
+        let before = app.settings.clone();
+        let mut h = preview_tab(app, 336.0);
+        if std::env::var_os("MG_SHOT").is_some() {
+            mg_testkit::gpu::hold();
+            h.render().unwrap().save(dir.join("narrow.png")).unwrap();
+        }
+        for label in
+            [switch, "Applied to 2 previews", "3 pending", "4 deferred", "1 failed", error, "Retry"]
+        {
+            let rect = h.get_by_label(label).rect();
+            assert!(h.ctx.content_rect().contains_rect(rect), "{label} at {rect:?}");
+        }
+        for _ in 0..2 {
+            h.get_by_label("Retry").click();
+            h.run();
+        }
+        assert_eq!(h.state().plugins.preview_retry, [id]);
+        h.state_mut().plugins.preview_retry.clear();
+        h.get_by_label(switch).click();
+        h.run();
+        h.get_by_label("Previews off");
+        assert!(h.query_by_label("Retry").is_none() && h.query_by_label(error).is_none());
+        assert_eq!(
+            h.state().settings,
+            crate::Settings { disabled_plugin_previews: vec![id.into()], ..before.clone() }
+        );
+        h.state_mut().plugins.preview_status.get_mut(id).unwrap().shaders = false;
+        h.get_by_label(switch).click();
+        h.run();
+        h.get_by_label("Shaders off");
+        assert!(h.query_by_label("Retry").is_none());
+        assert_eq!(h.state().settings, before);
+        let ws = h.state().ws.as_ref().unwrap();
+        assert!(!ws.module.is_dirty() && ws.can_undo().is_none());
+        *h.state_mut().plugins.preview_status.get_mut(id).unwrap() =
+            PreviewStatus { contributing: 1, shaders: true, ..Default::default() };
+        h.run();
+        h.get_by_label("Applied to 1 preview");
+        assert!(h.query_by_label("Retry").is_none());
+        h.state_mut().enable_plugin(id, false);
+        h.run();
+        assert!(h.query_by_label(switch).is_none());
+    }
+
+    #[test]
+    fn preview_controls_follow_the_allowed_project_copy() {
+        use egui_kittest::kittest::Queryable;
+        let dir = mg_testkit::scratch_dir("plugin-preview-project");
+        let id = "test.colors";
+        let switch = "Preview shader values";
+        preview_plugin(&dir.join("installed/colors"), id, "Installed colors", true);
+        preview_plugin(&dir.join("installed/old"), id, "Old copy", true);
+        preview_plugin(&dir.join("plugins/colors"), id, "Project colors", true);
+        let mut app = applying_app();
+        app.ws.as_mut().unwrap().module.location =
+            Some(mg_module::ModuleLocation::Folder(dir.clone()));
+        app.plugin_dir = Some(dir.join("installed"));
+        app.load_plugins();
+        app.enable_plugin(id, true);
+        app.allow_project_plugin(id, false);
+        app.plugins
+            .preview_status
+            .insert(id.into(), PreviewStatus { shaders: true, ..Default::default() });
+        let mut h = preview_tab(app, 680.0);
+        let heading = "This Project's Plugins";
+        assert!(h.get_by_label(switch).rect().bottom() < h.get_by_label(heading).rect().top());
+        h.state_mut().allow_project_plugin(id, true);
+        h.run();
+        assert!(h.get_by_label(switch).rect().top() > h.get_by_label(heading).rect().bottom());
+        if std::env::var_os("MG_SHOT").is_some() {
+            mg_testkit::gpu::hold();
+            h.render().unwrap().save(dir.join("project.png")).unwrap();
+        }
+        let trust = h.state().plugins.trust_answers.clone();
+        h.get_by_label(switch).click();
+        h.run();
+        assert_eq!(h.state().plugins.trust_answers, trust);
+        assert_eq!(h.state().settings.disabled_plugin_previews, [id]);
+        h.state_mut().allow_project_plugin(id, false);
+        h.run();
+        assert!(
+            h.get_by_label("Previews off").rect().bottom() < h.get_by_label(heading).rect().top()
+        );
+    }
 
     /// A plugin's Status Bar line goes with its module, and a job of that
     /// module still running (one called off, whose thread has not seen it

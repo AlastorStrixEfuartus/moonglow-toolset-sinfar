@@ -531,8 +531,8 @@ fn cell_body(
     let Some((row, column)) = app.tables[at].selected else {
         note(
             ui,
-            "Click a cell to select it; double click, Enter or F2 to type in it; Delete \
-             empties it.",
+            "Click a cell to select it. Double-click or press Enter or F2 to edit. Delete clears \
+             the cell.",
         );
         return;
     };
@@ -560,7 +560,7 @@ fn cell_body(
             .font(egui::TextStyle::Monospace)
             .hint_text("****")
             .desired_width(ui.available_width());
-        ui.add(field).on_hover_text("The cell's value: Enter sets it, Escape lets it go")
+        ui.add(field).on_hover_text("Press Enter to set the cell or Escape to cancel")
     });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Value"));
     let doc = &mut app.tables[at];
@@ -580,6 +580,24 @@ fn cell_body(
         match escape {
             true => doc.cell_typed = None,
             false => commit = true,
+        }
+    }
+    // Keep the fault and any unambiguous correction next to Value.
+    // A long list of choices can extend well below the fold.
+    let mut here = super::row_faults(faults, row).iter().filter(|f| f.column == column);
+    if let Some(f) = here.next() {
+        said(ui, &f.message, t.error);
+        // Until a draft is committed, the fault describes the old text.
+        let typed = doc.cell_typed.as_ref().is_some_and(|c| c.cell == (row, column));
+        if !typed
+            && here.next().is_none()
+            && let Some((v, d)) = value.as_deref().zip(described)
+            && let Some(fix) = d.kind.name_fix(v)
+        {
+            let button = mg_uikit::KitButton::new(None, format!("Set to {fix}"));
+            if ui.add(button).on_hover_text("Replace the name with its value").clicked() {
+                set = Some(Some(fix));
+            }
         }
     }
     // The value's name, by its column's kind.
@@ -720,9 +738,6 @@ fn cell_body(
     }
     if let Some(n) = described.and_then(|d| d.note.as_deref()) {
         note(ui, n);
-    }
-    if let Some(f) = super::row_faults(faults, row).iter().find(|f| f.column == column) {
-        said(ui, &f.message, t.error);
     }
     if let Some(text) = new_line {
         let line =
@@ -906,7 +921,7 @@ pub(crate) fn references(app: &mut Moonglow, ui: &mut Ui, editor: Option<&Tab>) 
                 return;
             };
             let button = mg_uikit::KitButton::new(Some(Icon::References), format!("Find References to Row {row}"))
-                .tip("Where other tables, blueprints, areas and scripts name this row");
+                .tip("Find references in tables, blueprints, areas, and scripts");
             let r = ui.add(button);
             if focus {
                 r.request_focus();

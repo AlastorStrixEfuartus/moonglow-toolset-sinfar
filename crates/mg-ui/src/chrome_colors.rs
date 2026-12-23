@@ -13,12 +13,17 @@ const KEPT: &[(&str, usize, &str)] = &[
     (
         "area_view.rs",
         48,
-        "outlines (an encounter's own color too, a trap's the game's red), kind colors and labels drawn over the 3D view",
+        "outlines (an encounter's own color too, a trap's the game's red), kind colors, labels and the pale waypoint guide over the 3D view, plus the guide test's black edge",
     ),
     (
         "area_view/bar.rs",
         6,
         "the handles' own colors in the Status Bar hints' glyphs (the 3D view's, as in both themes)",
+    ),
+    (
+        "area_view/walk_overlay.rs",
+        4,
+        "walkable and blocked ground over the 3D view and the two colors in the projection test",
     ),
     ("bake_view.rs", 2, "the walkmeshes before and after, drawn over the 3D view"),
     ("icons.rs", 1, "its tests"),

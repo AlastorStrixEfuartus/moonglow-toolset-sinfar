@@ -659,14 +659,11 @@ fn corridor_x(k: usize) -> f32 {
     -4.0 + 1.6 * k as f32
 }
 
-/// A walker of [`walk_corridors`]: its name, corridor, the area y it
-/// starts at and the one it is sent to, and where the engine stops it
-/// (`None`: it gets there).
+/// A walker of [`walk_corridors`]: name, corridor, the query's start
+/// and end y, and the stopping edge, if any.
 type Walker = (&'static str, usize, f32, f32, Option<f32>);
 
-/// The walkers: each one's name, corridor, the area y it starts at and the
-/// one it is sent to, and where the engine stops it (`None`: it gets
-/// there). Tile row 2 is y 20 to 30, so tile y -1 is area y 24 there.
+/// Tile row 2 is y 20 to 30, so tile y -1 is area y 24 there.
 /// `ramp_100`'s walker is put on the ramp's top in tile row 3 by the
 /// engine (it is sent to start on the ground at y 39, and is put at 35.7),
 /// goes down it, across the seam and up the ramp of row 2.
@@ -872,26 +869,8 @@ const WELD_WALKERS: [Walker; 6] = [
     ("y_off_-1", 5, 21.0, 28.0, Some(24.0005)),
 ];
 
-/// A server's log, written where a failing test ends, beside the test's
-/// scratch folder, which the next run empties.
-struct LogOnFailure<'a> {
-    name: &'a str,
-    log: &'a str,
-}
-
-impl Drop for LogOnFailure<'_> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        let file = format!("engine_walk_query_{}_failed_{}.log", self.name, std::process::id());
-        let path = mg_testkit::test_output().join(file);
-        match std::fs::write(&path, self.log) {
-            Ok(()) => eprintln!("the server's log is kept: {}", path.display()),
-            Err(e) => eprintln!("the server's log is not kept ({}): {e}", path.display()),
-        }
-    }
-}
+#[path = "engine_walk_query/evidence.rs"]
+mod evidence;
 
 /// Every tile of an area's open ground made of `corridors` (6 at most),
 /// `walkers` sent along them, and where each stopped against where the
@@ -933,9 +912,14 @@ fn walk_corridors(name: &str, corridors: &[(&str, Rows)], walkers: &[Walker]) {
     // Corridor k in tile column k + 1.
     let x = |k: usize| 10.0 * (k + 1) as f32 + 5.0 + corridor_x(k);
     let mut walks = String::new();
-    for &(name, k, y0, y1, _) in walkers {
+    for &(name, k, y0, y1, stop) in walkers {
+        // A goal several meters beyond an impassable seam sometimes
+        // sends the server's pathfinder off to one side before the walker
+        // reaches the seam. Aim half a meter across it, still well beyond
+        // the stop tolerance. The query below keeps the full segment.
+        let goal = stop.map_or(y1, |y| y + (y1 - y0).signum() * 0.5);
         walks += &format!(
-            "    DelayCommand(2.0, Walk(oArea, \"{name}\", {:.2}, {y0:.1}, {y1:.1}));\n",
+            "    DelayCommand(2.0, Walk(oArea, \"{name}\", {:.2}, {y0:.1}, {goal:.1}));\n",
             x(k)
         );
     }
@@ -974,8 +958,9 @@ void main()
     m.set(ResKey::new(r("mg_probe"), ResType::NCS), probe);
     let user = dir.join("user");
     m.save_as(&ModuleLocation::Archive(user.join("modules/mg_steps.mod"))).unwrap();
+    let mut kept = evidence::OnFailure::new(&dir, &model);
     let run = run_server(&root, &user, "mg_steps", "MG_DONE", Duration::from_secs(180)).unwrap();
-    let _kept = LogOnFailure { name, log: &run.log };
+    kept.log.clone_from(&run.log);
     assert!(run.finished, "the server did not finish:\n{}", run.log);
 
     // The query's walks along the same corridors.

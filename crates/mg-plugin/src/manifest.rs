@@ -9,13 +9,30 @@ pub use mg_module::project_plugins::SettingValue;
 use mg_rules::ObjectKind;
 
 /// The plugin API this Moonglow serves (a manifest's `api`).
-pub const API: &str = "0.15";
+pub const API: &str = "0.18";
 /// The APIs a plugin may be written for: each later one has all of the
 /// ones before.
-pub const APIS: [&str; 15] = [
+pub const APIS: [&str; 18] = [
     "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11", "0.12", "0.13",
-    "0.14", "0.15",
+    "0.14", "0.15", "0.16", "0.17", "0.18",
 ];
+
+/// What runs a plugin's code (`[plugin]`'s `runtime`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Runtime {
+    /// Moonglow's sandboxed Luau, running the `entry` script (the default).
+    #[default]
+    Luau,
+    /// A program of the plugin's own (`runtime = "external"`, API 0.17),
+    /// the `entry` file, which speaks to Moonglow over its standard input
+    /// and output. Not sandboxed: it runs with the user's rights.
+    External {
+        /// The program that runs the file (`interpreter = "python3"`, a
+        /// bare name found on the PATH); none: the file is itself an
+        /// executable.
+        interpreter: Option<String>,
+    },
+}
 
 /// What a manifest says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,8 +47,11 @@ pub struct Manifest {
     pub license: String,
     pub description: String,
     pub authors: Vec<String>,
-    /// The script that registers its commands and checks.
+    /// The script that registers its commands and checks; for an external
+    /// plugin (API 0.17), its `program`, the file that is run.
     pub entry: String,
+    /// What runs it: Luau, unless `runtime = "external"` (API 0.17).
+    pub runtime: Runtime,
     pub commands: Vec<CommandDecl>,
     pub checks: Vec<CheckDecl>,
     /// What it does by itself, when something happens.
@@ -47,6 +67,15 @@ pub struct Manifest {
     pub panels: Vec<PanelDecl>,
     /// What it adds to an area's view (API 0.12).
     pub layers: Vec<LayerDecl>,
+    /// A read-only material value provider (API 0.18).
+    pub preview: Option<PreviewDecl>,
+}
+
+/// One plugin can supply preview values for several kinds of objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewDecl {
+    pub id: String,
+    pub kinds: Vec<ObjectKind>,
 }
 
 /// An exporter a plugin adds to File › Export (API 0.6): it writes a file
@@ -139,8 +168,14 @@ pub struct LayerDecl {
 }
 
 impl Manifest {
+    /// Whether its code is a program of its own, not a script of Moonglow's
+    /// Luau (API 0.17).
+    pub fn is_external(&self) -> bool {
+        matches!(self.runtime, Runtime::External { .. })
+    }
+
     /// The ids of what it declares of a kind (`command`, `check`, `event`,
-    /// `exporter`, `importer`, `wizard`, `panel`, `layer`), in its order.
+    /// `exporter`, `importer`, `wizard`, `panel`, `layer`, `preview`), in its order.
     pub fn ids(&self, kind: &str) -> Vec<&str> {
         match kind {
             "command" => self.commands.iter().map(|c| c.id.as_str()).collect(),
@@ -151,6 +186,7 @@ impl Manifest {
             "wizard" => self.wizards.iter().map(|c| c.id.as_str()).collect(),
             "panel" => self.panels.iter().map(|c| c.id.as_str()).collect(),
             "layer" => self.layers.iter().map(|c| c.id.as_str()).collect(),
+            "preview" => self.preview.iter().map(|p| p.id.as_str()).collect(),
             _ => Vec::new(),
         }
     }
@@ -159,7 +195,7 @@ impl Manifest {
 /// The kinds of thing a plugin's code registers: each kind's name, the
 /// function of `mg` that registers one (`mg.command`), and where they are
 /// kept.
-pub(crate) const KINDS: [(&str, &str, &str); 8] = [
+pub(crate) const KINDS: [(&str, &str, &str); 9] = [
     ("command", "command", "mg.commands"),
     ("check", "check", "mg.checks"),
     ("event", "on", "mg.events"),
@@ -168,6 +204,7 @@ pub(crate) const KINDS: [(&str, &str, &str); 8] = [
     ("wizard", "wizard", "mg.wizards"),
     ("panel", "panel", "mg.panels"),
     ("layer", "layer", "mg.layers"),
+    ("preview", "preview", "mg.previews"),
 ];
 
 /// A list in a manifest's value (`"csv, txt"`), each part trimmed.
@@ -199,10 +236,7 @@ fn file_or_folder(s: &Section, key: &str, value: &str) -> Result<bool, String> {
 /// A `[layer]` section read.
 fn layer(s: &Section, layers: &[LayerDecl]) -> Result<LayerDecl, String> {
     let get = keys(s, &["id", "title", "hint", "refresh"])?;
-    let id = id_of(s, get("id"))?;
-    if layers.iter().any(|l| l.id == id) {
-        return Err(format!("line {}: a second layer {id:?}", s.line));
-    }
+    let id = declaration_id(s, get("id"), layers.iter().map(|l| &l.id))?;
     let on_edits = match list_of(get("refresh")).as_slice() {
         [] => false,
         [when] if when == "edits" => true,
@@ -214,18 +248,10 @@ fn layer(s: &Section, layers: &[LayerDecl]) -> Result<LayerDecl, String> {
 
 /// An `[exporter]`, `[importer]`, `[wizard]` or `[panel]` section read.
 fn kind_0_6(s: &Section, m: &mut Manifest) -> Result<(), String> {
-    let seen = |ids: Vec<&str>, id: &str| {
-        if ids.contains(&id) {
-            Err(format!("line {}: a second {} {id:?}", s.line, s.name))
-        } else {
-            Ok(())
-        }
-    };
     match s.name.as_str() {
         "exporter" => {
             let get = keys(s, &["id", "title", "hint", "to", "extension", "for"])?;
-            let id = id_of(s, get("id"))?;
-            seen(m.ids("exporter"), &id)?;
+            let id = declaration_id(s, get("id"), m.exporters.iter().map(|d| &d.id))?;
             let folder = file_or_folder(s, "to", get("to"))?;
             let extension = extension_of(s, get("extension"))?;
             if folder && !extension.is_empty() {
@@ -254,8 +280,7 @@ fn kind_0_6(s: &Section, m: &mut Manifest) -> Result<(), String> {
         }
         "importer" => {
             let get = keys(s, &["id", "title", "hint", "from", "extensions"])?;
-            let id = id_of(s, get("id"))?;
-            seen(m.ids("importer"), &id)?;
+            let id = declaration_id(s, get("id"), m.importers.iter().map(|d| &d.id))?;
             let folder = file_or_folder(s, "from", get("from"))?;
             let extensions = (list_of(get("extensions")).iter())
                 .map(|e| extension_of(s, e))
@@ -277,8 +302,7 @@ fn kind_0_6(s: &Section, m: &mut Manifest) -> Result<(), String> {
         }
         "wizard" => {
             let get = keys(s, &["id", "title", "hint"])?;
-            let id = id_of(s, get("id"))?;
-            seen(m.ids("wizard"), &id)?;
+            let id = declaration_id(s, get("id"), m.wizards.iter().map(|d| &d.id))?;
             m.wizards.push(WizardDecl {
                 id,
                 title: required(s, "title", get("title"))?.to_string(),
@@ -287,8 +311,7 @@ fn kind_0_6(s: &Section, m: &mut Manifest) -> Result<(), String> {
         }
         _ => {
             let get = keys(s, &["id", "title", "hint", "refresh", "place", "for"])?;
-            let id = id_of(s, get("id"))?;
-            seen(m.ids("panel"), &id)?;
+            let id = declaration_id(s, get("id"), m.panels.iter().map(|d| &d.id))?;
             let place = match get("place") {
                 "" | "dock" => PanelPlace::Dock,
                 "properties" => PanelPlace::Properties,
@@ -1162,6 +1185,18 @@ fn required<'a>(s: &Section, key: &str, value: &'a str) -> Result<&'a str, Strin
     Ok(value)
 }
 
+fn declaration_id<'a>(
+    s: &Section,
+    value: &str,
+    mut previous: impl Iterator<Item = &'a String>,
+) -> Result<String, String> {
+    let id = id_of(s, value)?;
+    if previous.any(|seen| *seen == id) {
+        return Err(format!("line {}: a second {} {id:?}", s.line, s.name));
+    }
+    Ok(id)
+}
+
 fn id_of(s: &Section, value: &str) -> Result<String, String> {
     let value = required(s, "id", value)?;
     if !is_id(value) {
@@ -1173,24 +1208,189 @@ fn id_of(s: &Section, value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Whether a file's name is one Windows keeps for a device (`con`,
+/// `nul.txt`, `COM1`), with any extension.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Whether a name's last extension is a Windows command batch's.
+fn is_batch(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
+/// Whether a name is made of the plain characters a program's or its
+/// interpreter's name has: ASCII letters, digits, `.`, `_` and `-`.
+fn is_plain_name(name: &str) -> bool {
+    name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// An external plugin's `program`: why it is not a simple relative path
+/// of the plugin's folder, if it is not. Hidden parts and `tests` (which
+/// are not the plugin's code), traversal, absolute and drive paths,
+/// backslashes, control characters, names Windows treats as others (a
+/// trailing `.`, devices) are all refused; with no interpreter the file is
+/// run itself, so not a batch file either.
+fn check_program(path: &str, interpreted: bool) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("is empty");
+    }
+    if path.len() > 200 {
+        return Err("is over 200 characters");
+    }
+    for part in path.split('/') {
+        if part.is_empty() {
+            return Err("has an empty part (no leading, trailing or doubled '/')");
+        }
+        if !is_plain_name(part) {
+            return Err("has more than ASCII letters, digits, '.', '_' and '-' between '/'");
+        }
+        if part.starts_with('.') {
+            return Err("has a hidden part (one that begins with '.', or is '..')");
+        }
+        if part.starts_with('-') {
+            return Err("has a part that begins with '-'");
+        }
+        if part.ends_with('.') {
+            return Err("has a part that ends with '.'");
+        }
+        if part.eq_ignore_ascii_case("tests") {
+            return Err("has a tests part (the plugin's tests are not its code)");
+        }
+        if is_device_name(part) {
+            return Err("has a part Windows keeps for a device (con, nul, com1…)");
+        }
+    }
+    if !interpreted && path.rsplit('/').next().is_some_and(is_batch) {
+        return Err("is a batch file (.bat, .cmd), which a program run itself can't be");
+    }
+    Ok(())
+}
+
+/// An external plugin's `interpreter`: why it is not a bare executable's
+/// name (`python3`, `python3.14`), if it is not.
+fn check_interpreter(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("is empty (leave it out for a program that is run itself)");
+    }
+    let bare = name.len() <= 64
+        && is_plain_name(name)
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !name.ends_with('.');
+    if !bare {
+        return Err("must be a bare executable's name (python3), with no path or arguments");
+    }
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    if is_batch(name) || is_device_name(name) || matches!(stem.as_str(), "cmd" | "command") {
+        return Err("is a command interpreter or a batch file, which it can't be");
+    }
+    Ok(())
+}
+
+fn once<'a>(s: &'a Section, key: &str) -> Result<Option<&'a str>, String> {
+    let mut given = s.pairs.iter().filter(|(k, _)| k == key);
+    let first = given.next().map(|(_, v)| v.trim());
+    match given.next() {
+        None => Ok(first),
+        Some(_) => Err(format!("line {}: [{}] has {key} twice", s.line, s.name)),
+    }
+}
+
+fn preview(s: &Section) -> Result<PreviewDecl, String> {
+    use ObjectKind::{Creature, Door, Item, Placeable};
+    let get = keys(s, &["id", "kinds"])?;
+    once(s, "id")?;
+    once(s, "kinds")?;
+    let id = id_of(s, get("id"))?;
+    let mut kinds = Vec::new();
+    for name in required(s, "kinds", get("kinds"))?.split(',').map(str::trim) {
+        let Some(kind) = [Creature, Door, Item, Placeable].into_iter().find(|k| k.name() == name)
+        else {
+            return Err(format!(
+                "line {}: [preview] needs creature, door, item or placeable, got {name:?}",
+                s.line
+            ));
+        };
+        if kinds.contains(&kind) {
+            return Err(format!("line {}: [preview] names {name} twice", s.line));
+        }
+        kinds.push(kind);
+    }
+    Ok(PreviewDecl { id, kinds })
+}
+
+/// A `[plugin]`'s `runtime`, `program` and `interpreter` (API 0.17), read:
+/// what runs the plugin, and for an external one its program (the
+/// manifest's `entry`). A key given but empty is a fault, not left out.
+fn runtime_of(s: &Section, api: &str) -> Result<(Runtime, Option<String>), String> {
+    let (runtime, program, interpreter) =
+        (once(s, "runtime")?, once(s, "program")?, once(s, "interpreter")?);
+    let Some(key) = [("runtime", runtime), ("program", program), ("interpreter", interpreter)]
+        .into_iter()
+        .find_map(|(k, v)| v.map(|_| k))
+    else {
+        return Ok((Runtime::Luau, None));
+    };
+    if api_before(api, "0.17") {
+        return Err(format!(
+            "line {}: {key} is plugin API 0.17; the manifest says api = {api:?}",
+            s.line
+        ));
+    }
+    match runtime {
+        Some("luau") if program.is_none() && interpreter.is_none() => Ok((Runtime::Luau, None)),
+        Some("luau") => Err(format!(
+            "line {}: program and interpreter are for runtime = \"external\", not \"luau\"",
+            s.line
+        )),
+        None => Err(format!(
+            "line {}: {key} is for runtime = \"external\" ([plugin] has no runtime)",
+            s.line
+        )),
+        Some("external") => {
+            let line = s.line;
+            if s.get("entry").is_some() {
+                return Err(format!(
+                    "line {line}: an external plugin has a program, not an entry (a script of \
+                     Luau)"
+                ));
+            }
+            let program = program.ok_or_else(|| format!("line {line}: [plugin] needs program"))?;
+            check_program(program, interpreter.is_some()).map_err(|why| {
+                format!(
+                    "line {line}: program {why}, so {program:?} is no simple path of the folder"
+                )
+            })?;
+            if let Some(i) = interpreter {
+                check_interpreter(i)
+                    .map_err(|why| format!("line {line}: interpreter {why}: {i:?}"))?;
+            }
+            let interpreter = interpreter.map(str::to_string);
+            Ok((Runtime::External { interpreter }, Some(program.to_string())))
+        }
+        Some(other) => {
+            Err(format!("line {}: runtime is \"luau\" or \"external\", not {other:?}", s.line))
+        }
+    }
+}
+
 impl Manifest {
     /// Reads a manifest. Everything it needs must be there, and nothing it
     /// does not know: a fault names the line.
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let all = sections(text)?;
-        let mut plugin: Option<Manifest> = None;
-        let (mut commands, mut checks) = (Vec::<CommandDecl>::new(), Vec::<CheckDecl>::new());
-        let mut events = Vec::<EventDecl>::new();
-        let mut settings = Vec::<SettingDecl>::new();
-        // (What API 0.6 added, read into a manifest of its own, and the
-        // first section of it, for the error of an earlier `api`.)
-        let mut of_0_6 = Manifest::default();
-        let mut since_0_6: Option<(usize, String)> = None;
-        let mut layers = Vec::<LayerDecl>::new();
+        // Declarations may precede [plugin]. Keep them when reading its header.
+        let mut plugin = Manifest::default();
+        let mut since_0_6 = None;
         for s in &all {
             match s.name.as_str() {
                 "plugin" => {
-                    if plugin.is_some() {
+                    if !plugin.id.is_empty() {
                         return Err(format!("line {}: a second [plugin] section", s.line));
                     }
                     let get = keys(
@@ -1204,6 +1404,9 @@ impl Manifest {
                             "description",
                             "author",
                             "entry",
+                            "runtime",
+                            "program",
+                            "interpreter",
                         ],
                     )?;
                     let api = required(s, "api", get("api"))?;
@@ -1212,9 +1415,11 @@ impl Manifest {
                             "it was written for plugin API {api}; this Moonglow has {API}"
                         ));
                     }
-                    let entry = match get("entry") {
-                        "" => "main.luau",
-                        e => e,
+                    let (runtime, program) = runtime_of(s, api)?;
+                    let entry = match (program.as_deref(), get("entry")) {
+                        (Some(program), _) => program,
+                        (None, "") => "main.luau",
+                        (None, e) => e,
                     };
                     let plain = !entry.starts_with('/')
                         && !entry.contains('\\')
@@ -1226,7 +1431,7 @@ impl Manifest {
                             s.line
                         ));
                     }
-                    plugin = Some(Manifest {
+                    plugin = Manifest {
                         id: id_of(s, get("id"))?,
                         name: required(s, "name", get("name"))?.to_string(),
                         version: required(s, "version", get("version"))?.to_string(),
@@ -1240,25 +1445,15 @@ impl Manifest {
                             .map(|(_, v)| v.trim().to_string())
                             .collect(),
                         entry: entry.to_string(),
-                        commands: Vec::new(),
-                        checks: Vec::new(),
-                        events: Vec::new(),
-                        settings: Vec::new(),
-                        exporters: Vec::new(),
-                        importers: Vec::new(),
-                        wizards: Vec::new(),
-                        panels: Vec::new(),
-                        layers: Vec::new(),
-                    });
+                        runtime,
+                        ..plugin
+                    };
                 }
                 "command" => {
                     let get = keys(s, &["id", "title", "hint", "key", "for", "menu"])?;
-                    let id = id_of(s, get("id"))?;
-                    if commands.iter().any(|c| c.id == id) {
-                        return Err(format!("line {}: a second command {id:?}", s.line));
-                    }
+                    let id = declaration_id(s, get("id"), plugin.commands.iter().map(|d| &d.id))?;
                     let targets = targets_of(s)?;
-                    commands.push(CommandDecl {
+                    plugin.commands.push(CommandDecl {
                         id,
                         title: required(s, "title", get("title"))?.to_string(),
                         hint: get("hint").to_string(),
@@ -1269,10 +1464,7 @@ impl Manifest {
                 }
                 "check" => {
                     let get = keys(s, &["id", "title", "severity"])?;
-                    let id = id_of(s, get("id"))?;
-                    if checks.iter().any(|c| c.id == id) {
-                        return Err(format!("line {}: a second check {id:?}", s.line));
-                    }
+                    let id = declaration_id(s, get("id"), plugin.checks.iter().map(|d| &d.id))?;
                     let severity = match get("severity") {
                         "" | "warning" => Severity::Warning,
                         "error" => Severity::Error,
@@ -1283,7 +1475,7 @@ impl Manifest {
                             ));
                         }
                     };
-                    checks.push(CheckDecl {
+                    plugin.checks.push(CheckDecl {
                         id,
                         title: required(s, "title", get("title"))?.to_string(),
                         severity,
@@ -1291,10 +1483,7 @@ impl Manifest {
                 }
                 "event" => {
                     let get = keys(s, &["id", "on", "types", "for"])?;
-                    let id = id_of(s, get("id"))?;
-                    if events.iter().any(|e: &EventDecl| e.id == id) {
-                        return Err(format!("line {}: a second event {id:?}", s.line));
-                    }
+                    let id = declaration_id(s, get("id"), plugin.events.iter().map(|d| &d.id))?;
                     let Some(on) = EventKind::named(required(s, "on", get("on"))?) else {
                         let names: Vec<String> =
                             EventKind::ALL.iter().map(|k| format!("{:?}", k.name())).collect();
@@ -1332,30 +1521,55 @@ impl Manifest {
                             t.name()
                         ));
                     }
-                    events.push(EventDecl { id, on, types, targets });
+                    plugin.events.push(EventDecl { id, on, types, targets });
                 }
                 "setting" => {
                     let decl = setting_of(s)?;
-                    if settings.iter().any(|d| d.id == decl.id) {
+                    if plugin.settings.iter().any(|d| d.id == decl.id) {
                         return Err(format!("line {}: a second setting {:?}", s.line, decl.id));
                     }
-                    settings.push(decl);
+                    plugin.settings.push(decl);
                 }
                 "exporter" | "importer" | "wizard" | "panel" => {
-                    since_0_6.get_or_insert((s.line, s.name.clone()));
-                    kind_0_6(s, &mut of_0_6)?;
+                    since_0_6.get_or_insert((s.line, s.name.as_str()));
+                    kind_0_6(s, &mut plugin)?;
                 }
-                "layer" => layers.push(layer(s, &layers)?),
+                "layer" => plugin.layers.push(layer(s, &plugin.layers)?),
+                "preview" => {
+                    if plugin.preview.is_some() {
+                        return Err(format!("line {}: a second [preview] section", s.line));
+                    }
+                    plugin.preview = Some(preview(s)?);
+                }
                 other => {
                     return Err(format!(
                         "line {}: no section [{other}] (there are [plugin], [command], [check], \
-                         [event], [setting], [exporter], [importer], [wizard], [panel] and [layer])",
+                         [event], [setting], [exporter], [importer], [wizard], [panel], [layer] and [preview])",
                         s.line
                     ));
                 }
             }
         }
-        let mut plugin = plugin.ok_or("it has no [plugin] section")?;
+        if plugin.id.is_empty() {
+            return Err("it has no [plugin] section".into());
+        }
+        let Manifest { commands, events, settings, layers, preview, .. } = &plugin;
+        // (A program of its own speaks the commands, checks, events and
+        // settings of a script; what its code would have to draw or write
+        // by its own hand is for Luau alone.)
+        if plugin.is_external() {
+            let first = since_0_6
+                .as_ref()
+                .map(|(line, name)| format!("line {line}: [{name}]"))
+                .or_else(|| layers.first().map(|l| format!("the layer {:?}: [layer]", l.id)))
+                .or_else(|| preview.as_ref().map(|_| "[preview]".to_string()));
+            if let Some(what) = first {
+                return Err(format!(
+                    "{what} is not for a plugin with runtime = \"external\" (a program has \
+                     [command], [check], [event] and [setting])"
+                ));
+            }
+        }
         // (What a later API added, in a manifest that names an earlier
         // one: said plainly, as a Moonglow without it would refuse it.)
         let newer = |t: &Vec<Target>| t.iter().find(|t| t.since_0_5()).copied();
@@ -1430,10 +1644,7 @@ impl Manifest {
                 plugin.api
             ));
         }
-        plugin.exporters = of_0_6.exporters;
-        plugin.importers = of_0_6.importers;
-        plugin.wizards = of_0_6.wizards;
-        if let Some(p) = of_0_6.panels.iter().find(|p| p.place != PanelPlace::Dock)
+        if let Some(p) = plugin.panels.iter().find(|p| p.place != PanelPlace::Dock)
             && api_before(&plugin.api, "0.15")
         {
             return Err(format!(
@@ -1442,7 +1653,6 @@ impl Manifest {
                 p.id, plugin.api
             ));
         }
-        plugin.panels = of_0_6.panels;
         if let Some(l) = layers.first()
             && api_before(&plugin.api, "0.12")
         {
@@ -1451,11 +1661,12 @@ impl Manifest {
                 l.id, plugin.api
             ));
         }
-        plugin.layers = layers;
-        plugin.commands = commands;
-        plugin.checks = checks;
-        plugin.events = events;
-        plugin.settings = settings;
+        if preview.is_some() && api_before(&plugin.api, "0.18") {
+            return Err(format!(
+                "[preview] is plugin API 0.18, the manifest says api = {:?}",
+                plugin.api
+            ));
+        }
         Ok(plugin)
     }
 }
@@ -1495,6 +1706,8 @@ severity = "error"
     #[test]
     fn a_manifest_says_what_a_plugin_adds() {
         let m = Manifest::parse(SAMPLE).unwrap();
+        let (header, rest) = SAMPLE.split_once("[command]").unwrap();
+        assert_eq!(Manifest::parse(&format!("[command]{rest}{header}")).unwrap(), m);
         assert_eq!((m.id.as_str(), m.entry.as_str()), ("example.tag-conventions", "main.luau"));
         assert_eq!(m.authors, ["A. Builder", "B. Builder"]);
         assert_eq!(m.commands.len(), 1);
@@ -1571,8 +1784,8 @@ severity = "error"
         }
         let e = Manifest::parse(&text.replace("api = \"0.7\"", "api = \"0.6\"")).unwrap_err();
         assert!(e.contains("plugin API 0.7") && e.contains("\"fix-tags\""), "{e}");
-        let later = Manifest::parse(&text.replace("api = \"0.7\"", "api = \"0.16\"")).unwrap_err();
-        assert!(later.contains("0.16"), "{later}");
+        let later = Manifest::parse(&text.replace("api = \"0.7\"", "api = \"999.0\"")).unwrap_err();
+        assert!(later.contains("999.0"), "{later}");
     }
 
     /// API 0.5: a command for placed objects alone or blueprints alone,
@@ -1806,6 +2019,199 @@ pick = "folder"
             let text =
                 SAMPLE.replace("api = \"0.1\"", &format!("api = \"0.1\"\nentry = {entry:?}"));
             assert!(Manifest::parse(&text).unwrap_err().contains("entry must be"), "{entry}");
+        }
+    }
+
+    #[test]
+    fn one_preview_per_luau_plugin_since_0_18() {
+        use ObjectKind::{Creature, Door, Item, Placeable};
+        assert_eq!(API, "0.18");
+        let base = with_keys("").replace("0.17", "0.18");
+        let section = "\n[preview]\nid = \"shape\"\nkinds = \"creature, door,item, placeable\"\n";
+        let m = Manifest::parse(&format!("{section}{base}")).unwrap();
+        assert_eq!(m.ids("preview"), ["shape"]);
+        assert_eq!(m.preview.unwrap().kinds, [Creature, Door, Item, Placeable]);
+        assert!(Manifest::parse(SAMPLE).unwrap().preview.is_none());
+        for bad in [
+            format!("{base}{section}{section}"),
+            format!("{base}{section}id = \"other\""),
+            format!("{base}{section}kinds = \"door\""),
+            format!("{base}{section}refresh = \"edits\""),
+            format!("{base}\n[preview]\nid = \"shape\""),
+            format!("{base}\n[preview]\nkinds = \"creature\""),
+            format!("{base}{section}").replace("shape", "Shape"),
+        ] {
+            assert!(Manifest::parse(&bad).is_err(), "{bad}");
+        }
+        for bad in ["", "door, door", "item,", "store", "placed item", "area", "Creature"] {
+            let text = format!("{base}{section}").replace("creature, door,item, placeable", bad);
+            assert!(Manifest::parse(&text).is_err(), "{bad}");
+        }
+        let old = format!("{}{section}", with_keys(""));
+        assert!(Manifest::parse(&old).unwrap_err().contains("0.18"));
+        let program =
+            with_keys("runtime = \"external\"\nprogram = \"tool\"").replace("0.17", "0.18");
+        assert!(Manifest::parse(&format!("{program}{section}")).unwrap_err().contains("external"));
+    }
+
+    /// A plugin of API 0.17 with these keys in its `[plugin]` section.
+    fn with_keys(keys: &str) -> String {
+        SAMPLE.replace("api = \"0.1\"", &format!("api = \"0.17\"\n{keys}"))
+    }
+
+    /// API 0.17: a plugin's code may be a program of its own. Commands,
+    /// checks, events and settings are as a script's; `entry` holds the
+    /// program, and a plugin without `runtime`, or with "luau", is as before.
+    #[test]
+    fn a_plugin_runs_a_program_of_its_own() {
+        assert!(APIS.contains(&"0.17"));
+        assert_eq!(APIS.last(), Some(&API));
+        let luau = Manifest::parse(SAMPLE).unwrap();
+        assert_eq!((luau.runtime.clone(), luau.is_external()), (Runtime::Luau, false));
+        assert_eq!(Runtime::default(), Runtime::Luau);
+        for keys in ["", "runtime = \"luau\"", "runtime = \"luau\"\nentry = \"x/main.luau\""] {
+            let m = Manifest::parse(&with_keys(keys)).unwrap();
+            assert_eq!(m.runtime, Runtime::Luau, "{keys}");
+            assert!(!m.is_external());
+        }
+        let entry = Manifest::parse(&with_keys("entry = \"x/main.luau\"")).unwrap();
+        assert_eq!(entry.entry, "x/main.luau");
+        // (An empty `entry` is a script plugin's as it always was.)
+        assert_eq!(Manifest::parse(&with_keys("entry = \"\"")).unwrap().entry, "main.luau");
+
+        let text = with_keys(
+            "runtime = \"external\"\nprogram = \"bin/tool.py\"\ninterpreter = \"python3\"",
+        ) + "\n[event]\nid = \"on-open\"\non = \"module-opened\"\n\n[setting]\nid = \"prefix\"\n";
+        let m = Manifest::parse(&text).unwrap();
+        let python = Some("python3".to_string());
+        assert_eq!(m.runtime, Runtime::External { interpreter: python });
+        assert!(m.is_external());
+        assert_eq!(m.entry, "bin/tool.py");
+        assert_eq!((m.commands.len(), m.checks.len()), (1, 2));
+        assert_eq!((m.events.len(), m.settings.len()), (1, 1));
+        // A program run itself; each name an interpreter may have.
+        for program in ["tool", "tool.exe", "a/b/tool-1_2", "x.py", "Tool.PY", "tests.py"] {
+            let m = Manifest::parse(&with_keys(&format!(
+                "runtime = \"external\"\nprogram = \"{program}\""
+            )))
+            .unwrap();
+            assert_eq!(m.runtime, Runtime::External { interpreter: None }, "{program}");
+            assert_eq!(m.entry, program);
+        }
+        for name in ["python3", "python3.14", "python3.14.2", "node", "sh", "bash", "ruby-3_3.exe"]
+        {
+            let m = Manifest::parse(&with_keys(&format!(
+                "runtime = \"external\"\nprogram = \"t.py\"\ninterpreter = \"{name}\""
+            )))
+            .unwrap();
+            assert_eq!(m.runtime, Runtime::External { interpreter: Some(name.to_string()) });
+        }
+        // Batch files run with an interpreter that is not one.
+        let bat = "runtime = \"external\"\nprogram = \"t.bat\"\ninterpreter = \"python3\"";
+        assert_eq!(Manifest::parse(&with_keys(bat)).unwrap().entry, "t.bat");
+    }
+
+    #[test]
+    fn a_program_plugin_is_refused_where_it_is_unsound() {
+        let ext = "runtime = \"external\"";
+        let refused = |keys: &str, said: &str| {
+            let e = Manifest::parse(&with_keys(keys)).unwrap_err();
+            assert!(e.contains(said), "{keys:?}: {e}");
+        };
+        // Before the API, however it is written.
+        for keys in [
+            "runtime = \"external\"\nprogram = \"t\"",
+            "runtime = \"luau\"",
+            "runtime = \"\"",
+            "program = \"t.py\"",
+            "interpreter = \"python3\"",
+        ] {
+            let e = Manifest::parse(&with_keys(keys).replace("0.17", "0.16")).unwrap_err();
+            assert!(e.contains("plugin API 0.17") && e.contains("\"0.16\""), "{keys}: {e}");
+        }
+        // The keys that go together, and an empty one is not a missing one.
+        refused(ext, "[plugin] needs program");
+        refused(&format!("{ext}\nprogram = \"\""), "program is empty");
+        refused(&format!("{ext}\nprogram = \"  \""), "program is empty");
+        refused(&format!("{ext}\nprogram = \"t\"\ninterpreter = \"\""), "interpreter is empty");
+        refused(&format!("{ext}\nprogram = \"t\"\nentry = \"main.luau\""), "not an entry");
+        refused(&format!("{ext}\nprogram = \"t\"\nentry = \"\""), "not an entry");
+        refused("runtime = \"\"", "not \"\"");
+        refused("runtime = \"python\"", "not \"python\"");
+        refused("runtime = \"External\"", "not \"External\"");
+        refused("runtime = \"luau\"\nprogram = \"t\"", "for runtime = \"external\"");
+        refused("runtime = \"luau\"\ninterpreter = \"python3\"", "for runtime = \"external\"");
+        refused("runtime = \"luau\"\nprogram = \"\"", "for runtime = \"external\"");
+        refused("program = \"t.py\"", "program is for runtime = \"external\"");
+        refused("interpreter = \"python3\"", "interpreter is for runtime = \"external\"");
+        refused(&format!("{ext}\nruntime = \"luau\"\nprogram = \"t\""), "runtime twice");
+        refused(&format!("{ext}\nprogram = \"a\"\nprogram = \"b\""), "program twice");
+        refused(
+            &format!("{ext}\nprogram = \"a\"\ninterpreter = \"x\"\ninterpreter = \"y\""),
+            "twice",
+        );
+        // Programs.
+        let plain = "/bin/tool ../tool a/../tool ./tool a/./tool a//tool a/ tool/ .tool \
+            a/.hidden/tool . .. tests/tool.py a/Tests/tool.py a/TESTS c:tool c:/tool a:b \
+            //host/share/tool tool. a./b tool.. con a/NUL.txt Aux.py com1 lpt9.exe tool;ls \
+            tool$x tool|x tool* a/b? ~tool TOOL~1 -tool a/-b tool.cmd TOOL.BAT a/b.Cmd";
+        let tricky = [
+            "",
+            "\\tool",
+            "a\\tool",
+            "tool name",
+            "caf\u{e9}",
+            "t\u{202e}xt",
+            "t\u{0}",
+            "t\ttab",
+            "t\n",
+        ];
+        for bad in plain.split(' ').chain(tricky) {
+            assert!(check_program(bad, false).is_err(), "{bad:?}");
+        }
+        assert_eq!(check_program(&"a".repeat(201), true), Err("is over 200 characters"));
+        assert!(check_interpreter(&"p".repeat(65)).is_err());
+        assert_eq!(check_interpreter(&"p".repeat(64)), Ok(()));
+        assert_eq!(check_program("tool.py", true), Ok(()));
+        assert_eq!(check_program("run.bat", true), Ok(()), "an interpreter may read it");
+        for bad in ["a/../tool", "tests/t", "con.txt"] {
+            assert!(check_program(bad, true).is_err(), "{bad}");
+            refused(
+                &format!("{ext}\nprogram = {bad:?}\ninterpreter = \"python3\""),
+                "no simple path",
+            );
+        }
+        refused(&format!("{ext}\nprogram = \"t.cmd\""), "a batch file");
+        refused(&format!("{ext}\nprogram = \"hid/.t\""), "hidden part");
+        // Interpreters: a bare name and nothing more.
+        let plain = "/usr/bin/python3 bin/python3 ./python3 .. -python3 -c --version .python3 \
+            python3. py;ls py|x py&x py$x py`x` c:py run.bat RUN.CMD cmd CMD.exe \
+            command.com con nul.exe com3";
+        let tricky = ["", "python3 -u", "python3 x", "py\\x", "py\u{0}", "py\n", "caf\u{e9}"];
+        for bad in plain.split(' ').chain(tricky) {
+            assert!(check_interpreter(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["python3", "python3.14", "py", "python.exe", "pypy3_11", "Rscript", "dotnet-4"] {
+            assert_eq!(check_interpreter(ok), Ok(()), "{ok}");
+        }
+        refused(&format!("{ext}\nprogram = \"t.py\"\ninterpreter = \"/usr/bin/python3\""), "bare");
+        refused(&format!("{ext}\nprogram = \"t.py\"\ninterpreter = \"python3 -u\""), "bare");
+        refused(&format!("{ext}\nprogram = \"t.py\"\ninterpreter = \"run.bat\""), "can't be");
+        refused(&format!("{ext}\nprogram = \"t.py\"\ninterpreter = \"cmd\""), "can't be");
+        // Only what a script's commands, checks, events and settings are.
+        let sections = [
+            ("[exporter]\nid = \"x\"\ntitle = \"X\"", "[exporter]"),
+            ("[importer]\nid = \"x\"\ntitle = \"X\"", "[importer]"),
+            ("[wizard]\nid = \"x\"\ntitle = \"X\"", "[wizard]"),
+            ("[panel]\nid = \"x\"\ntitle = \"X\"", "[panel]"),
+            ("[layer]\nid = \"x\"\ntitle = \"X\"", "[layer]"),
+        ];
+        let program = with_keys(&format!("{ext}\nprogram = \"t\""));
+        for (section, name) in sections {
+            let e = Manifest::parse(&format!("{program}\n{section}\n")).unwrap_err();
+            assert!(e.contains(name) && e.contains("runtime = \"external\""), "{name}: {e}");
+            // (The same section, in a script plugin of 0.17, is fine.)
+            assert!(Manifest::parse(&format!("{}\n{section}\n", with_keys(""))).is_ok(), "{name}");
         }
     }
 }

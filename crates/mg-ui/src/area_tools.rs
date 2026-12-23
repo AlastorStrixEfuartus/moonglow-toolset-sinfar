@@ -284,6 +284,9 @@ fn adjust_window(app: &mut Moonglow, ui: &mut Ui) {
         ui.ctx().data_mut(|d| d.remove_temp::<AdjustWinState>(state_id));
         return;
     };
+    if a.start && !crate::area_view::start_marker_shown(app, a.area) {
+        a = empty_adjust(a.area);
+    }
     let prev_state: Option<AdjustWinState> = ui.ctx().data(|d| d.get_temp(state_id));
     // (An area another builder holds, in a project that keeps others'
     // areas read-only: its writes are refused, so nothing is applied or
@@ -356,9 +359,8 @@ fn adjust_window(app: &mut Moonglow, ui: &mut Ui) {
                             // (Written alike from now on.)
                             a.uneven = 0;
                         }
-                        crate::widgets::field_label(ui, "Animation speed").on_hover_text(
-                            "How fast the model's animations play: 1 as made, 2 twice as fast",
-                        );
+                        crate::widgets::field_label(ui, "Animation speed")
+                            .on_hover_text("Set animation speed (1 for normal, 2 for double)");
                         let r =
                             crate::widgets::spin_draft(ui, &mut a.speed, 0.0..=100.0, 0.1, |d| {
                                 d.speed(0.01).max_decimals(2)
@@ -369,10 +371,8 @@ fn adjust_window(app: &mut Moonglow, ui: &mut Ui) {
                         // (`mg_area::VisualTransform::matrix`).
                         let turns = [
                             "Turns the model about its upright axis, as Bearing does",
-                            "Tips the model forward or back, about its own X axis \
-                             (east at Bearing 0)",
-                            "Leans the model to one side, about its own Y axis \
-                             (north at Bearing 0)",
+                            "Tilt forward or back around X (east at Bearing 0)",
+                            "Lean sideways around Y (north at Bearing 0)",
                         ];
                         for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                             crate::widgets::field_label(ui, format!("{axis} rotation"))
@@ -1077,8 +1077,10 @@ pub(crate) fn own_preview_body(
             .inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })
             .show(ui, |ui| {
                 ui.weak(POPPED_OUT);
-                let bring =
-                    ui.button("Bring Back").on_hover_text("Close its window and show it here");
+                let bring = ui.button("Bring Back").on_hover_text(
+                    "Move the preview back here and close \
+                                                           its window",
+                );
                 if bring.clicked() {
                     app.actions.push(crate::Action::CloseTab(tab));
                 }

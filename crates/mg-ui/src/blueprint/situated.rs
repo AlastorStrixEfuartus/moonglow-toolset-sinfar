@@ -178,6 +178,8 @@ pub(crate) fn object_factions(names: Vec<String>) -> Vec<Choice> {
 
 /// What a faction field shows for an object of the PC faction, which its
 /// file keeps until the builder picks another.
+pub(crate) const PC_FACTION_HOVER: &str =
+    "Choose another faction because the game assigns creatures in PC (0) to Hostile";
 pub(crate) const PC_FACTION_SHOWN: &str = "PC (not for objects)";
 
 /// A faction field: the module's factions but the PC faction.
@@ -187,10 +189,7 @@ pub(super) fn faction(f: &mut Form<'_>, ui: &mut Ui, what: &str, label: &str) {
     let current = f.int(label);
     let mut list = crate::widgets::row_choice(f.id(label), &choices, current).width(220.0);
     if current == mg_rules::objects::PC_FACTION {
-        list = list.shown(PC_FACTION_SHOWN).hover_text(
-            "Faction 0 is the players' own: the game puts a creature of it in Hostile. Pick \
-             another.",
-        );
+        list = list.shown(PC_FACTION_SHOWN).hover_text(PC_FACTION_HOVER);
     }
     if let Some(v) = list.show(ui) {
         f.set_int(what, label, v, FieldType::Dword);
@@ -645,8 +644,7 @@ struct TransitionPick {
     /// count, whether areas are shown by name (Options) and the game's names
     /// (`Moonglow::game_names`: the names may be the talk table's lines).
     cached_areas_for: Option<(u64, usize, bool, (u64, u64))>,
-    cached_areas: std::sync::Arc<Vec<mg_core::ResRef>>,
-    cached_area_names: std::sync::Arc<std::collections::HashMap<mg_core::ResRef, String>>,
+    cached_areas: std::sync::Arc<Vec<(mg_core::ResRef, String)>>,
 }
 
 /// The side of Setup Area Transition's map, points.
@@ -803,20 +801,14 @@ fn setup_transition(f: &mut Form<'_>, ui: &mut Ui, pick_id: egui::Id) {
     if state.cached_areas_for != listed_for {
         let mut areas: Vec<mg_core::ResRef> = state.destinations.iter().map(|d| d.area).collect();
         areas.dedup();
-        let names: std::collections::HashMap<mg_core::ResRef, String> =
-            areas.iter().map(|a| (*a, crate::tabs::area_label(f.app, *a))).collect();
-        // (By name, as the module tree lists them: a builder's report, they
-        // were by ResRef.)
-        areas.sort_by_cached_key(|a| names.get(a).map(|n| n.to_lowercase()));
-        state.cached_areas = std::sync::Arc::new(areas);
-        state.cached_area_names = std::sync::Arc::new(names);
+        let mut rows: Vec<_> =
+            areas.into_iter().map(|a| (a, crate::tabs::area_label(f.app, a))).collect();
+        // As in the module tree, keep equal names in ResRef order.
+        rows.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        state.cached_areas = std::sync::Arc::new(rows);
         state.cached_areas_for = listed_for;
     }
     let areas = state.cached_areas.clone();
-    let names = state.cached_area_names.clone();
-    let name = move |a: &Option<mg_core::ResRef>| {
-        a.map_or_else(String::new, |a| names.get(&a).cloned().unwrap_or_else(|| a.to_string()))
-    };
     let chosen_kind = state.chosen.map(|p| p.kind);
     // (A connection the target can't take gives way to Current To Target,
     // as Aurora's choosing a waypoint does.)
@@ -906,12 +898,25 @@ fn setup_transition(f: &mut Form<'_>, ui: &mut Ui, pick_id: egui::Id) {
         };
         ui.horizontal(|ui| {
             crate::widgets::field_label(ui, "Target area");
-            let options: Vec<Option<mg_core::ResRef>> = areas.iter().copied().map(Some).collect();
+            let current = areas.iter().position(|(area, _)| Some(*area) == state.area);
+            let name = |i: &Option<usize>| i.map_or("", |i| areas[i].1.as_str());
             let width = 260.0_f32.min(ui.available_width() - ui.spacing().item_spacing.x);
-            crate::widgets::dropdown(pick_id.with("area"))
-                .selected_text(name(&state.area))
-                .width(width)
-                .show(ui, &mut state.area, &options, name);
+            let list = crate::widgets::dropdown(pick_id.with("area"))
+                .selected_text(name(&current))
+                .width(width);
+            // A match indexes the full list, even when two areas have the same name.
+            let picked = if areas.len() > crate::widgets::FILTERED_CHOICES {
+                list.show_filtered_choice(ui, &areas, current, |(_, label)| label,
+                    |ui, (_, label), selected| ui.selectable_label(selected, label.as_str())).1
+            } else {
+                let options: Vec<_> = (0..areas.len()).map(Some).collect();
+                let mut picked = current;
+                list.show(ui, &mut picked, &options, name);
+                picked
+            };
+            if let Some(i) = picked {
+                state.area = Some(areas[i].0);
+            }
             if beside {
                 ui.separator();
                 shown(ui, &mut state.showing);
@@ -933,12 +938,12 @@ fn setup_transition(f: &mut Form<'_>, ui: &mut Ui, pick_id: egui::Id) {
                         egui::RadioButton::new(state.connection == c, c.label()),
                     )
                     .on_hover_text(match c {
-                        Connection::BothWays => "Each leads to the other",
+                        Connection::BothWays => "Link both ways",
                         Connection::CurrentToTarget => {
-                            "This object leads there, the target is unchanged"
+                            "Link this object to the target only"
                         }
                         Connection::TargetToCurrent => {
-                            "The target leads here, this object is unchanged"
+                            "Link the target to this object only"
                         }
                     });
                 if let Some(why) = why {
@@ -1200,7 +1205,7 @@ pub(super) fn transition(f: &mut Form<'_>, ui: &mut Ui) {
         let pick_id = f.id("transition-setup");
         if ui
             .button("Setup Area Transition…")
-            .on_hover_text("Pick the door, trigger or waypoint it leads to, and how")
+            .on_hover_text("Choose the destination door, trigger, or waypoint and the transition")
             .clicked()
         {
             let destinations = destinations(f);
@@ -1379,7 +1384,7 @@ pub(super) fn pick_ordered(
     pick_list(of, name, choices, current, 220.0).ordered().show(ui)
 }
 
-/// [`pick_ordered`], `width` wide, for a body part: the mouse wheel over
+/// [`pick_ordered`] for a body part: the mouse wheel over
 /// it, closed, steps through its choices too (a builder's ask: to see each
 /// on the model without opening the list).
 pub(super) fn pick_part(
@@ -1388,9 +1393,9 @@ pub(super) fn pick_part(
     name: &str,
     choices: &[Choice],
     current: i64,
-    width: f32,
+    mixed: bool,
 ) -> Option<i64> {
-    pick_list(of, name, choices, current, width).ordered().wheel().show(ui)
+    pick_list(of, name, choices, current, 220.0).ordered().wheel().show_group(ui, mixed)
 }
 
 /// A body or armor part's choices: none first (0, no part there: a

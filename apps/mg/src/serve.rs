@@ -1,4 +1,4 @@
-//! `mg serve`: a module in the game's headless server, on a user
+//! `mg serve`: a module in the game's dedicated server, on a user
 //! directory that is not the player's (the player's `development`
 //! folder linked into it), its log followed and its console passed
 //! through. `mg test` runs its tests through the same.
@@ -31,8 +31,8 @@ pub(crate) struct Config {
     pub preload: Option<PathBuf>,
     /// Start again when the module's file (or folder) changes.
     pub restart_on_change: bool,
-    /// Lines typed on standard input go to the server's console
-    /// (`/restart` and `/quit` are Moonglow's).
+    /// Read `/restart` and `/quit` from standard input and, on Linux,
+    /// pass other commands to the server's console.
     pub stdin: bool,
     /// More arguments for the server.
     pub args: Vec<String>,
@@ -76,7 +76,7 @@ pub(crate) struct Passwords {
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub(crate) struct ServerArgs {
     /// The server's user directory (its vault, database, logs and
-    /// settings). Default: one of Moonglow's in the temporary folder,
+    /// settings). By default, a folder under runs in your Moonglow data folder,
     /// the same for each run of this module.
     #[arg(long)]
     pub dir: Option<PathBuf>,
@@ -179,7 +179,15 @@ pub(crate) enum End {
 pub(crate) struct Scratch {
     pub dir: PathBuf,
     /// Locked while held: another run of the module takes another folder.
-    _held: Option<std::fs::File>,
+    held: std::fs::File,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // A child starting on another thread can have a copy of this file
+        // until exec. Closing our copy alone would leave the folder locked.
+        let _ = self.held.unlock();
+    }
 }
 
 /// The scratch folder of a run of `kind` (`serve`, `test`) on a module:
@@ -188,37 +196,81 @@ pub(crate) struct Scratch {
 /// it, let go when the run ends however it ends), another run of the same
 /// module at once takes the next one (`-2`, `-3`…): two servers never
 /// share a user directory.
-pub(crate) fn run_dir(kind: &str, module: &Path) -> Scratch {
-    use std::hash::{Hash, Hasher};
-    let module = std::fs::canonicalize(module).unwrap_or_else(|_| module.to_path_buf());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    module.hash(&mut h);
+pub(crate) fn run_dir(kind: &str, module: &Path) -> Result<Scratch> {
+    let data = mg_module::build::data_dir()
+        .context("no Moonglow data folder for server runs. Set MOONGLOW_DATA_DIR or use --dir")?;
+    let module = std::fs::canonicalize(module)
+        .with_context(|| format!("cannot locate module {}", module.display()))?;
+    run_dir_in(&data, kind, &module)
+}
+
+/// Only the runs tree is ours to make private. Leave the data folder's
+/// permissions alone. On Windows the folders inherit the user's ACL.
+fn private_folder(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).with_context(|| format!("cannot create run folder {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot check run folder {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!("expected a run folder, not a link or file, at {}", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            bail!("run folder {} must be owned by you and private (mode 0700)", dir.display());
+        }
+    }
+    Ok(())
+}
+
+fn run_dir_in(data: &Path, kind: &str, module: &Path) -> Result<Scratch> {
+    // The vault and database must remain reachable after a Rust upgrade.
+    let mut h = mg_core::fnv::Fnv1a::new();
+    h.write(module.as_os_str().as_encoded_bytes());
     let stem = module.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = format!("{stem}-{:08x}", h.finish() as u32);
-    let parent = std::env::temp_dir().join(format!("moonglow-{kind}"));
-    for n in 1..100 {
+    let name = format!("{stem}-{:016x}", h.finish());
+    let runs = data.join("runs");
+    private_folder(&runs)?;
+    let parent = runs.join(kind);
+    private_folder(&parent)?;
+    const LIMIT: usize = 99;
+    for n in 1..=LIMIT {
         let dir = match n {
             1 => parent.join(&name),
             n => parent.join(format!("{name}-{n}")),
         };
-        let lock = std::fs::create_dir_all(&dir).and_then(|()| {
-            // (Written to, not appended to: Windows locks only a file
-            // opened for writing.)
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(dir.join(".mg-lock"))
-        });
-        // (A folder that can't be locked is used unlocked, as before.)
-        let Ok(file) = lock else { return Scratch { dir, _held: None } };
+        private_folder(&dir)?;
+        let lock = dir.join(".mg-lock");
+        match std::fs::symlink_metadata(&lock) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => bail!("expected a regular file at the server lock {}", lock.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot check {}", lock.display())),
+        }
+        // Windows needs write access for the lock. Never truncate a
+        // competing run's lock file or replace it while it is held.
+        let file = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock)
+            .with_context(|| format!("cannot open server lock {}", lock.display()))?;
         match file.try_lock() {
-            Ok(()) => return Scratch { dir, _held: Some(file) },
+            Ok(()) => return Ok(Scratch { dir, held: file }),
             Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(std::fs::TryLockError::Error(_)) => return Scratch { dir, _held: None },
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("cannot lock {}", lock.display()));
+            }
         }
     }
-    Scratch { dir: parent.join(name), _held: None }
+    bail!("all {LIMIT} run folders for {} under {} are busy", module.display(), parent.display())
 }
 
 /// How many servers are running, one inside another (`mg watch --serve
@@ -449,6 +501,32 @@ fn console_events(line: mg_serve::Line, h: &mut Heard) -> Vec<Event> {
     events
 }
 
+/// The Windows server can print a script's marker before we have the
+/// reply identifying the loaded module. Give that reply one short wait
+/// before stopping for the marker. A typed stop doesn't have to wait.
+fn window_event(server: &mut mg_serve::Server, h: &mut Heard, wait: Duration) -> Option<Event> {
+    if h.ready || h.failed || !server.has_window() {
+        return None;
+    }
+    let start = Instant::now();
+    loop {
+        match server.window_startup() {
+            Some(Ok(())) => {
+                h.ready = true;
+                return Some(Event::Ready { seconds: h.started.elapsed().as_secs_f32() });
+            }
+            Some(Err(why)) => {
+                h.failed = true;
+                return Some(Event::Note(why.to_string()));
+            }
+            None if start.elapsed() >= wait || interrupted() || server.exited().is_some() => {
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// The last of the server's lines, after the loop: reported as the loop
 /// does, so a load that came late is still a `Ready`.
 fn drain_console(
@@ -580,7 +658,7 @@ pub(crate) fn serve(
         mg_serve::server_binary(&gi.root).with_context(|| mg_serve::no_server(&gi.root))?;
     // (The server runs in its own folder: a path from here means nothing
     // to it.)
-    let scratch = c.dir.is_none().then(|| run_dir("serve", &c.module));
+    let scratch = c.dir.is_none().then(|| run_dir("serve", &c.module)).transpose()?;
     let dir = match (&c.dir, &scratch) {
         (Some(dir), _) => dir.clone(),
         (None, Some(s)) => s.dir.clone(),
@@ -671,7 +749,9 @@ pub(crate) fn serve(
             clean_env: true,
             args: c.args.iter().map(Into::into).collect(),
             own_group: caught,
-            die_with_parent: false,
+            // This thread owns each server through exit or restart. If mg
+            // dies before it can send exit, Linux must stop the server too.
+            die_with_parent: true,
         })?;
         port = Some(server.port);
         passwords = Passwords {
@@ -680,8 +760,8 @@ pub(crate) fn serve(
             admin_password: Some(server.admin_password.clone()),
         };
         let mut heard = Heard::new(env.nwnx);
-        let mut log = mg_serve::Tail::new(server.log_path());
-        let mut engine = mg_serve::Tail::new(server.engine_log_path());
+        let (mut log, mut engine) = server.tails();
+        let window = server.has_window();
         // (Not the two the engine says at every start.)
         let grave = |l: &String| {
             (l.starts_with("E ") || l.starts_with("W "))
@@ -700,23 +780,44 @@ pub(crate) fn serve(
             dm: server.dm_password.clone(),
             admin: server.admin_password.clone(),
         });
+        if window {
+            each(&Event::Note(
+                "The Windows server has its own window. Use /restart or /quit here.".into(),
+            ));
+        }
         let (mut looked, mut quit) = (Instant::now(), false);
         // The server prints a command's answer when it next reads its
         // console: an empty line a moment after a command brings it out.
         let mut nudge: Option<Instant> = None;
-        let end = loop {
+        let exited = loop {
             let mut events = Vec::new();
             for line in server.lines() {
                 events.extend(console_events(line, &mut heard));
             }
             events.extend(engine.more().into_iter().filter(grave).map(Event::Engine));
+            events.extend(window_event(&mut server, &mut heard, Duration::ZERO));
+            if window && heard.failed {
+                flow = Flow::Stop;
+            }
             events.extend(log.more().into_iter().map(Event::Log));
             if let Some(typed) = typed.as_ref().filter(|_| typing) {
                 loop {
                     match typed.try_recv() {
                         Ok(line) => match line.trim() {
                             "/restart" => flow = Flow::Restart,
-                            "/quit" => flow = Flow::Stop,
+                            "/quit" => {
+                                quit = true;
+                                flow = Flow::Stop;
+                            }
+                            "quit" | "exit" if window => {
+                                quit = true;
+                                flow = Flow::Stop;
+                            }
+                            "" if window => {}
+                            _ if window => events.push(Event::Note(
+                                "The Windows server has no console here. Use /restart or /quit."
+                                    .into(),
+                            )),
                             said => {
                                 quit |= said == "exit" || said == "quit";
                                 let _ = server.say(said);
@@ -765,28 +866,29 @@ pub(crate) fn serve(
                 break None;
             }
             if let Some(status) = server.exited() {
-                // (What it said last.)
-                server.catch_up();
-                drain_console(server.lines().into_iter(), &mut heard, each);
-                for line in engine.more().into_iter().filter(grave) {
-                    each(&Event::Engine(line));
-                }
-                for line in log.more() {
-                    each(&Event::Log(line));
-                }
-                break Some(match (heard.failed, quit) {
-                    (true, _) => End::NotLoaded,
-                    (_, true) => End::Stopped,
-                    _ => End::Exited(status.code()),
-                });
+                break Some(status);
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if let Some(end) = end {
-            return Ok(end);
+        if exited.is_some() {
+            server.catch_up();
+        } else {
+            if !quit
+                && !interrupted()
+                && flow == Flow::Stop
+                && let Some(e) = window_event(&mut server, &mut heard, Duration::from_millis(550))
+            {
+                each(&e);
+            }
+            // (What it said last: `stop` reads all it printed.)
+            server.stop(Duration::from_secs(5));
+            if window && !heard.failed && server.forced_stop() {
+                each(&Event::Note(
+                "The Windows server did not close. Moonglow stopped its process. The last log or database writes may be missing.".into(),
+            ));
+            }
         }
-        // (What it said last: `stop` reads all it printed.)
-        server.stop(Duration::from_secs(5));
+        // Both a natural exit and a stop can leave final console and log messages.
         drain_console(server.lines().into_iter(), &mut heard, each);
         for line in engine.more().into_iter().filter(grave) {
             each(&Event::Engine(line));
@@ -794,7 +896,20 @@ pub(crate) fn serve(
         for line in log.more() {
             each(&Event::Log(line));
         }
+        if let Some(e) = window_event(&mut server, &mut heard, Duration::ZERO) {
+            each(&e);
+        }
+        if let Some(status) = exited {
+            return Ok(match (heard.failed, quit) {
+                (true, _) => End::NotLoaded,
+                (_, true) => End::Stopped,
+                _ => End::Exited(status.code()),
+            });
+        }
         drop(serving);
+        if window && heard.failed {
+            return Ok(End::NotLoaded);
+        }
         if heard.nwnx_failed {
             return Ok(End::Nwnx);
         }
@@ -885,11 +1000,30 @@ mod tests {
     use mg_resman::ResKey;
 
     /// Ctrl+C under nested servers (`mg watch --serve --test` runs the
-    /// tests' server inside the served one) and across a restart: one
-    /// test, since the guard is process-wide.
+    /// tests' server inside the served one) and across a restart.
     #[test]
     fn ctrl_c_is_kept_for_the_outer_server_and_across_a_restart() {
+        // Both the server count and Ctrl+C belong to the process. A
+        // parallel test can start a server, or take our simulated Ctrl+C.
+        const CHILD: &str = "MG_TEST_SERVE_INTERRUPT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "serve::tests::ctrl_c_is_kept_for_the_outer_server_and_across_a_restart";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let serving = || SERVING.load(Ordering::SeqCst) > 0;
+        assert!(!serving());
+        assert!(!interrupted());
         // A nested guard ending keeps the outer one serving.
         let outer = Serving::start();
         {
@@ -937,6 +1071,58 @@ mod tests {
             .ok()
             .zip(std::fs::canonicalize(b).ok())
             .is_some_and(|(a, b)| a == b)
+    }
+
+    /// The log line that ends --until can arrive on the same poll as
+    /// the first query for the running module. Read the reply once at
+    /// shutdown. An error in an unrelated engine log cannot replace it.
+    #[cfg(unix)]
+    #[test]
+    fn the_reply_just_after_a_windows_marker_still_counts() {
+        use std::net::UdpSocket;
+        use std::os::unix::fs::PermissionsExt;
+        for failed in [false, true] {
+            let dir = mg_testkit::scratch_dir(&format!("window-at-marker-{failed}"));
+            let exe = dir.join("nwserver.exe");
+            std::fs::write(&exe, "#!/bin/sh\nexec sleep 60\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::create_dir(dir.join("logs")).unwrap();
+            let mut server = mg_serve::Server::start(&mg_serve::Options {
+                server: exe,
+                user_dir: dir,
+                module: "chess".into(),
+                console: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut heard = Heard::new(false);
+            let socket = UdpSocket::bind(("127.0.0.1", server.port)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            std::fs::write(server.log_path(), "[a] Loading Module: chess\r\n[b] MARK\r\n").unwrap();
+            std::fs::write(server.engine_log_path(), "E LoadModule() Failed: example\r\n").unwrap();
+            assert!(window_event(&mut server, &mut heard, Duration::ZERO).is_none());
+            assert!(server.tails().0.more().iter().any(|l| l.ends_with("MARK")));
+            let (n, from) = socket.recv_from(&mut [0; 32]).unwrap();
+            assert_eq!(n, 6);
+            let name = if failed { "No Module" } else { "chess" };
+            let mut packet = b"BNXR".to_vec();
+            packet.extend_from_slice(&server.port.to_le_bytes());
+            packet.extend_from_slice(&[0; 13]);
+            packet.push(name.len() as u8);
+            packet.extend_from_slice(name.as_bytes());
+            socket.send_to(&packet, from).unwrap();
+            let e = window_event(&mut server, &mut heard, Duration::from_secs(5));
+            if failed {
+                assert!(matches!(e, Some(Event::Note(_))));
+                assert!(server.exited().is_some());
+            } else {
+                assert!(matches!(e, Some(Event::Ready { .. })));
+                assert!(server.exited().is_none());
+            }
+            assert_eq!(heard.failed, failed);
+            assert_eq!(heard.ready, !failed);
+            assert!(window_event(&mut server, &mut heard, Duration::ZERO).is_none());
+        }
     }
 
     /// The server's last lines, read after the loop has ended (at the
@@ -1209,6 +1395,83 @@ mod tests {
 
     const CAME: i64 = 1_700_000_000;
 
+    /// Check the right to make a file link independently of the server.
+    fn can_link_file(dir: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let file = dir.join("probe.txt");
+            let link = dir.join("probe-link.txt");
+            std::fs::write(&file, b"probe").unwrap();
+            let allowed = std::os::windows::fs::symlink_file(&file, &link).is_ok();
+            if allowed {
+                std::fs::remove_file(link).unwrap();
+            }
+            std::fs::remove_file(file).unwrap();
+            allowed
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            cfg!(unix)
+        }
+    }
+
+    /// A machine without permission to make a symbolic link leaves a copy
+    /// in the player's folder. The next run can read that copy as it is.
+    #[test]
+    fn a_second_run_accepts_the_same_hak_and_talk_table_as_files() {
+        let dir = mg_testkit::scratch_dir("mg-serve-same-copies");
+        let user = dir.join("user");
+        let gi = GameInstall::new(dir.join("game"), Some(user.clone()), "en");
+        let folder = served_from_nwsync(&dir, &user, b"2DA V2.0\n\n A\n0 one\n", CAME, "");
+        // Serving an archive needs neither the installed game nor a compiler.
+        let archive = dir.join("server.mod");
+        mg_module::Module::open(&folder)
+            .unwrap()
+            .save_as(&ModuleLocation::Archive(archive.clone()))
+            .unwrap();
+        // As in mg watch, get the archive's settings from its project.
+        // Its private user.toml points at the scratch cache with the origins.
+        let serve = || prepare(&gi, &archive, &user, Some(&folder), false, false);
+        serve().unwrap();
+        let files = ["hak/synced_hak.hak", "tlk/mytlk.tlk", "tlk/mytlkf.tlk"].map(|n| user.join(n));
+        let links = can_link_file(&dir);
+        let cache = dir.join("cache/haks").canonicalize().unwrap();
+        if links {
+            for file in &files {
+                assert!(file.canonicalize().unwrap().starts_with(&cache));
+            }
+            let first = std::fs::read(&files[0]).unwrap();
+            served_from_nwsync(&dir, &user, b"2DA V2.0\n\n A\n0 linked\n", CAME + 5, "");
+            let (_, notes) = serve().unwrap();
+            assert!(!notes.iter().any(|s| s.contains("newer")), "{notes:?}");
+            assert_ne!(std::fs::read(&files[0]).unwrap(), first);
+        }
+        let copies = files.each_ref().map(|p| {
+            assert_eq!(p.is_symlink(), links);
+            let bytes = std::fs::read(p).unwrap();
+            std::fs::remove_file(p).unwrap();
+            std::fs::write(p, &bytes).unwrap();
+            // An older file has to match the manifest, even on a system
+            // where a copy gets the current time.
+            set_time(p, CAME - 60);
+            (bytes, std::fs::metadata(p).unwrap().modified().unwrap())
+        });
+        let (_, notes) = serve().unwrap();
+        assert!(!notes.iter().any(|s| s.contains("newer")), "{notes:?}");
+        for (p, (bytes, time)) in files.iter().zip(copies) {
+            let file = std::fs::symlink_metadata(p).unwrap();
+            assert!(file.is_file());
+            assert_eq!(file.modified().unwrap(), time);
+            assert_eq!(std::fs::read(p).unwrap(), bytes);
+        }
+        let original = std::fs::read(&files[0]).unwrap();
+        served_from_nwsync(&dir, &user, b"2DA V2.0\n\n A\n0 two\n", CAME + 10, "");
+        let err = serve().unwrap_err();
+        assert!(format!("{err:#}").contains("a file of your own NWN folder"), "{err:#}");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), original);
+    }
+
     /// The rule: a hak and a talk table on disk newer than the manifest
     /// are placed from disk, and said; older, the manifest's are (the
     /// feminine table with the table, from where it comes). `--no-nwsync`
@@ -1282,8 +1545,9 @@ mod tests {
     /// `--real-user-dir`: the server's folder is the player's own. A hak
     /// or talk table of theirs there that the manifest's would replace is
     /// refused, the file left as it was; one newer than the manifest is
-    /// theirs to use. What Moonglow put there (links) is replaced, a
-    /// second run with another manifest too.
+    /// theirs to use. A second run with another manifest can replace
+    /// symbolic links to the cache. A copy gets the same protection as
+    /// the player's other files.
     #[test]
     fn the_players_own_files_are_never_replaced() {
         let Some(root) = mg_testkit::nwn_root() else { return };
@@ -1295,17 +1559,27 @@ mod tests {
         let gi = GameInstall::new(&root, Some(user.clone()), "en");
         assert!(mg_module::server_dir::is_players(&gi, &user));
         let folder = served_from_nwsync(&dir, &user, b"2DA V2.0\n\n A\n0 one\n", CAME, "");
-        // Nothing of theirs there: links to the cache, and again for
-        // another manifest.
+        // Nothing of theirs there. Link to the cache where possible.
         prepare(&gi, &folder, &user, None, false, false).unwrap();
         let link = user.join("hak/synced_hak.hak");
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let links = can_link_file(&dir);
+        assert_eq!(link.is_symlink(), links);
         let first = std::fs::read(&link).unwrap();
         served_from_nwsync(&dir, &user, b"2DA V2.0\n\n A\n0 two\n", CAME + 10, "");
+        if !links {
+            set_time(&link, CAME - 60);
+            let e = prepare(&gi, &folder, &user, None, false, false).unwrap_err();
+            assert!(format!("{e:#}").contains("a file of your own NWN folder"), "{e:#}");
+            assert_eq!(std::fs::read(&link).unwrap(), first);
+            std::fs::remove_file(&link).unwrap();
+            for name in ["mytlk.tlk", "mytlkf.tlk"] {
+                set_time(&user.join("tlk").join(name), CAME - 60);
+            }
+        }
         let (_, notes) = prepare(&gi, &folder, &user, None, false, false).unwrap();
         // (Its own link there is not taken for a file of the player's.)
         assert!(!notes.iter().any(|n| n.contains("newer")), "{notes:?}");
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(link.is_symlink(), links);
         assert_ne!(std::fs::read(&link).unwrap(), first);
         // A talk table of their own, older than the manifest: refused.
         let theirs = user.join("tlk/mytlk.tlk");
@@ -1606,26 +1880,87 @@ mod tests {
     }
 
     #[test]
-    fn a_scratch_directory_is_the_module_s_own() {
-        let module = |p: &str| Path::new(p).join(format!("a{}.mod", std::process::id()));
-        let (a, b) = (run_dir("serve", &module("/x")), run_dir("serve", &module("/y")));
-        assert_ne!(a.dir, b.dir);
-        assert!(a.dir.starts_with(std::env::temp_dir().join("moonglow-serve")));
-        assert!(
-            run_dir("test", &module("/x"))
-                .dir
-                .starts_with(std::env::temp_dir().join("moonglow-test"))
-        );
-        // Held: another run of the module at once takes another, and the
-        // next run after it the first again.
-        let again = run_dir("serve", &module("/x"));
+    fn run_folders_are_private_to_the_user_kind_and_module() {
+        let data = mg_testkit::scratch_dir("mg-run-private");
+        let module = data.join("x/a.mod");
+        let a = run_dir_in(&data, "serve", &module).unwrap();
+        assert_eq!(a.dir.parent().unwrap(), data.join("runs/serve"));
+        assert_ne!(a.dir, run_dir_in(&data, "serve", &data.join("y/a.mod")).unwrap().dir);
+        let test = run_dir_in(&data, "test", &module).unwrap();
+        assert_eq!(test.dir.parent().unwrap(), data.join("runs/test"));
+        let other = run_dir_in(&data.join("other"), "serve", &module).unwrap();
+        assert_eq!(other.dir.parent().unwrap(), data.join("other/runs/serve"));
+        assert_eq!(other.dir.file_name(), a.dir.file_name());
+        #[cfg(unix)]
+        for dir in [data.join("runs"), data.join("runs/serve"), a.dir.clone()] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_runs_hold_separate_folders_and_reuse_the_first_free_one() {
+        let data = mg_testkit::scratch_dir("mg-run-concurrent");
+        let take = || run_dir_in(&data, "serve", Path::new("a.mod")).unwrap();
+        let first = take();
+        let dir = first.dir.clone();
+        assert_eq!(dir.file_name().unwrap(), "a-450773b5372b861a");
+        std::fs::write(dir.join("kept.log"), "first").unwrap();
+        let second = std::thread::scope(|s| s.spawn(take).join().unwrap());
         assert_eq!(
-            again.dir.file_name().unwrap().to_string_lossy(),
-            format!("{}-2", a.dir.file_name().unwrap().to_string_lossy())
+            second.dir,
+            dir.with_file_name(format!("{}-2", dir.file_name().unwrap().to_string_lossy()))
         );
-        let first = a.dir.clone();
-        drop((a, again));
-        assert_eq!(run_dir("serve", &module("/x")).dir, first);
+        // A program starting on another thread can still have the open
+        // file between fork and exec. Keep that copy alive through reuse.
+        #[cfg(unix)]
+        let inherited = first.held.try_clone().unwrap();
+        drop(first);
+        let reused = take();
+        assert_eq!(reused.dir, dir);
+        #[cfg(unix)]
+        drop(inherited);
+        assert_eq!(std::fs::read_to_string(reused.dir.join("kept.log")).unwrap(), "first");
+        let third = take();
+        assert_ne!(third.dir, reused.dir);
+        assert_ne!(third.dir, second.dir);
+    }
+
+    #[test]
+    fn run_folders_never_fall_back_to_an_unlocked_directory() {
+        let data = mg_testkit::scratch_dir("mg-run-lock");
+        let take = || run_dir_in(&data, "test", Path::new("a.mod"));
+        let held: Vec<_> = (0..99).map(|_| take().unwrap()).collect();
+        assert!(take().unwrap_err().to_string().contains("99 run folders"));
+        let lock = held[0].dir.join(".mg-lock");
+        drop(held);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(take().unwrap_err().to_string().contains(".mg-lock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_shared_base_is_refused_without_changing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = mg_testkit::scratch_dir("mg-run-shared");
+        let runs = data.join("runs");
+        std::fs::create_dir(&runs).unwrap();
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = run_dir_in(&data, "serve", Path::new("a.mod")).unwrap_err();
+        assert!(error.to_string().contains("private"));
+        assert!(!runs.join("serve").exists());
+        assert_eq!(std::fs::metadata(runs).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn a_link_cannot_redirect_the_runs_tree() {
+        let data = mg_testkit::scratch_dir("mg-run-link");
+        let outside = data.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        mg_module::links::link_dir(&outside, &data.join("runs")).unwrap();
+        assert!(run_dir_in(&data, "serve", Path::new("a.mod")).is_err());
+        assert!(!outside.join("serve").exists());
     }
 
     #[test]

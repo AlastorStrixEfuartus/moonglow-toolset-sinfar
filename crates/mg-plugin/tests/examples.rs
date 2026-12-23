@@ -57,10 +57,14 @@ fn input(module: &Module) -> Input {
 
 #[test]
 fn every_example_registers_what_it_declares() {
+    let guide = std::fs::read_to_string(docs().join("plugins/README.md")).unwrap();
+    assert!(guide.contains(&format!("API {}", mg_plugin::API)));
     let found = discover(&docs().join("plugins/examples"));
     let mut ids = Vec::new();
     for plugin in found {
         let plugin = plugin.unwrap();
+        let name = plugin.dir.file_name().unwrap().to_str().unwrap();
+        assert!(guide.contains(&format!("](examples/{name})")), "missing example link for {name}");
         let host = Rc::new(TestHost::default());
         assert_eq!(inspect(&plugin, host).unwrap(), Vec::<String>::new(), "{}", plugin.manifest.id);
         assert!(!plugin.manifest.description.is_empty(), "{}", plugin.manifest.id);
@@ -77,7 +81,9 @@ fn every_example_registers_what_it_declares() {
             "example.lock-notes",
             "example.module-overview",
             "example.pick-tint",
+            "example.program-tags",
             "example.set-local",
+            "example.shape-preview",
             "example.store-markup",
             "example.store-wizard",
             "example.tag-conventions",
@@ -800,7 +806,8 @@ fn the_nwsync_example_runs() {
 /// The reference lists every name of the API, as the code builds it.
 #[test]
 fn the_reference_names_the_whole_api() {
-    let names = api_names();
+    let mut names = api_names();
+    names.extend(mg_plugin::external::EVENT_NAMES.map(String::from));
     assert!(names.len() > 40, "{names:?}");
     let reference = std::fs::read_to_string(docs().join("manual/17-plugin-api.md")).unwrap();
     let missing: Vec<&String> =
@@ -1026,6 +1033,48 @@ fn type_block<'a>(types: &'a str, name: &str) -> &'a str {
     &types[start..end]
 }
 
+/// Try the alias from the manual with Luau's type checker. The bad call
+/// matters too: if the module were just `any`, both calls would pass.
+#[test]
+#[ignore = "needs luau-analyze on PATH"]
+fn the_editor_checks_calls_through_the_moonglow_alias() {
+    let dir = mg_testkit::scratch_dir("plugin-type-check");
+    std::fs::create_dir(dir.join("types")).unwrap();
+    std::fs::copy(docs().join("plugins/types/moonglow.luau"), dir.join("types/moonglow.luau"))
+        .unwrap();
+    let manual = std::fs::read_to_string(docs().join("manual/16-writing-plugins.md")).unwrap();
+    let alias = manual.lines().find(|line| line.starts_with(r#"{ "aliases":"#)).unwrap();
+    std::fs::write(dir.join(".luaurc"), alias).unwrap();
+    let script = r#"--!strict
+local mg = require("@moonglow")
+mg.command("count", function(ctx: mg.Context)
+    local n: mg.Value = mg.int(7)
+    ctx.log:info(tostring(n.value))
+    local d = mg.twoda.describe("")
+    local t = mg.twoda.new({"Name"})
+    d:faults(t)
+    d:faults(t, nil, true)
+end)
+"#;
+    let check = |source: &str| {
+        std::fs::write(dir.join("main.luau"), source).unwrap();
+        let out = std::process::Command::new("luau-analyze")
+            .current_dir(&dir)
+            .args(["types/moonglow.luau", "main.luau"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let (ok, message) = check(script);
+    assert!(ok, "{message}");
+    let (ok, message) = check(&script.replace(":info", ":ifno"));
+    assert!(!ok && message.contains("ifno"), "{message}");
+    let (ok, message) = check(&script.replace("nil, true", "nil, 1"));
+    assert!(!ok && message.contains("boolean"), "{message}");
+}
+
 /// The editor's type file is Luau that loads, and has every name too.
 #[test]
 fn the_type_file_has_the_whole_api() {
@@ -1182,4 +1231,55 @@ fn the_claims_example_runs() {
         said,
         ["kz_square is in world 1, held by ab", "kz_inn is in world 2, held by nobody"]
     );
+}
+
+#[test]
+fn shape_preview_uses_the_creatures_own_row_and_withdraws_without_it() {
+    use mg_image::mtr::{MaterialValue, Param};
+    use mg_plugin::{PreviewInput, run_preview};
+    use std::sync::Arc;
+
+    let plugin = example("shape-preview");
+    let host = Rc::new(TestHost::default());
+    let mut target = PreviewInput {
+        resource: key("guard.utc"),
+        kind: mg_rules::ObjectKind::Creature,
+        area: None,
+        selected: false,
+        codepage: mg_core::Codepage::WINDOWS_1252,
+        settings: Default::default(),
+        fields: Arc::new(Struct::default()),
+        table: Rc::new(|name| {
+            assert_eq!(name.as_str(), Some("shapeprofiles"));
+            Ok(Some(Arc::from(b"2DA V2.0\n\nWidth Height\n0 1 1\n1 1.1 0.9\n".as_slice())))
+        }),
+    };
+    assert!(run_preview(&plugin, target.clone(), host.clone()).unwrap().is_empty());
+    for row in [1, 2] {
+        let mut var = Struct::default();
+        var.set("Name", Value::String(b"shape_row".to_vec()));
+        var.set("Type", Value::Dword(1));
+        var.set("Value", Value::Int(row));
+        Arc::make_mut(&mut target.fields).set("VarTable", Value::List(vec![var]));
+        let out = run_preview(&plugin, target.clone(), host.clone()).unwrap();
+        if row == 1 {
+            assert_eq!(
+                out,
+                [
+                    MaterialValue {
+                        material: Some("body_mtr".into()),
+                        name: "shapea".into(),
+                        value: Param::Float(vec![1.1, 1., 0.9, 0.])
+                    },
+                    MaterialValue {
+                        material: None,
+                        name: "shapeindex".into(),
+                        value: Param::Int(1)
+                    },
+                ]
+            );
+        } else {
+            assert!(out.is_empty());
+        }
+    }
 }

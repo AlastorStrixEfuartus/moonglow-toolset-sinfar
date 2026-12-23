@@ -471,6 +471,8 @@ pub struct ModelView {
     /// it was read at: an edit in its editor rebuilds the view.
     preview: Option<Preview>,
     revision: Option<u64>,
+    /// The material providers' answer used for this picture, zero for none.
+    material_stamp: u64,
     /// Whose body armor was shown on when it was read (Options ›
     /// General): another choice reads it again.
     wearer: Wearer,
@@ -903,7 +905,7 @@ fn export_gathered(
         what: Exported::Resource(f.key),
     }));
     let existing: Vec<String> =
-        out.iter().map(|f| f.name.clone()).filter(|n| dir.join(n).exists()).collect();
+        out.iter().filter(|f| dir.join(&f.name).exists()).map(|f| f.name.clone()).collect();
     let export = ModelExport {
         what,
         dir,
@@ -913,7 +915,7 @@ fn export_gathered(
         missing,
     };
     if export.existing.is_empty() {
-        write_export(app, &export, true);
+        write_export(app, export, false);
     } else {
         app.model_export = Some(export);
     }
@@ -921,24 +923,28 @@ fn export_gathered(
 
 /// Writes an export's files: all of them, or (`replace` off) those the
 /// folder did not have.
-fn write_export(app: &mut Moonglow, export: &ModelExport, replace: bool) {
+fn write_export(app: &mut Moonglow, export: ModelExport, replace: bool) {
+    let listed: std::collections::HashSet<_> = export.existing.iter().collect();
     let dir = &export.dir;
     let mut written = Vec::new();
-    for f in &export.files {
-        if !replace && export.existing.contains(&f.name) {
+    for f in export.files {
+        let existing = listed.contains(&f.name);
+        if !replace && existing {
             continue;
         }
-        let (path, data) = match &f.what {
-            Exported::Resource(key) => (key.path_in(dir), resource_data(app, key)),
-            Exported::Text(text) => (Ok(dir.join(&f.name)), Some(text.clone().into_bytes())),
+        let (path, data) = match f.what {
+            Exported::Resource(key) => (key.path_in(dir), resource_data(app, &key)),
+            Exported::Text(text) => (Ok(dir.join(&f.name)), Some(text.into_bytes())),
         };
         let Some(data) = data else { continue };
-        // (Whole or not at all, as every file Moonglow keeps: a model cut
-        // short by a full disk stood where a whole one had.)
-        let whole = |path: std::path::PathBuf| mg_module::write_replacing_one_of_many(&path, &data);
-        if let Err(e) = path.and_then(whole) {
-            return app.log.error(format!("Could not write to {}: {e}", dir.display()));
+        if let Err(e) = path.and_then(|p| mg_module::write_export_file(&p, &data, existing)) {
+            app.log.error(format!("{}: {e}", dir.join(&f.name).display()));
+            if !existing && e.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return;
         }
+
         written.push(format!("{} ({})", f.name, f.origin));
     }
     let mut notes = String::new();
@@ -1026,25 +1032,19 @@ impl CompiledModels {
 
 /// Asks what to do with the files an Export Files would write over.
 pub(crate) fn export_window(app: &mut Moonglow, ctx: &egui::Context) {
-    let Some(export) = app.model_export.clone() else { return };
-    let (n, all) = (export.existing.len(), export.files.len());
-    let said = format!("{} already has {n} of the {all} files:", export.dir.display());
-    let files: Vec<_> = export.existing.iter().map(|k| (k.to_string(), None)).collect();
-    let tips = [
-        "Write all the files: these take the place of the folder's",
-        "Write the other files and leave the folder's as they are",
-    ];
-    use crate::widgets::Already;
-    let there = &mut app.settings.files_there;
-    let Some(answer) = crate::widgets::files_already(ctx, there, "Folder", &said, &files, tips)
-    else {
+    let Some(export) = &app.model_export else { return };
+    let Some(answer) = crate::widgets::folder_conflicts(
+        ctx,
+        &mut app.settings.files_there,
+        &export.dir,
+        export.files.len(),
+        &export.existing,
+    ) else {
         return;
     };
-    app.model_export = None;
-    match answer {
-        Already::Replace => write_export(app, &export, true),
-        Already::Skip => write_export(app, &export, false),
-        Already::Cancel => {}
+    let Some(export) = app.model_export.take() else { return };
+    if answer != crate::widgets::Already::Cancel {
+        write_export(app, export, answer == crate::widgets::Already::Replace);
     }
 }
 
@@ -1082,7 +1082,7 @@ impl ModelView {
     /// Builds it again if the blueprint now looks different (its editor
     /// changed it), keeping the camera, and the animation where the new
     /// model has it.
-    fn refresh(&mut self, app: &mut Moonglow, source: &Source) {
+    fn refresh(&mut self, app: &mut Moonglow, source: &Source, material_stamp: u64) {
         let revision = app.ws.as_ref().map(Workspace::revision);
         let model = source.is_model();
         let wearer = app.wearer();
@@ -1095,9 +1095,10 @@ impl ModelView {
             true => same_read(&read, &self.read),
             false => revision == self.revision && wearer == self.wearer && !load_changed,
         };
-        if unchanged {
+        if unchanged && material_stamp == self.material_stamp {
             return;
         }
+        self.material_stamp = material_stamp;
         (self.revision, self.wearer, self.read) = (revision, wearer, read);
         // The editors' working copies, which the preview reads.
         if let Some(ws) = app.ws.as_mut() {
@@ -1105,7 +1106,7 @@ impl ModelView {
         }
         // Nothing to show now (an appearance with no model): why, in place
         // of the picture, rather than what it showed before.
-        let preview = match preview_of(app, source) {
+        let mut preview = match preview_of(app, source) {
             Ok(p) => p,
             Err(e) => {
                 self.model = Err(e);
@@ -1120,6 +1121,9 @@ impl ModelView {
                 return;
             }
         };
+        if material_stamp != 0 {
+            app.previews.append_model(source, &mut preview);
+        }
         let own_models = if model { Vec::new() } else { preview_models_own(app, &preview) };
         let same_models = same_composed_own(&own_models, &self.composed_own);
         let same_preview = self.preview.as_ref() == Some(&preview);
@@ -1222,6 +1226,7 @@ impl ModelView {
             composed,
             preview: preview.ok(),
             revision: app.ws.as_ref().map(Workspace::revision),
+            material_stamp: 0,
             wearer: app.wearer(),
             read: model_read(app, source),
             composed_own,
@@ -1606,7 +1611,11 @@ impl ModelView {
 pub(crate) fn info(app: &Moonglow, source: &Source) -> Option<String> {
     let view = app.model_views.get(source)?;
     let model = view.model.as_ref().ok()?;
-    Some(info_line(model, view.composed.as_ref()))
+    let mut line = info_line(model, view.composed.as_ref());
+    if view.material_stamp != 0 {
+        app.previews.model_note(source, &mut line);
+    }
+    Some(line)
 }
 
 fn info_line(model: &GpuModel, composed: Option<&Composed>) -> String {
@@ -1666,7 +1675,8 @@ fn show(app: &mut Moonglow, ui: &mut egui::Ui, source: Source, shown: Shown) -> 
         return false;
     }
     view.shown_in = Some(pass);
-    view.refresh(app, &source);
+    let stamp = crate::preview_values::model(app, &source, ui.ctx());
+    view.refresh(app, &source, stamp);
     let model = match &view.model {
         Ok(m) => m.clone(),
         Err(e) => {
@@ -1700,8 +1710,11 @@ fn show(app: &mut Moonglow, ui: &mut egui::Ui, source: Source, shown: Shown) -> 
         }
     };
     if shown.info {
-        let line = egui::RichText::new(info_line(&model, view.composed.as_ref())).weak();
-        ui.add(egui::Label::new(line).truncate());
+        let mut line = info_line(&model, view.composed.as_ref());
+        if stamp != 0 {
+            app.previews.model_note(&source, &mut line);
+        }
+        ui.add(egui::Label::new(egui::RichText::new(line).weak()).truncate());
     }
     // One header row over the view (the Creature board's): the animation
     // and how it plays at the left, how the view looks at the right; what
@@ -1823,12 +1836,12 @@ fn show(app: &mut Moonglow, ui: &mut egui::Ui, source: Source, shown: Shown) -> 
         let look = Item::joined("Look", parts);
         h = h.right(if into_more.1 { look.in_more() } else { look });
         if !copy {
-            let tip = "Write the models, textures and materials it is drawn with into a folder";
+            let tip = "Export this view's models, textures, and materials to a folder";
             let export = Item::icon(icon::EXPORT, "Export Files…").tip(tip);
             h = h.right(if into_more.0 { export.in_more() } else { export });
         }
         if pop {
-            let tip = "Show it in a tab or window of its own";
+            let tip = "Open in a separate tab or window";
             h = h.right(Item::icon(icon::POP_OUT, "Pop Out").tip(tip).in_more());
         }
         let out = h.show(ui);
@@ -2216,6 +2229,7 @@ fn steer(ui: &egui::Ui, view: &mut ModelView, response: &egui::Response) {
 /// are let go when there are many.
 #[derive(Default)]
 pub struct Thumbnails {
+    retired: crate::jobs::Retired,
     /// The pictures made; those asked for this frame and not made (or made
     /// before the module last changed), in the order asked; the frames,
     /// counted (the kit's [`Pictures`](mg_uikit::pictures::Pictures)).
@@ -2292,6 +2306,49 @@ struct Made {
     no_model: bool,
 }
 
+/// The body and palette shared by a creature's part pictures. No
+/// equipment, other parts or transformations can cover the part on show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Body {
+    appearance: u16,
+    gender: u8,
+    phenotype: u32,
+    colors: [u8; 4],
+}
+
+impl Body {
+    pub(crate) fn of(utc: &Struct) -> Self {
+        let number = |field| utc.integer(field).unwrap_or(0).max(0);
+        Self {
+            appearance: mg_rules::items::part_number(utc, "Appearance_Type")
+                .unwrap_or(0)
+                .try_into()
+                .unwrap_or(u16::MAX),
+            gender: number("Gender").try_into().unwrap_or(u8::MAX),
+            phenotype: number("Phenotype").try_into().unwrap_or(u32::MAX),
+            colors: ["Color_Skin", "Color_Hair", "Color_Tattoo1", "Color_Tattoo2"]
+                .map(|field| number(field).min(255) as u8),
+        }
+    }
+
+    fn with_part(self, field: &str, number: u16) -> Option<mg_preview::DressedLook> {
+        let mut look = mg_preview::DressedLook {
+            appearance: self.appearance,
+            gender: self.gender,
+            phenotype: self.phenotype,
+            colors: self.colors,
+            ..Default::default()
+        };
+        if field == "Appearance_Head" {
+            look.head = number;
+        } else {
+            let i = mg_rules::models::BODY_PARTS.iter().position(|&(_, f, _)| f == field)?;
+            look.body_parts[i] = number;
+        }
+        Some(look)
+    }
+}
+
 /// What a thumbnail is of: a blueprint or a model, or a creature's look
 /// (an appearance with a plain body, for choosing among appearances).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2311,6 +2368,8 @@ pub(crate) enum Pictured {
     /// wears), by those fields ([`Thumbnails::creature`]), in another
     /// appearance (an appearance.2da row), for choosing among them.
     Creature(u64, u16),
+    /// One bare part, by its GFF field and full EE model number.
+    BodyPart(Body, &'static str, u16),
     /// A placeable's model (a placeables.2da row's `ModelName`, of the
     /// Appearance Gallery or a hovered row): pictured from its front, −Y
     /// ([`front_yaw`]), which a model alone is not.
@@ -2650,7 +2709,7 @@ pub(crate) fn make_thumbnails(app: &mut Moonglow, ctx: &egui::Context) {
     let gone: Vec<Ready> =
         app.thumbnails.ready.extract_if(|k, _| !asked.contains(k)).map(|(_, r)| r).collect();
     if !gone.is_empty() {
-        crate::jobs::let_go(gone);
+        app.thumbnails.retired.let_go(gone);
     }
     if let Some(reader) = &app.thumbnails.reader {
         for kept in reader.keep(&asked) {
@@ -2682,7 +2741,7 @@ pub(crate) fn make_thumbnails(app: &mut Moonglow, ctx: &egui::Context) {
     }
     let drawn = std::mem::take(&mut app.thumbnails.drawn_models);
     if !drawn.is_empty() {
-        crate::jobs::let_go(drawn);
+        app.thumbnails.retired.let_go(drawn);
     }
     app.thumbnails.pictures.set_wanted(waiting);
     // Those not shown any more go, the longest unseen first, when there
@@ -3081,6 +3140,14 @@ fn pictured_look(app: &Moonglow, (key, wearer): Kept) -> Option<(Source, Preview
             // (Named as an item's, which tells a shield's from the others'.)
             let source = Source::Resource(ResKey::parse("item", ResType::UTI)?);
             Some((source, mg_preview::replaced(game, preview, item)))
+        }
+        Pictured::BodyPart(body, field, number) => {
+            let look = body.with_part(field, number)?;
+            let preview = mg_preview::dressed_look(app.game.as_deref()?, &look).ok()?;
+            if preview.parts.is_empty() {
+                return None;
+            }
+            Some((Source::Resource(ResKey::parse("appearance", ResType::TWODA)?), preview))
         }
         Pictured::Creature(id, row) => {
             let mut utc = app.thumbnails.creatures.get(&id)?.clone();
@@ -3698,6 +3765,44 @@ mod tests {
         queue.jobs.extend((1000..1010).map(job));
         let served: Vec<Kept> = queue.jobs.iter().map(|j| j.kept).collect();
         assert_eq!(served, next, "those asked for, in their order");
+    }
+
+    #[test]
+    fn creature_part_pictures_keep_wide_numbers_and_independent_sides() {
+        let body = Body { appearance: 6, gender: 1, phenotype: 301, colors: [2, 4, 6, 8] };
+        for (i, (_, field, _)) in mg_rules::models::BODY_PARTS.iter().enumerate() {
+            let look = body.with_part(field, 520).unwrap();
+            assert_eq!(look.phenotype, 301);
+            assert_eq!(look.colors, [2, 4, 6, 8]);
+            assert_eq!(look.head, 0);
+            assert_eq!(look.body_parts[i], 520);
+            assert_eq!(look.body_parts.iter().filter(|&&n| n > 0).count(), 1);
+        }
+        let head = body.with_part("Appearance_Head", 710).unwrap();
+        assert_eq!(head.head, 710);
+        assert_eq!(head.body_parts, [0; 18]);
+    }
+
+    #[test]
+    fn creature_part_pictures_omit_equipment_and_use_the_fallback_body() {
+        let Some(root) = mg_testkit::nwn_root() else { return };
+        let install = mg_resman::GameInstall::new(&root, None, "en");
+        let app = Moonglow::new(Some(install), Box::new(crate::NoDialogs::default()));
+        let game = app.game.as_deref().unwrap();
+        let data = game.resman.get_named("nw_bandit001", ResType::UTC).unwrap();
+        let mut utc = Gff::read(&data).unwrap().root;
+        utc.set("Appearance_Type", mg_gff::Value::Word(6));
+        utc.set("Phenotype", mg_gff::Value::Int(1));
+        utc.set("Color_Tattoo1", mg_gff::Value::Byte(31));
+        let chest = |c: &Struct| Pictured::BodyPart(Body::of(c), "BodyPart_Torso", 1);
+        let key = chest(&utc);
+        let (_, one) = pictured_look(&app, (key, Wearer::default())).unwrap();
+        assert_eq!(one.parts.len(), 1);
+        assert_eq!(one.parts[0].model, "pmh0_chest001");
+        utc.set("Color_Tattoo1", mg_gff::Value::Byte(12));
+        assert_ne!(key, chest(&utc));
+        let (_, other) = pictured_look(&app, (chest(&utc), Wearer::default())).unwrap();
+        assert_ne!(one.parts[0].colors, other.parts[0].colors);
     }
 
     /// A creature pictured in another appearance (its Appearance list,

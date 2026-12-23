@@ -975,8 +975,11 @@ impl AreaScene {
         self.load_border(gpu, area, models);
         // Objects that look the same share their models.
         let object_cache = &mut self.object_cache;
-        (self.objects, self.object_missing) =
-            area.objects.iter().map(|o| shown(gpu, object_cache, o, &load)).unzip();
+        (self.objects, self.object_missing) = area
+            .objects
+            .iter()
+            .map(|o| shown(gpu, object_cache, o.preview.as_ref(), &load))
+            .unzip();
         let needs_flame = area.tiles.iter().any(|t| t.source_lights.iter().any(|&s| s > 0));
         if needs_flame && self.flame.is_none() {
             self.flame = Some(build_tile(gpu, models, "fx_flame01").flatten());
@@ -1118,8 +1121,9 @@ impl AreaScene {
         self.load_chunk_models(gpu, &models, names);
         self.keep(models);
         let growing = self.grass_for.clone();
-        for &i in &at {
-            self.tile_grass[i] = self.grow_tile(gpu, game, &area.tiles[i], &growing);
+        let changed = self.grow_tiles(gpu, game, at.iter().map(|&i| &area.tiles[i]), &growing);
+        for (&i, grass) in at.iter().zip(changed) {
+            self.tile_grass[i] = grass;
         }
         self.grown_tiles = grown(area, &self.tile_grass);
         self.grass_gen = self.grass_gen.wrapping_add(1);
@@ -1205,6 +1209,20 @@ impl AreaScene {
     /// particles from one scene to the next: a client gives each object of
     /// a kind its own, under 2^24.
     pub fn update_objects(&mut self, gpu: &Gpu, game: &GameData, area: &AreaModel, at: &[usize]) {
+        self.update_previews(gpu, game, area, at, |_| None);
+    }
+
+    /// As [`Self::update_objects`], with a private look for each changed
+    /// object that needs one. Returning `None` restores its ordinary look.
+    /// The area and the previews shared by other views stay untouched.
+    pub fn update_previews(
+        &mut self,
+        gpu: &Gpu,
+        game: &GameData,
+        area: &AreaModel,
+        at: &[usize],
+        preview: impl Fn(usize) -> Option<mg_preview::Preview>,
+    ) {
         let had = self.objects.len();
         if area.objects.len() < had || self.object_missing.len() != had {
             self.update(gpu, game, area);
@@ -1217,8 +1235,10 @@ impl AreaScene {
         let fresh: Vec<usize> =
             (at.iter().copied()).filter(|&i| i < had).chain(had..area.objects.len()).collect();
         for &i in &fresh {
+            let look = preview(i);
+            let look = look.as_ref().or(area.objects[i].preview.as_ref());
             (self.objects[i], self.object_missing[i]) =
-                shown(gpu, &mut self.object_cache, &area.objects[i], &load);
+                shown(gpu, &mut self.object_cache, look, &load);
         }
         self.load_object_chunks(gpu, &models, &fresh);
         self.keep(models);
@@ -1277,37 +1297,78 @@ impl AreaScene {
                 worker.reset();
             }
         }
-        self.tile_grass =
-            (area.tiles.iter()).map(|t| self.grow_tile(gpu, game, t, growing)).collect();
+        self.tile_grass = self.grow_tiles(gpu, game, area.tiles.iter(), growing);
         self.grown_tiles = grown(area, &self.tile_grass);
         self.grass_gen = self.grass_gen.wrapping_add(1);
         *self.grass_sight_cache.borrow_mut() = None;
     }
 
-    /// The grass `tile` grows of `growing`: made once for each model (and
-    /// its variant, [`crate::grass::variant`]), its walkmesh read once.
-    fn grow_tile(
+    /// Each model and variant grows once. Collect the distinct jobs in tile
+    /// order, including the misses saved as None. The walkmeshes are read
+    /// here, once per model, before any work goes to another thread.
+    fn grow_tiles<'a>(
         &mut self,
         gpu: &Gpu,
         game: &GameData,
-        tile: &AreaTile,
+        tiles: impl Iterator<Item = &'a AreaTile>,
         growing: &[(u32, GrassLook)],
-    ) -> Option<Arc<TileGrass>> {
-        let name = tile.model.as_ref().filter(|_| !growing.is_empty())?;
-        let variant = crate::grass::variant(tile.column, tile.row);
-        let walkmeshes = &mut self.walkmesh_cache;
-        self.grass_cache
-            .entry((name.clone(), variant))
-            .or_insert_with(|| {
-                let walk = walkmeshes
-                    .entry(name.clone())
-                    .or_insert_with(|| Walkmesh::of_tile(game, name).map(Arc::new));
-                let faces = &walk.as_ref()?.faces;
-                let model = crate::grass::tufts(name, variant, faces, growing)?;
-                let densities = crate::grass::densities(&model, faces, growing);
+    ) -> Vec<Option<Arc<TileGrass>>> {
+        if growing.is_empty() {
+            return tiles.map(|_| None).collect();
+        }
+        let mut jobs = Vec::new();
+        let keys: Vec<_> = tiles
+            .map(|tile| {
+                let name = tile.model.as_ref()?;
+                let key = (name.clone(), crate::grass::variant(tile.column, tile.row));
+                self.grass_cache.entry(key.clone()).or_insert_with(|| {
+                    let walk = self
+                        .walkmesh_cache
+                        .entry(name.clone())
+                        .or_insert_with(|| Walkmesh::of_tile(game, name).map(Arc::new));
+                    if let Some(walk) = walk {
+                        jobs.push((key.clone(), walk.clone(), None));
+                    }
+                    None
+                });
+                Some(key)
+            })
+            .collect();
+        // A drag changes all the grass every frame. Up to three
+        // threads help with a large batch, each growing a whole variant
+        // from its own seed. The calling thread also works, taking all
+        // the jobs if no helper could start. Draw order stays tile order.
+        let hands = (jobs.len() / 4).min(4);
+        let next = std::sync::Mutex::new(jobs.iter_mut());
+        let grow = || loop {
+            let job = next.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some(((name, variant), walk, result)) = job else {
+                break;
+            };
+            *result = mg_render::guard::guarded("grass", || {
+                let model = crate::grass::tufts(name, *variant, &walk.faces, growing)?;
+                let densities = crate::grass::densities(&model, &walk.faces, growing);
                 Some(Arc::new(TileGrass::new(gpu, model, densities)))
             })
-            .clone()
+            .flatten();
+        };
+        if hands < 2 {
+            grow();
+        } else {
+            std::thread::scope(|scope| {
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                for _ in 1..hands.min(threads) {
+                    let _ = std::thread::Builder::new()
+                        .name("tile grass".into())
+                        .spawn_scoped(scope, grow);
+                }
+                grow();
+            });
+        }
+        for (key, _, grass) in jobs {
+            self.grass_cache.insert(key, grass);
+        }
+        keys.into_iter().map(|key| self.grass_cache[&key?].clone()).collect()
     }
 
     /// What grows that the grass shown was made for.
@@ -1318,21 +1379,24 @@ impl AreaScene {
     /// What `sight` sees of the grass of `area` ([`crate::grass_chosen`]),
     /// cached across frames while both the grown grass generation and
     /// `sight` remain unchanged.
-    fn grass_in_sight(&self, area: &AreaModel, sight: &Sight) -> Vec<GrassDraw> {
-        let mut cache = self.grass_sight_cache.borrow_mut();
-        if let Some((cached_gen, cached_sight, draws)) = cache.as_ref()
-            && *cached_gen == self.grass_gen
-            && *cached_sight == *sight
-        {
-            return draws.clone();
+    fn grass_in_sight(&self, area: &AreaModel, sight: &Sight) -> std::cell::Ref<'_, [GrassDraw]> {
+        let current =
+            self.grass_sight_cache.borrow().as_ref().is_some_and(|(generation, seen, _)| {
+                *generation == self.grass_gen && *seen == *sight
+            });
+        if !current {
+            let draws = if area.tiles.len() == self.tile_grass.len() {
+                crate::grass_chosen(&self.grown_tiles, sight)
+            } else {
+                crate::grass_chosen(&grown(area, &self.tile_grass), sight)
+            };
+            self.grass_sight_cache.replace(Some((self.grass_gen, *sight, draws)));
         }
-        let draws = if area.tiles.len() == self.tile_grass.len() {
-            crate::grass_chosen(&self.grown_tiles, sight)
-        } else {
-            crate::grass_chosen(&grown(area, &self.tile_grass), sight)
-        };
-        *cache = Some((self.grass_gen, *sight, draws.clone()));
-        draws
+        // Both the worker and the scene read the list, including each
+        // chunk's tile indices. Neither needs its own copy.
+        std::cell::Ref::map(self.grass_sight_cache.borrow(), |cache| {
+            cache.as_ref().expect("filled above").2.as_slice()
+        })
     }
 
     /// What the grass of chunk `tiles` (by index) is made of now: each
@@ -1369,14 +1433,14 @@ impl AreaScene {
         self.chunk_grass.extend(worker.made());
         let mut wanted: Vec<(f32, (i32, i32), MadeOf)> = self
             .grass_in_sight(area, sight)
-            .into_iter()
+            .iter()
             .filter_map(|d| match d {
-                GrassDraw::Chunk(key, tiles) if self.chunk_made(area, key, &tiles).is_none() => {
+                GrassDraw::Chunk(key, tiles) if self.chunk_made(area, *key, tiles).is_none() => {
                     let at = area.tiles[tiles[0]].position;
-                    let made_of = (self.made_of(area, &tiles))
+                    let made_of = (self.made_of(area, tiles))
                         .filter_map(|(i, grass, transform)| Some((i, grass?.clone(), transform)))
                         .collect();
-                    Some((at.distance(sight.eye), key, made_of))
+                    Some((at.distance(sight.eye), *key, made_of))
                 }
                 _ => None,
             })
@@ -1402,7 +1466,8 @@ impl AreaScene {
         opacity: f32,
     ) -> (Vec<Instance>, (Vec3, Vec3)) {
         let models = self.models(game);
-        let (shown, _) = shown(gpu, &mut self.object_cache, object, &|name| models.load(name));
+        let (shown, _) =
+            shown(gpu, &mut self.object_cache, object.preview.as_ref(), &|name| models.load(name));
         self.keep(models);
         if self.as_arrow(object, shown.as_ref()) {
             let arrow = self.arrow_instance(object.model_transform());
@@ -2124,16 +2189,20 @@ impl AreaScene {
             // (Holding still as it was, or out of sight: as it stood. Its
             // dangly meshes still swing on where it holds still; out of
             // sight they settle, to start again on their meshes once seen.)
-            let blending = e.player.blend_weight().is_some() && e.from.is_some();
             if let Some(d) = e.drawn.as_mut().filter(|d| d.look == look) {
-                let same = d.animation == animation && d.time.to_bits() == time.to_bits();
+                // Even a held animation needs its last sample after a blend
+                // or a step that advanced playback without posing the model.
+                let same = !d.stale
+                    && e.from.is_none()
+                    && d.animation == animation
+                    && d.time.to_bits() == time.to_bits();
                 if out_of(sight, o, shown) {
+                    d.stale = !same;
                     (d.animation, d.time) = (animation, time);
                     e.swing.settle();
                     continue;
                 }
-                if same && !blending {
-                    (d.animation, d.time) = (animation, time);
+                if same {
                     // (Its meshes swung: on to rest. Else what moved them
                     // stands still, and so do they.)
                     if e.swing.swung() {
@@ -2152,10 +2221,10 @@ impl AreaScene {
                 }
             };
             c.swing(&mut e.swing, &pose, dt, wind);
-            e.drawn = Some(Drawn { look, pose, animation, time });
+            e.drawn = Some(Drawn { look, pose, animation, time, stale: false });
         }
         // (The effects after their objects: hung where this step put them.)
-        posed += self.step_effects(area, live, dt, &mut notices);
+        posed += self.step_effects(area, &at, live, dt, &mut notices);
         self.posed.set((posed, self.posed.get().1));
         notices
     }
@@ -2311,13 +2380,13 @@ impl AreaScene {
                 let pose = (sway != Vec3::ZERO).then(|| swayed(&model, transform));
                 Some(Instance { grass: true, pose, ..Instance::new(model, transform) })
             };
-            for draw in self.grass_in_sight(area, sight) {
+            for draw in self.grass_in_sight(area, sight).iter() {
                 match draw {
-                    GrassDraw::Tile(i, level) => instances.extend(tile(i, level)),
+                    GrassDraw::Tile(i, level) => instances.extend(tile(*i, *level)),
                     // (Whole where it is made and none of it is hidden;
                     // else its tiles at the same level, the same tufts.)
                     GrassDraw::Chunk(key, tiles) => {
-                        let whole = self.chunk_made(area, key, &tiles);
+                        let whole = self.chunk_made(area, *key, tiles);
                         match whole.filter(|_| !tiles.iter().any(|&i| left_out(i))) {
                             Some(c) => instances.push(Instance {
                                 grass: true,
@@ -2682,10 +2751,10 @@ fn asked_of<'a>(c: &'a Composed, n: Option<&str>) -> Option<&'a Animation> {
 fn shown(
     gpu: &Gpu,
     cache: &mut Looks<Shown>,
-    o: &AreaObject,
+    preview: Option<&mg_preview::Preview>,
     load: &dyn Fn(&str) -> Option<Arc<Model>>,
 ) -> (Option<Arc<Shown>>, Option<Arc<Vec<String>>>) {
-    let Some(p) = o.preview.as_ref() else { return (None, None) };
+    let Some(p) = preview else { return (None, None) };
     let (shown, missing) = cache.get(format!("{p:?}"), || {
         let c = Composed::new(gpu, p, load);
         let missing = match &c {
@@ -2700,8 +2769,9 @@ fn shown(
             // (A model of nothing drawn is the size of what it holds
             // undrawn, where that is something: the invisible
             // object's box, as Aurora outlines it.)
-            let hidden =
-                composed.hidden_bounds().filter(|_| !composed.has_meshes() || bare(bounds));
+            let hidden = (!composed.has_meshes() || bare(bounds))
+                .then(|| composed.hidden_bounds())
+                .flatten();
             let bounds = hidden.filter(|h| h.0.is_finite() && h.1.is_finite()).unwrap_or(bounds);
             Shown { composed, bounds, stance }
         });

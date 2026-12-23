@@ -1283,8 +1283,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c5642501a65ca657d05f00c643a5c14ff2346cb3818032bfe23d58e1f8e5f84"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2844,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "mg"
-version = "5.28.0+s2"
+version = "5.35.0+s3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2967,6 +2965,7 @@ dependencies = [
  "naga",
  "png",
  "rayon",
+ "rustix 1.1.5",
  "serde_json",
  "wgpu",
 ]
@@ -3074,8 +3073,10 @@ dependencies = [
  "rars",
  "rayon",
  "regex-lite",
+ "same-file",
  "serde_json",
  "sevenz-rust2",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
@@ -3119,6 +3120,7 @@ dependencies = [
 name = "mg-plugin"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "fastrand",
  "mg-2da",
  "mg-core",
@@ -3136,6 +3138,7 @@ dependencies = [
  "mlua",
  "png",
  "regex-lite",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3483,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "moonglow"
-version = "5.28.0+s2"
+version = "5.35.0+s3"
 dependencies = [
  "eframe",
  "egui",

@@ -86,10 +86,11 @@ const ABOUT: &str = "About Moonglow Toolset";
 fn the_sinfar_asec_title_and_about_identify_the_fork() {
     let h = about_harness("ui-dialogs-about-sinfar");
     let name = "Moonglow Toolset - Sinfar ASEC edition";
-    assert_eq!(app_with(Vec::new()).title(), name);
+    let title = format!("{name} {}", mg_core::release::version());
+    assert_eq!(app_with(Vec::new()).title(), title);
     let module_name =
         h.state().module_path().unwrap().file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(h.state().title(), format!("{name} - {module_name}"));
+    assert_eq!(h.state().title(), format!("{title} - {module_name}"));
     h.get_by_label(name);
     h.get_by_label("Sinfar ASEC modifications");
     h.get_by_label_contains("XDATA texture mappings");

@@ -6,6 +6,7 @@
 //! command leaves out rather than be refused whole.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use egui::Context;
 use mg_area::ObjectKind;
@@ -53,15 +54,13 @@ impl Found {
 pub struct DeleteDraft {
     pub blueprints: Vec<ResKey>,
     pub found: Found,
-    /// The module (its identity and revision) as they were counted: the
-    /// window is no barrier to other edits, and counts again after one.
-    counted: (u64, u64),
+    counted: Counted,
 }
 
 /// The objects placed from `blueprints` in the module's areas, those in
 /// areas read-only here apart. Items held by placed objects are not
 /// among them.
-pub(crate) fn find(app: &mut Moonglow, blueprints: &[ResKey]) -> Found {
+pub(crate) fn find(app: &Moonglow, blueprints: &[ResKey]) -> Found {
     let Some(ws) = app.ws.as_ref() else { return Found::default() };
     let wanted: HashSet<ResKey> = blueprints.iter().copied().collect();
     let of = |t: ResType, r: ResRef| wanted.contains(&ResKey::new(r, t));
@@ -127,7 +126,7 @@ pub(crate) fn find(app: &mut Moonglow, blueprints: &[ResKey]) -> Found {
 
 /// [`find`], kept for `blueprints` while the module is unchanged (the
 /// module tree's Delete window asks for it at every frame).
-pub(crate) fn found_now(app: &mut Moonglow, blueprints: &[ResKey]) -> Found {
+pub(crate) fn found_now(app: &mut Moonglow, blueprints: &[ResKey]) -> Arc<Found> {
     let counted = now(app);
     if let Some((keys, at, found)) = &app.delete_found
         && keys == blueprints
@@ -135,7 +134,7 @@ pub(crate) fn found_now(app: &mut Moonglow, blueprints: &[ResKey]) -> Found {
     {
         return found.clone();
     }
-    let found = find(app, blueprints);
+    let found = Arc::new(find(app, blueprints));
     app.delete_found = Some((blueprints.to_vec(), counted, found.clone()));
     found
 }
@@ -231,9 +230,15 @@ pub(crate) fn instances_ui(ui: &mut egui::Ui, found: &Found, blueprints: &[ResKe
     }
 }
 
-/// The module's identity and revision.
-fn now(app: &Moonglow) -> (u64, u64) {
-    app.ws.as_ref().map_or((0, 0), |ws| (ws.identity(), ws.revision()))
+/// Area claims can change which instances Delete removes without any
+/// module edit. Both dialogs and their reference lists use the same key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counted(u64, u64, u64);
+
+pub(crate) fn now(app: &Moonglow) -> Counted {
+    app.ws.as_ref().map_or_else(Counted::default, |ws| {
+        Counted(ws.identity(), ws.revision(), ws.module.project_reads())
+    })
 }
 
 /// `keys` that are the module's, once each, in order.
@@ -314,18 +319,23 @@ impl Moonglow {
 pub(crate) fn window(app: &mut Moonglow, ctx: &Context) {
     let Some(mut draft) = app.palette_delete.take() else { return };
     // (Counted again after another edit: N is what goes.)
-    if now(app) != draft.counted {
+    let changed = now(app) != draft.counted;
+    if changed {
         draft.blueprints = the_module_s(app, &draft.blueprints);
         if draft.blueprints.is_empty() {
             return;
         }
         draft.found = find(app, &draft.blueprints);
         draft.counted = now(app);
+        // Don't accept a click on the old count this frame.
+        ctx.request_repaint();
     }
     let one = draft.blueprints.len() == 1;
     let title = if one { "Delete Blueprint" } else { "Delete Blueprints" };
     let n = draft.found.removed();
     let with = with_words(n);
+    let named = app.names_of(&draft.blueprints, &draft.found);
+    let mut find = None;
     let footed = crate::widgets::modal(ctx, title).show_foot(ctx, |ui| {
         ui.set_max_width(460.0);
         // (The question as the module tree's Delete asks it.)
@@ -334,11 +344,18 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &Context) {
             several => format!("Delete these {} blueprints?", several.len()),
         });
         instances_ui(ui, &draft.found, &draft.blueprints);
+        crate::references::named_ui(ui, named, &mut find);
         ui.weak(UNDO_WORDS);
-        let foot =
-            crate::widgets::Foot::new().main(ONLY_WORDS, true).button(with.clone(), n > 0).cancel();
+        let foot = crate::widgets::Foot::new()
+            .main(ONLY_WORDS, named.is_some())
+            .button(with.clone(), !changed && named.is_some() && n > 0)
+            .cancel();
         ((), foot)
     });
+    if let Some(key) = find {
+        app.find_references(crate::references::Query::Resource(key));
+        return;
+    }
     let Some(f) = footed else {
         app.palette_delete = Some(draft);
         return;
@@ -428,7 +445,7 @@ mod tests {
         };
         ws.apply(Command::new("other", vec![other])).unwrap();
         let waypoint = ResKey::parse("nw_waypoint001", ResType::UTW).unwrap();
-        let found = find(&mut app, &[waypoint]);
+        let found = find(&app, &[waypoint]);
         assert_eq!(found.removed(), 39, "every area's waypoint but area 3's");
         assert!(found.placed.iter().all(|(a, _)| *a != git(3).resref));
         assert_eq!(found.labels[0], "area000 › waypoint WP0 (nw_waypoint001)");
@@ -436,6 +453,6 @@ mod tests {
         assert!(ws.loaded(&git(3)).is_some());
         assert!((0..40).filter(|&i| i != 3).all(|i| ws.loaded(&git(i)).is_none()), "not kept");
         let guard = ResKey::parse("nw_guard", ResType::UTC).unwrap();
-        assert_eq!(find(&mut app, &[guard]).removed(), 80);
+        assert_eq!(find(&app, &[guard]).removed(), 80);
     }
 }

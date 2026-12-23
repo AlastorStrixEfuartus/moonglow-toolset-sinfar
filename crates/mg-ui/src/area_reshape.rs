@@ -90,10 +90,7 @@ fn resize_window(app: &mut Moonglow, ctx: &egui::Context) {
                 crate::widgets::dropdown("resize-edges")
                     .selected_text(EDGES[usize::from(d.edges % 4)])
                     .show(ui, &mut d.edges, &edges, |e| EDGES[usize::from(*e % 4)])
-                    .on_hover_text(
-                        "The edges that move. What is in the area keeps its place against the \
-                         others.",
-                    );
+                    .on_hover_text("Choose the edges to move and keep the opposite edges fixed");
             });
             let foot =
                 crate::widgets::Foot::new().main("OK", true).tip("Accept changes").cancel_discard();
@@ -236,11 +233,37 @@ pub(crate) fn follow(app: &mut Moonglow, step: Option<u64>, redo: bool) {
 }
 
 fn rotate(app: &mut Moonglow, d: &RotateDraft) {
+    use mg_gff::Value;
+    use mg_schema::{StructExt, ifo};
+
     let Some(ws) = app.ws.as_mut() else { return };
     let (are_key, git_key) = (ResKey::new(d.area, ResType::ARE), ResKey::new(d.area, ResType::GIT));
     let Ok(are) = ws.doc(&are_key).map(|g| g.root.clone()) else { return };
     let git = ws.doc(&git_key).map(|g| g.root.clone()).unwrap_or_default();
-    let edits = mg_area::reshape::rotate(are_key, git_key, &are, &git, d.turns % 4);
+    let turns = d.turns % 4;
+    let mut edits = mg_area::reshape::rotate(are_key, git_key, &are, &git, turns);
+    // The player start belongs to module.ifo, outside the area's GIT.
+    // Use the same quarter turns as the objects. Rotate the direction
+    // vector directly so its length and the start's height stay intact.
+    if let Ok(info) = ws.doc(&crate::module_props::info_key())
+        && info.root.read(&ifo::MOD_ENTRY_AREA) == d.area
+    {
+        let meters = |label| are.integer(label).unwrap_or(0).max(0) as f32 * mg_area::TILE_SIZE;
+        let (w, h) = (meters("Width"), meters("Height"));
+        for (xl, yl, shifts) in [
+            (ifo::MOD_ENTRY_X.label, ifo::MOD_ENTRY_Y.label, [h, w, h]),
+            (ifo::MOD_ENTRY_DIR_X.label, ifo::MOD_ENTRY_DIR_Y.label, [0.0; 3]),
+        ] {
+            let (Some(mut x), Some(mut y)) = (info.root.float(xl), info.root.float(yl)) else {
+                continue;
+            };
+            for shift in shifts.into_iter().take(turns as usize) {
+                (x, y) = (shift - y, x);
+            }
+            edits.push(crate::area_view::start_field(xl, Value::Float(x)));
+            edits.push(crate::area_view::start_field(yl, Value::Float(y)));
+        }
+    }
     app.actions.push(Action::Apply(Command::new("Rotate Area", edits)));
 }
 
@@ -352,8 +375,8 @@ fn tileset_window(app: &mut Moonglow, ctx: &egui::Context) {
             if !d.hidden.is_empty() {
                 let label = format!("Show hidden tilesets ({})", d.hidden.len());
                 ui.check_box(&mut d.show_hidden, label).on_hover_text(
-                "Tilesets the project's moonglow.toml hides. Areas on them still open as usual.",
-            );
+                    "Hide tilesets listed in moonglow.toml without affecting existing areas",
+                );
             }
             ui.weak(
                 "The area's tiles are laid anew in this tileset, its layout kept where the tileset \
@@ -523,7 +546,7 @@ fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
                         1.0,
                         |v| v,
                     )
-                    .on_hover_text("Height steps up, or down below 0");
+                    .on_hover_text("Set height in steps (negative values lower tiles)");
                     ui.label("steps");
                     if d.by != before {
                         d.refused = None;
@@ -538,11 +561,11 @@ fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
                         let words =
                             if some { format!("Selected ({n})") } else { "Selected".into() };
                         ui.radio_choice(&mut d.selected, true, words).on_hover_text(
-                            "The tiles selected in the area, each from its own height",
+                            "Shift selected tiles relative to their current heights",
                         );
                     });
                     ui.radio_choice(&mut d.selected, false, "All")
-                        .on_hover_text("Every tile of the area, each from its own height");
+                        .on_hover_text("Shift every tile relative to its current height");
                 });
                 ui.end_row();
                 ui.label("");
@@ -557,7 +580,7 @@ fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
                     ui.check_box(&mut d.keep, crate::tile_heights::KEEP_CONNECTIONS)
                         .on_hover_text(tip)
                         .on_disabled_hover_text(if heights {
-                            "Only with Selected: all the tiles of the area keep their connections"
+                            "Keep all tiles connected when shifting selected tiles"
                         } else {
                             crate::tile_heights::NO_HEIGHTS
                         });
@@ -585,7 +608,7 @@ fn shift_window(app: &mut Moonglow, ctx: &egui::Context) {
             let blocked = keeping && d.preview.as_ref().is_some_and(|p| p.why.is_some());
             let mut foot = crate::widgets::Foot::new()
                 .main("OK", d.by != 0 && !blocked)
-                .tip("Raise or lower the tiles and what stands on them")
+                .tip("Raise or lower tiles and the objects on them")
                 .cancel_discard();
             if let Some(why) = &d.refused {
                 foot = foot.error_note(why.clone());

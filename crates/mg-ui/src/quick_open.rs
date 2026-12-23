@@ -782,17 +782,12 @@ pub(crate) fn game_entries(resman: &mg_resman::ResMan, cancel: &AtomicBool) -> O
     let labels: Vec<Arc<str>> = layers.iter().map(|l| Arc::from(shown_layer(l))).collect();
     let mut seen = std::collections::HashSet::new();
     let mut keys = Vec::new();
-    for (i, layer) in layers.iter().enumerate() {
-        if layer.label == mg_resman::MODULE_LABEL {
-            continue;
+    for (n, (i, key)) in resman.keys_where(|l| l.label != mg_resman::MODULE_LABEL).enumerate() {
+        if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
         }
-        for (n, key) in layer.container.keys().enumerate() {
-            if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            if seen.insert(key) {
-                keys.push((key, i as u16));
-            }
+        if seen.insert(key) {
+            keys.push((key, i as u16));
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1301,6 +1296,7 @@ pub(crate) fn runs_from_field(id: Id) -> bool {
         | Id::ReopenTab
         | Id::MaximizeWindow
         | Id::SplitEditor
+        | Id::TabMenu
         | Id::NextPane
         | Id::PreviousPane
         | Id::ClearLog
@@ -1724,9 +1720,15 @@ fn hit_row(ui: &mut Ui, t: &mg_uikit::Tokens, hit: &Hit, selected: bool, width: 
     // (Its detail, the dim words after its name, said as its description:
     // three blueprints named Guard are told apart by their files.)
     if !hit.detail.is_empty() {
-        r.ctx.accesskit_node_builder(r.id, |node| node.set_description(hit.detail.as_str()));
+        r.ctx.accesskit_node_builder(r.id, |node| {
+            if hit.why.is_empty() {
+                node.set_description(hit.detail.as_str());
+            } else {
+                node.set_description(format!("{}. {}", hit.detail, hit.why));
+            }
+        });
     }
-    let r = if hit.enabled || hit.why.is_empty() { r } else { r.on_hover_text(&hit.why) };
+    let r = if hit.why.is_empty() { r } else { r.on_hover_text(&hit.why) };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let lit = selected;
@@ -1831,7 +1833,7 @@ fn why(app: &Moonglow, choice: &Choice) -> String {
     match choice {
         Choice::Window(id) => id.why_disabled(app).to_string(),
         Choice::Plugin(..) | Choice::Entry(..) if no_module => "Open a module first".into(),
-        Choice::Project(_) => "The project's file gives this command nothing to run".into(),
+        Choice::Project(_) => "The project defines no action for this command".into(),
         Choice::Editor(_) => "Choose a line first".into(),
         // (An exporter for what is selected: `plugin_entry_enabled`.)
         Choice::Entry(kind, plugin, id) => {
@@ -1840,11 +1842,11 @@ fn why(app: &Moonglow, choice: &Choice) -> String {
             let targets: Vec<String> =
                 entry.map(|e| e.targets.iter().map(|t| t.name()).collect()).unwrap_or_default();
             match targets.is_empty() {
-                true => "The plugin offers it for none of what is selected".into(),
-                false => format!("Select what it exports first: {}", targets.join(", ")),
+                true => "The plugin cannot use the current selection".into(),
+                false => format!("Select a supported resource first: {}", targets.join(", ")),
             }
         }
-        Choice::Plugin(..) => "The plugin offers it for none of what is selected".into(),
+        Choice::Plugin(..) => "The plugin cannot use the current selection".into(),
     }
 }
 
@@ -2287,6 +2289,28 @@ mod tests {
 
     fn key(name: &str, t: ResType) -> ResKey {
         ResKey::parse(name, t).unwrap()
+    }
+
+    /// The game's part is made from the layers' names: a recording sees
+    /// them listed, and a hak that gains a resource changes what it saw.
+    #[test]
+    fn a_recording_sees_the_game_s_part_listed() {
+        use mg_resman::{LayerClass, ListOf, MemContainer, Read, priority};
+        let noted = |names: &[&str]| {
+            let mut hak = MemContainer::new();
+            names.iter().for_each(|n| hak.insert(key(n, ResType::UTC), &b"x"[..]));
+            let mut rm = mg_resman::ResMan::new();
+            rm.add(priority::HAK, "hak:x", LayerClass::Erf, hak);
+            let r = rm.record();
+            let part = game_entries(&rm, &AtomicBool::new(false)).unwrap();
+            (part.entries.len(), r.finish())
+        };
+        let (n, one) = noted(&["orc"]);
+        assert_eq!(n, 1);
+        assert!(matches!(&one[..], [Read::Listing { of: ListOf::All, .. }]), "{one:?}");
+        let (n, two) = noted(&["orc", "ogre"]);
+        assert_eq!(n, 2);
+        assert_ne!(two, one);
     }
 
     /// A part of these resources, each with its name where given.

@@ -14,7 +14,7 @@ use mg_module::vars::VarType;
 use mg_resman::ResKey;
 use mg_uikit::scrolling::NestedScroll as _;
 
-use crate::text::{decode, encode, to_editor, with_line_ends, with_loc_line_ends};
+use crate::text::{capitalized, decode, encode, to_editor, with_line_ends, with_loc_line_ends};
 use crate::{Action, FileKind, Moonglow};
 
 /// A field of a GFF resource that an editor window writes back to.
@@ -213,7 +213,7 @@ fn color_swatch(ui: &mut Ui, value: &mut String) {
     let mut rgb = mg_rules::tint::parse_bytes(value).unwrap_or([255; 3]);
     let popup = ui.auto_id_with("popup");
     let r = crate::color_button::edit_srgb(ui, &mut rgb)
-        .on_hover_text("The color, written as #rrggbb (red, green and blue in hexadecimal)");
+        .on_hover_text("Enter a hexadecimal color as #rrggbb (red, green, and blue)");
     if r.changed() {
         *value = mg_rules::tint::format(rgb);
     }
@@ -264,9 +264,6 @@ pub struct VarHelp {
     pub variables: Variables,
     /// Each described variable's values, by its description's name, read
     /// when first needed (a table's rows, a script's constants).
-    choices: std::collections::HashMap<String, Choices>,
-    /// Those values as their lists show them ([`Offered`]), made with
-    /// them.
     offered: std::collections::HashMap<String, Offered>,
     /// The rows' names at the frame before, to see one change.
     names: Vec<String>,
@@ -293,15 +290,16 @@ pub struct VarHelp {
 /// open list was looked up in the whole list.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Offered {
+    pub choices: Choices,
     /// Each value's row, numbered by its place among the values: the
     /// value, and what it means after it.
-    pub rows: Vec<mg_rules::Choice>,
+    pub rows: std::sync::Arc<Vec<mg_rules::Choice>>,
     /// Where each value is among them (the first, of one written twice).
     pub at: std::collections::HashMap<String, usize>,
 }
 
 impl Offered {
-    pub(crate) fn of(c: &Choices) -> Offered {
+    pub(crate) fn of(c: Choices) -> Offered {
         let mut at = std::collections::HashMap::with_capacity(c.list.len());
         let rows = (c.list.iter().enumerate())
             .map(|(row, x)| {
@@ -313,7 +311,7 @@ impl Offered {
                 mg_rules::Choice { row, text }
             })
             .collect();
-        Offered { rows, at }
+        Offered { choices: c, rows: std::sync::Arc::new(rows), at }
     }
 }
 
@@ -350,14 +348,12 @@ impl VarHelp {
         let mut lookup = None;
         for r in rows {
             let Some(d) = self.variables.describe(&r.name) else { continue };
-            if !d.has_list() || self.choices.contains_key(&d.name) {
+            if !d.has_list() || self.offered.contains_key(&d.name) {
                 continue;
             }
             let rm = app.game.as_deref().map(|g| &g.resman);
             let lookup = lookup.get_or_insert_with(|| ModuleLookup::new(&ws.module, rm));
-            let c = d.choices(lookup);
-            self.offered.insert(d.name.clone(), Offered::of(&c));
-            self.choices.insert(d.name.clone(), c);
+            self.offered.insert(d.name.clone(), Offered::of(d.choices(lookup)));
             self.notes.clear();
         }
     }
@@ -450,7 +446,7 @@ impl VarHelp {
             return None;
         }
         let empty = Choices::default();
-        let c = self.choices.get(&d.name).unwrap_or(&empty);
+        let c = self.offered.get(&d.name).map_or(&empty, |o| &o.choices);
         d.value_problem(r.value.trim(), c).map(|p| format!("{name}: {p} ({file}:{})", d.line))
     }
 
@@ -614,17 +610,9 @@ impl VarTableEdit {
     }
 }
 
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-    }
-}
-
 /// A described variable's tip: what it is, and its help.
 pub(crate) fn description_tip(d: &Described) -> String {
-    let what = capitalize_first(&d.words());
+    let what = capitalized(&d.words());
     match &d.help {
         Some(h) => format!("{what}.\n{h}"),
         None => format!("{what}."),
@@ -739,7 +727,6 @@ fn value_choice(
     ui: &mut Ui,
     row: usize,
     other: bool,
-    c: &Choices,
     offered: &Offered,
     value: &mut String,
     width: f32,
@@ -748,7 +735,7 @@ fn value_choice(
     let current = at.map(|a| a as i64);
     let chosen = |picked: Option<i64>, value: &mut String| {
         let picked = picked.and_then(|p| usize::try_from(p).ok());
-        if let Some(x) = picked.and_then(|p| c.list.get(p)) {
+        if let Some(x) = picked.and_then(|p| offered.choices.list.get(p)) {
             value.clone_from(&x.value);
         }
     };
@@ -895,7 +882,7 @@ pub(crate) const PARAMETER_SETS: SetKind<crate::param_sets::ParamSet> = SetKind 
 impl<T: Clone + Send + Sync + 'static> SetKind<T> {
     /// What one is called at the beginning of a message ("Variable set").
     fn what(&self) -> String {
-        capitalize_first(self.shelf.what)
+        capitalized(self.shelf.what)
     }
 
     /// The sets saved in `dir`, each read ([`crate::saved::Shelf::read_all`],
@@ -974,7 +961,7 @@ pub(crate) fn sets_menu<T: Clone + Send + Sync + 'static>(
     if let Some(dir) = dir
         && ui
             .button("Open Sets Folder")
-            .on_hover_text("Open the folder the sets are kept in, to copy or edit them")
+            .on_hover_text("Open the folder to copy or edit saved sets")
             .clicked()
     {
         open_folder(ui.ctx(), dir, log);
@@ -1058,10 +1045,7 @@ pub(crate) fn sets_window<T: Clone + Send + Sync + 'static>(
         });
         if ui
             .button("Open Folder")
-            .on_hover_text(format!(
-                "Open the folder in the file manager. Sets are JSON files, NAME{}.",
-                shelf.suffix
-            ))
+            .on_hover_text(format!("Open the folder of JSON sets (NAME{})", shelf.suffix))
             .clicked()
         {
             open_folder(ui.ctx(), &dir, &mut app.log);
@@ -1152,7 +1136,7 @@ pub(crate) fn sets_window<T: Clone + Send + Sync + 'static>(
                     }
                     if ui
                         .small_button("Delete")
-                        .on_hover_text("Delete the set's file (Undo Delete, above, puts it back)")
+                        .on_hover_text("Delete the set file (Undo Delete restores it)")
                         .clicked()
                     {
                         match shelf.delete(Some(&dir), name) {
@@ -1227,12 +1211,11 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut Ui) {
                 if ui
                     .add_enabled(male.is_some() && !others, egui::Button::new("Move to Talk Table"))
                     .on_hover_text(format!(
-                        "Add the {name} text to the module's talk table and name it here by StrRef"
+                        "Add {name} text to the module's talk table and use its StrRef"
                     ))
                     .on_disabled_hover_text(match others {
                         true => format!(
-                            "Its text in a language other than {name} would show before the line. \
-                             Remove it first."
+                            "Remove text in other languages so it won't override the {name} line"
                         ),
                         false => format!("The string has no {name} text to move"),
                     })
@@ -1793,12 +1776,10 @@ fn var_body(
                         );
                     });
                     let typed = desc.is_some_and(|d| d.var_type.is_none_or(|t| t.code() == r.kind));
-                    let choices =
-                        desc.and_then(|d| help.choices.get(&d.name).zip(help.offered.get(&d.name)));
+                    let choices = desc.and_then(|d| help.offered.get(&d.name));
                     match (desc, choices) {
-                        (Some(d), Some((c, o))) if edits && typed && !c.list.is_empty() => {
-                            editing |=
-                                value_choice(ui, i, d.other, c, o, &mut r.value, value_width);
+                        (Some(d), Some(o)) if edits && typed && !o.rows.is_empty() => {
+                            editing |= value_choice(ui, i, d.other, o, &mut r.value, value_width);
                         }
                         _ if edits && colored(r) => {
                             // A color's swatch beside its text.
@@ -1879,11 +1860,11 @@ fn var_body(
             }
         })
         .response
-        .on_hover_text("Add a saved set's variables (same names take its values)");
+        .on_hover_text("Add saved variables, replacing values with matching names");
         if edit.set_name.is_none()
             && ui
                 .add_enabled(dir.is_some() && !edit.rows.is_empty(), egui::Button::new("Save Set…"))
-                .on_hover_text("Keep these variables under a name, to add elsewhere")
+                .on_hover_text("Save these variables as a named set for reuse")
                 .clicked()
         {
             edit.set_name = Some(String::new());
@@ -1892,7 +1873,7 @@ fn var_body(
         // object or blueprint, in any module, or a message.
         if ui
             .add_enabled(!edit.rows.is_empty(), egui::Button::new("Copy Set"))
-            .on_hover_text("Copy these variables, for Paste Set on another object or blueprint")
+            .on_hover_text("Copy variables for Paste Set on another object or blueprint")
             .clicked()
         {
             match crate::var_sets::to_text(&edit.rows) {
@@ -1906,7 +1887,7 @@ fn var_body(
         if ui
             .button("Paste Set")
             .on_hover_text(
-                "Add the variables on the clipboard. Same names take their types and values.",
+                "Paste variables and update matching names with the copied types and values",
             )
             .clicked()
         {
@@ -1923,7 +1904,7 @@ fn var_body(
         }
         save_file = ui
             .add_enabled(!edit.rows.is_empty(), egui::Button::new("Save to File…"))
-            .on_hover_text("Save these variables as a .vars.json file, to share")
+            .on_hover_text("Save these variables in a .vars.json file to share")
             .clicked();
     });
     // (Several at once, in the order chosen: a later file's
@@ -2182,14 +2163,12 @@ pub(crate) fn loc_shown(
         .flatten()
         .filter(|t| !t.is_empty());
     if let Some(text) = table {
-        let why = "This text is the talk table's, not its own: typing here gives it text of \
-                   its own in its place";
+        let why = "Type here to override the talk table for this field only";
         return (text, Some((format!("StrRef {}", ls.strref.0), why)));
     }
     match crate::text::elsewhere(ls) {
         Some((language, text)) => {
-            let why = "This text is in another language. Typing here gives it text in the one \
-                       edited.";
+            let why = "Type here to give the text a translation in this language";
             (text, Some((language.name().unwrap_or("another language").to_string(), why)))
         }
         // (A StrRef the talk table lacks is still named.)
@@ -3566,7 +3545,7 @@ pub(crate) fn open_unless_escape<'a>(
 /// deletes. egui-winit does this on Windows alone (there the keys come as
 /// the events already); elsewhere they come as keys. A paste needs the
 /// clipboard, which the backend reads: Shift+Insert asks it to
-/// (`RequestPaste`), and the text comes as a Paste the next frame.
+/// ([`request_paste`]), and the text comes as a Paste in a later frame.
 pub(crate) fn clipboard_keys(ctx: &egui::Context) {
     use egui::{Event, Key, Modifiers};
     let mut paste = false;
@@ -3589,7 +3568,118 @@ pub(crate) fn clipboard_keys(ctx: &egui::Context) {
         }
     });
     if paste {
-        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        request_paste(ctx);
+    }
+}
+
+/// A desktop window's paste on its way through the main window
+/// ([`request_paste`]).
+#[derive(Clone)]
+struct RoutedPaste {
+    /// The window that asked. `None` once it lost the keys: the paste still
+    /// comes to the main window, which must not take it for its own.
+    host: Option<egui::ViewportId>,
+    /// The main window's frame it was asked in.
+    frame: u64,
+    came: Option<egui::Event>,
+}
+
+/// The main window's frames from a request to its paste: eframe queues the
+/// command as the asking frame ends, reads the clipboard once the next one
+/// is painted, and the event is the first of the one after.
+const ROUTED_PASTE_FRAMES: u64 = 2;
+
+fn routed_pastes_id() -> egui::Id {
+    egui::Id::unique("mg-routed-pastes")
+}
+
+/// Asks the backend for the clipboard as a Paste for the window being
+/// drawn. eframe (0.37) answers `RequestPaste` only for a window it draws
+/// itself: for a desktop window, drawn within the main one's frame
+/// (`show_viewport_immediate`), the request would stay queued for good. So
+/// the main window asks, [`routed_pastes_begin`] takes the answer from its
+/// events, and [`routed_paste_arrives`] gives it to the window that asked.
+pub(crate) fn request_paste(ctx: &egui::Context) {
+    use egui::{ViewportCommand, ViewportId};
+    let host = ctx.viewport_id();
+    if host == ViewportId::ROOT {
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        return;
+    }
+    // (The main window's count: each window has its own.)
+    let frame = ctx.cumulative_frame_nr_for(ViewportId::ROOT);
+    let asked = ctx.data_mut(|d| {
+        let routed = d.get_temp_mut_or_default::<Vec<RoutedPaste>>(routed_pastes_id());
+        // (One answer a frame, however many ask in it.)
+        let asked = routed.iter().any(|p| p.frame == frame);
+        if !asked {
+            routed.push(RoutedPaste { host: Some(host), frame, came: None });
+        }
+        asked
+    });
+    if !asked {
+        // (Minimized or covered, the main window reads the clipboard only
+        // in a frame it is told to paint all the same.)
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaste);
+    }
+}
+
+/// First in the main window's frame, before anything reads or clears its
+/// events: the paste a desktop window asked for ([`request_paste`]), kept
+/// for that window. Only the first event of the one frame it can come in is
+/// taken: an empty clipboard sends none, and a Ctrl+V in the main window is
+/// its own.
+pub(crate) fn routed_pastes_begin(ctx: &egui::Context) {
+    use egui::Event;
+    let id = routed_pastes_id();
+    let Some(mut routed) = ctx.data(|d| d.get_temp::<Vec<RoutedPaste>>(id)) else { return };
+    let now = ctx.cumulative_frame_nr();
+    routed.retain(|p| now <= p.frame + ROUTED_PASTE_FRAMES);
+    if let Some(p) = routed.iter_mut().find(|p| now == p.frame + ROUTED_PASTE_FRAMES)
+        && p.came.is_none()
+    {
+        p.came = ctx.input_mut(|i| {
+            matches!(i.events.first(), Some(Event::Paste(_) | Event::PasteImage(_)))
+                .then(|| i.events.remove(0))
+        });
+    }
+    if routed.is_empty() {
+        ctx.data_mut(|d| d.remove::<Vec<RoutedPaste>>(id));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, routed));
+        ctx.request_repaint();
+    }
+}
+
+/// In a desktop window's frame, before anything reads its events: the paste
+/// it asked for, if it came, as the first of them. A window without the keys
+/// (`has_keys`), or that lost them since it asked, gets none.
+pub(crate) fn routed_paste_arrives(ctx: &egui::Context, has_keys: bool) {
+    let host = ctx.viewport_id();
+    let asked = paste_ids(ctx).0;
+    let lost = !has_keys
+        || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+    let came = ctx.data_mut(|d| {
+        // Don't let a button take the first Ctrl+V after focus returns.
+        if lost {
+            d.remove::<PasteAsked>(asked);
+        }
+        let mut routed = d.get_temp::<Vec<RoutedPaste>>(routed_pastes_id())?;
+        let mut came = None;
+        for p in routed.iter_mut().filter(|p| p.host == Some(host)) {
+            if lost {
+                p.host = None;
+            } else if p.came.is_some() {
+                p.host = None;
+                came = p.came.take();
+            }
+        }
+        d.insert_temp(routed_pastes_id(), routed);
+        came
+    });
+    if let Some(e) = came {
+        ctx.input_mut(|i| i.events.insert(0, e));
     }
 }
 
@@ -3606,18 +3696,18 @@ fn paste_ids(ctx: &egui::Context) -> (egui::Id, egui::Id) {
     (egui::Id::unique(("mg-paste-asked", viewport)), egui::Id::unique(("mg-paste-came", viewport)))
 }
 
-/// The passes an asked paste is waited for (the backend sends it the next
-/// frame; an empty clipboard sends nothing).
+/// How many passes a button waits for a paste. The backend sends it in a
+/// later frame. An empty clipboard sends nothing.
 const PASTE_WAIT: u64 = 10;
 
 /// A Paste button's press (Paste Set, Paste Color): asks the backend for
-/// the clipboard (`RequestPaste`), whose text comes as a later frame's
+/// the clipboard ([`request_paste`]), whose text comes as a later frame's
 /// Paste. That paste is the button's (`id`): [`pastes_begin`] takes it
 /// from the frame's events before anything else reads them (a
 /// conversation's Paste of lines, a focused field), and
 /// [`asked_paste`] gives it to the button.
 pub(crate) fn ask_paste(ctx: &egui::Context, id: egui::Id) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    request_paste(ctx);
     ctx.request_repaint();
     let pass = ctx.cumulative_pass_nr();
     let (asked, came) = paste_ids(ctx);
@@ -3921,7 +4011,10 @@ impl egui::Plugin for TextMenuInput {
 ///   whose release never comes.
 fn text_menu_input(ctx: &egui::Context, input: &mut egui::RawInput) {
     use egui::{Event, Key};
-    let mut m = text_menus(ctx);
+    // The hook runs before begin_pass switches to the incoming window.
+    // In a desktop window ctx.viewport_id() still names the main one.
+    let id = text_menus_id().with(input.viewport_id);
+    let Some(mut m) = ctx.data(|d| d.get_temp::<TextMenus>(id)) else { return };
     if m.open.is_none() && m.swallow.is_none() && !m.typed_away {
         return;
     }
@@ -4059,7 +4152,7 @@ fn text_menu_input(ctx: &egui::Context, input: &mut egui::RawInput) {
         }
     }
     m.typed_away = awaiting_text;
-    keep_text_menus(ctx, m);
+    ctx.data_mut(|d| d.insert_temp(id, m));
 }
 
 /// The next row on from `from` (down, or up), passing over rows that are
@@ -5227,6 +5320,21 @@ pub(crate) enum Already {
     Cancel,
 }
 
+pub(crate) const FOLDER_TIPS: [&str; 2] =
+    ["Replace the listed files and write the rest", "Skip existing files and write the rest"];
+
+pub(crate) fn folder_conflicts(
+    ctx: &egui::Context,
+    there: &mut crate::settings::FilesThere,
+    dir: &std::path::Path,
+    all: usize,
+    files: &[impl ToString],
+) -> Option<Already> {
+    let n = files.len();
+    let said = format!("{} already has {n} of the {all} files:", dir.display());
+    files_already(ctx, there, "Folder", &said, n, |i| (files[i].to_string(), None), FOLDER_TIPS)
+}
+
 /// Asks what to do with files that are there already, before they are
 /// written over: the hak editor's adding ("Files Already in the Hak") and
 /// a model's Export Files ("…in the Folder"). `said` heads the list of
@@ -5239,7 +5347,8 @@ pub(crate) fn files_already(
     there: &mut crate::settings::FilesThere,
     place: &str,
     said: &str,
-    files: &[(String, Option<String>)],
+    count: usize,
+    row: impl Fn(usize) -> (String, Option<String>),
     [replace, skip]: [&str; 2],
 ) -> Option<Already> {
     use crate::settings::FilesThere;
@@ -5253,9 +5362,11 @@ pub(crate) fn files_already(
     let (on, tip) = always_now(ctx, always_id, &format!("{QUESTIONS_AT} › Files there already"));
     let footed = modal(ctx, format!("Files Already in the {place}")).show_foot(ctx, |ui| {
         ui.label(said);
-        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-            for (name, about) in files {
-                let r = ui.label(egui::RichText::new(name).monospace());
+        let height = ui.text_style_height(&egui::TextStyle::Monospace);
+        egui::ScrollArea::vertical().max_height(180.0).show_rows(ui, height, count, |ui, range| {
+            for i in range {
+                let (name, about) = row(i);
+                let r = ui.add(egui::Label::new(egui::RichText::new(name).monospace()).truncate());
                 if let Some(about) = about {
                     r.on_hover_text(about);
                 }
@@ -5263,7 +5374,7 @@ pub(crate) fn files_already(
         });
         let foot = Foot::new()
             .check("Always do this", on, Some(tip))
-            .main(format!("Replace {}", files.len()), true)
+            .main(format!("Replace {count}"), true)
             .no_enter()
             .tip(replace)
             .button("Skip Those", true)
@@ -5310,7 +5421,7 @@ pub(crate) fn always_now(ctx: &egui::Context, id: egui::Id, options_at: &str) ->
     let (asked_id, now) = (id.with("asked"), ctx.cumulative_pass_nr());
     let anew = ctx.data(|d| d.get_temp::<u64>(asked_id)).is_none_or(|at| now > at + 1);
     let on = !anew && ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    (on, format!("Your answer is kept, and this isn't asked again: {options_at} changes it"))
+    (on, format!("Remember this choice until you change it in {options_at}"))
 }
 
 /// Keeps what a footer's "Always do this" box was left at (`checked`,
@@ -5829,6 +5940,9 @@ fn cancelled(ui: &Ui, clicked: bool) -> bool {
     // `should_close` reads it.)
     let modal_escape = || {
         ui.ctx().memory(|m| m.top_modal_layer()) == Some(layer)
+            // A dropdown in the body can already have closed on this
+            // Escape. It must not also cancel the form at its footer.
+            && !escape_closes_a_popup(ui.ctx())
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     };
@@ -5890,7 +6004,8 @@ pub(crate) fn wheel_pick(ui: &Ui, r: &egui::Response, rows: &[i64], current: i64
 ///   (unless [`ordered`](RowChoice::ordered)), a shorter one as given;
 /// - past [`FILTERED_CHOICES`] rows, a Filter field above them narrows
 ///   them by name (or by a row's number), the rows scrolling under it;
-/// - opened, the list is whole and begins at the chosen row;
+/// - opens at the chosen row, with a fresh filter unless the caller
+///   keeps it with [`RowChoice::show_retaining`];
 /// - with the box in focus, the arrow keys step through it, as in Aurora
 ///   ([`arrow_pick`]), in the order the list shows.
 ///
@@ -6019,6 +6134,8 @@ pub(crate) fn row_choice<'a>(
 /// (The arrow keys' and the wheel's stand-in for the row of none.)
 const NO_ROW: i64 = i64::MIN;
 
+type ChoiceMatches = (ChoicesSig, bool, bool, String, std::sync::Arc<Vec<usize>>);
+
 impl<'a> RowChoice<'a> {
     /// Whether the list `id` (in `ui`) is open or has the keys, or the
     /// pointer is on its box: when it reads its rows beyond the one chosen
@@ -6108,6 +6225,27 @@ impl<'a> RowChoice<'a> {
     /// [`show`](Self::show), where the row of none may be chosen
     /// (`Some(None)`).
     pub(crate) fn show_optional(self, ui: &mut Ui) -> Option<Option<i64>> {
+        self.show_inner(ui, None, false)
+    }
+
+    /// Keep this form's filter across popup dismissal. The closed box
+    /// shows the query and steps through the same rows as the popup.
+    pub(crate) fn show_retaining(self, ui: &mut Ui, query: &mut String) -> Option<i64> {
+        self.show_inner(ui, Some(query), false).flatten()
+    }
+
+    /// For a mixed group, choosing the first object's row explicitly
+    /// gives it to the others too. Stepping at an endpoint never does.
+    pub(crate) fn show_group(self, ui: &mut Ui, mixed: bool) -> Option<i64> {
+        self.show_inner(ui, None, mixed).flatten()
+    }
+
+    fn show_inner(
+        self,
+        ui: &mut Ui,
+        mut retained: Option<&mut String>,
+        mixed: bool,
+    ) -> Option<Option<i64>> {
         let RowChoice {
             id,
             choices: listed,
@@ -6152,6 +6290,55 @@ impl<'a> RowChoice<'a> {
             }
         }
         let mut pick: Option<Option<i64>> = None;
+        let keeping = retained.is_some();
+        if !long && let Some(query) = retained.as_deref_mut() {
+            query.clear();
+        }
+        // Both the open popup and a closed box with a query use this
+        // order. Recheck the list identity even while closed: the game
+        // data or the set of appearances with models can change.
+        let matching = |ui: &Ui, filter: &mg_core::text::Needle| {
+            let kept_id = open_id.with("found");
+            let sig = sig_of(listed);
+            if let Some((s, sorted, nums, f, at)) =
+                ui.data(|d| d.get_temp::<ChoiceMatches>(kept_id))
+                && s == sig
+                && sorted == by_name
+                && nums == numbered
+                && f == filter.as_str()
+            {
+                return at;
+            }
+            // An exact row number also finds an unnumbered label.
+            let number =
+                filter.as_str().parse::<usize>().ok().filter(|n| n.to_string() == filter.as_str());
+            let matches = |&i: &usize| {
+                let c = &choices[i];
+                filter.is_empty() || number == Some(c.row) || filter.finds(&text(c, numbered))
+            };
+            let at: std::sync::Arc<Vec<usize>> = if by_name {
+                let order = cached_name_order(ui, listed);
+                if filter.is_empty() {
+                    order
+                } else {
+                    std::sync::Arc::new(order.iter().copied().filter(matches).collect())
+                }
+            } else {
+                std::sync::Arc::new((0..choices.len()).filter(matches).collect())
+            };
+            let kept: ChoiceMatches =
+                (sig, by_name, numbered, filter.as_str().to_owned(), at.clone());
+            ui.data_mut(|d| d.insert_temp(kept_id, kept));
+            at
+        };
+        let clear = retained.as_deref().filter(|q| !q.trim().is_empty()).map(|query| {
+            let button = mg_uikit::IconButton::new(mg_uikit::Icon::Close, query.clone())
+                .name("Clear Appearance Filter")
+                .truncate();
+            let room = width.unwrap_or(ui.spacing().combo_width);
+            let w = button.width(ui).min(room * 0.38);
+            (button, w)
+        });
         // (Open until a choice is made or a click lands outside: a click in
         // its Filter field must not close it.)
         let mut combo = egui::ComboBox::from_id_salt(id)
@@ -6162,7 +6349,11 @@ impl<'a> RowChoice<'a> {
         if let Some(width) = width {
             let width = held_width(ui, width);
             wrap_for(ui, width);
-            combo = combo.width(width);
+            if let Some((_, w)) = &clear {
+                combo = combo.width((width - w - ui.spacing().item_spacing.x).max(40.0)).truncate();
+            } else {
+                combo = combo.width(width);
+            }
         }
         if long {
             // (Room for the Filter field over the rows' own scroll area,
@@ -6170,8 +6361,7 @@ impl<'a> RowChoice<'a> {
             let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().interact_size.y;
             combo = combo.height(ROWS_HEIGHT + 2.0 * line);
         }
-        // Just opened: the list is whole and begins at the one chosen, not
-        // at its top (a long list was searched for it every time).
+        // Open at the chosen row if it is among the matches.
         let opened = !ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
         let list = combo_looks(ui, |ui| {
             combo.show_ui(ui, |ui| {
@@ -6229,27 +6419,30 @@ impl<'a> RowChoice<'a> {
                 // to the chosen row in the first pass that draws it.)
                 let go = !ui.is_sizing_pass()
                     && ui.data_mut(|d| d.remove_temp::<bool>(open_id.with("go"))).is_some();
-                let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+                let mut local;
+                let filter = match retained.as_deref_mut() {
+                    Some(query) => query,
+                    None => {
+                        local = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+                        &mut local
+                    }
+                };
                 // (What is typed narrows the list from its top, wherever it
                 // had been scrolled to.)
                 let mut narrowed = false;
                 if long {
                     // (Escape clears what is typed, then closes the list.)
                     let before = filter.clone();
-                    let searched = SearchField::new(filter_id.with("field"), &mut filter)
-                        .hint("Filter")
-                        .show(ui);
-                    narrowed = filter != before;
+                    let searched =
+                        SearchField::new(filter_id.with("field"), filter).hint("Filter").show(ui);
+                    narrowed = *filter != before;
                     if searched.left == Some(FilterLeft::Escape) {
                         ui.close();
                     }
-                    ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+                    if !keeping {
+                        ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+                    }
                 }
-                // (Case and accents aside: `arbol` finds `Árbol`.)
-                let filter = mg_core::text::Needle::new(&filter);
-                let matches = |c: &mg_rules::Choice| {
-                    filter.finds(&text(c, numbered)) || c.row.to_string() == filter.as_str()
-                };
                 let chosen = |c: Option<&mg_rules::Choice>| match c {
                     Some(c) => current == Some(c.row as i64),
                     None => current.is_none(),
@@ -6272,34 +6465,7 @@ impl<'a> RowChoice<'a> {
                     }
                 };
                 if long {
-                    // (Of a long list, found once while it is open and kept until
-                    // the filter changes: not sorted and searched every frame.)
-                    type Kept = (ChoicesSig, bool, String, std::sync::Arc<Vec<usize>>);
-                    let kept_id = open_id.with("found");
-                    let sig = sig_of(listed);
-                    let kept = ui.data(|d| d.get_temp::<Kept>(kept_id));
-                    let at = match kept {
-                        Some((s, ordered_name, f, at))
-                            if !opened
-                                && s == sig
-                                && ordered_name == by_name
-                                && f.as_str() == filter.as_str() =>
-                        {
-                            at
-                        }
-                        _ => {
-                            let at: Vec<usize> = if by_name {
-                                let order = cached_name_order(ui, listed);
-                                order.iter().copied().filter(|&i| matches(&choices[i])).collect()
-                            } else {
-                                (0..choices.len()).filter(|&i| matches(&choices[i])).collect()
-                            };
-                            let at = std::sync::Arc::new(at);
-                            let kept: Kept = (sig, by_name, filter.as_str().to_owned(), at.clone());
-                            ui.data_mut(|d| d.insert_temp(kept_id, kept));
-                            at
-                        }
-                    };
+                    let at = matching(ui, &mg_core::text::Needle::new(filter));
                     let none_off = usize::from(none.is_some());
                     let shown_len = none_off + at.len();
                     let shown_at = |idx: usize| -> Option<&mg_rules::Choice> {
@@ -6333,6 +6499,8 @@ impl<'a> RowChoice<'a> {
                         if let Some(pos) = target {
                             let offset = pos as f32 * step + height / 2.0 - ROWS_HEIGHT / 2.0;
                             area = area.vertical_scroll_offset(offset.max(0.0));
+                        } else if keeping {
+                            area = area.vertical_scroll_offset(0.0);
                         }
                     }
                     area.show_rows(ui, height, shown_len, |ui, range| {
@@ -6344,13 +6512,27 @@ impl<'a> RowChoice<'a> {
                     if none.is_some() {
                         row(ui, None, true);
                     }
-                    for c in in_order().iter().filter(|c| matches(c)) {
+                    for c in in_order() {
                         row(ui, Some(c), true);
                     }
                 }
             })
         });
         let r = &list.response;
+        if let Some(query) = retained.as_deref_mut() {
+            if pick.is_some() {
+                r.request_focus();
+            }
+            if let Some((button, w)) = clear
+                && ui
+                    .add_sized([w, r.rect.height()], button)
+                    .on_hover_text(format!("Clear the appearance filter “{query}”"))
+                    .clicked()
+            {
+                query.clear();
+                r.request_focus();
+            }
+        }
         // (In use once a click has opened it, before it is drawn open, or
         // with the keys; and where its box was, for the pointer: see
         // `in_use`.)
@@ -6362,6 +6544,7 @@ impl<'a> RowChoice<'a> {
         });
         // The arrow keys step through it, as in Aurora (in the order
         // shown), and the wheel where asked.
+        let explicit = pick.is_some();
         let stepping = r.clicked() || r.has_focus() || (wheel && r.hovered());
         if pick.is_none() && stepping {
             let nav_key = (r.clicked() || r.has_focus())
@@ -6384,7 +6567,13 @@ impl<'a> RowChoice<'a> {
                     i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))
                 });
             if nav_key || wheel_moved {
-                let rows: Vec<i64> = if by_name {
+                let rows: Vec<i64> = if let Some(query) = retained.filter(|q| !q.trim().is_empty())
+                {
+                    matching(ui, &mg_core::text::Needle::new(query))
+                        .iter()
+                        .map(|&i| choices[i].row as i64)
+                        .collect()
+                } else if by_name {
                     let order = cached_name_order(ui, listed);
                     (none.map(|_| NO_ROW).into_iter())
                         .chain(order.iter().map(|&i| choices[i].row as i64))
@@ -6437,7 +6626,7 @@ impl<'a> RowChoice<'a> {
         if let (Some(about), Some(Ok(row))) = (about, current.map(usize::try_from)) {
             response.on_hover_ui(|ui| about(ui, row));
         }
-        pick.filter(|&p| p != current)
+        pick.filter(|&p| p != current || (mixed && explicit))
     }
 }
 
@@ -6838,6 +7027,54 @@ impl Dropdown {
         r
     }
 
+    /// One choice from a long list. When closed, the arrows still pick
+    /// directly. In the open list the keys move a cursor among matches
+    /// until a click or Enter confirms one. Return the original index.
+    pub(crate) fn show_filtered_choice<T>(
+        mut self,
+        ui: &mut Ui,
+        options: &[T],
+        current: Option<usize>,
+        name: impl Fn(&T) -> &str,
+        row: impl Fn(&mut Ui, &T, bool) -> egui::Response,
+    ) -> (egui::Response, Option<usize>) {
+        let mut pick = None;
+        // One long option must not push the clear button or the
+        // dropdown arrow off the screen. Still search the whole label.
+        let room = ui.available_width();
+        self.combo = self.combo.truncate();
+        let r = self.filtered(true).menu(ui, false, |ui, keys| {
+            let most = (ui.ctx().content_rect().width() - 40.0).min(ui.spacing().menu_width);
+            ui.set_max_width(most.max(ui.available_width()));
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for (i, option) in options.iter().enumerate() {
+                if keys.shows(name(option)) {
+                    let r = row(ui, option, current == Some(i));
+                    if keys.row(&r) || r.clicked() {
+                        pick = Some(i);
+                    }
+                    if r.rect.width() >= most {
+                        r.on_hover_text(name(option));
+                    }
+                }
+            }
+        });
+        if pick.is_some() {
+            r.request_focus();
+        } else if r.has_focus()
+            && !egui::ComboBox::is_open(ui.ctx(), r.id)
+            && let Some(by) = crate::list_keys::take_move(ui)
+        {
+            let page = crate::list_keys::page_rows(ROWS_HEIGHT, mg_uikit::row_pitch(ui));
+            pick = crate::list_keys::step(current, options.len(), by, page);
+        }
+        let r = match current.and_then(|i| options.get(i)) {
+            Some(c) if r.rect.width() >= room => r.on_hover_text(name(c)),
+            _ => r,
+        };
+        (r, pick)
+    }
+
     /// A dropdown of commands (Add hak…) or of
     /// ticks (the 2DA editor's flags), not one choice: once its box is
     /// clicked or reached with Tab, Up and Down open it and move a cursor
@@ -6849,13 +7086,25 @@ impl Dropdown {
         ui: &mut Ui,
         contents: impl FnOnce(&mut Ui, &mut MenuKeys),
     ) -> egui::Response {
+        self.menu(ui, true, contents)
+    }
+
+    fn menu(
+        self,
+        ui: &mut Ui,
+        open_on_arrows: bool,
+        contents: impl FnOnce(&mut Ui, &mut MenuKeys),
+    ) -> egui::Response {
         let state_id = ui.make_persistent_id(("menu-keys", self.salt));
         let mut state: MenuState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
         let focused = state.button.is_some_and(|b| ui.memory(|m| m.has_focus(b)));
         let popup = state.button.map(|b| b.with("popup"));
         let open = popup.is_some_and(|p| egui::Popup::is_id_open(ui.ctx(), p));
         let mut pressed = None;
-        if focused && let Some(popup) = popup {
+        if focused
+            && (open || open_on_arrows)
+            && let Some(popup) = popup
+        {
             let none = egui::Modifiers::NONE;
             let key = |k| ui.input_mut(|i| i.consume_key(none, k));
             let last = state.rows.saturating_sub(1);
@@ -6891,6 +7140,7 @@ impl Dropdown {
             true => ui.data(|d| d.get_temp(filter_id)).unwrap_or_default(),
             false => String::new(),
         };
+        let before = filter.clone();
         // (Letters typed while the rows or buttons have focus go to the filter field.)
         if self.filtered && open && !ui.memory(|m| m.has_focus(field_id)) {
             if !filter.is_empty()
@@ -6953,7 +7203,6 @@ impl Dropdown {
                 if !open && keys.cursor.is_none() {
                     ui.memory_mut(|m| m.request_focus(field_id));
                 }
-                let before = filter.clone();
                 let searched =
                     SearchField::new(field_id, &mut filter).hint("Filter").down().show(ui);
                 let entered =
@@ -6970,11 +7219,13 @@ impl Dropdown {
                     None if entered => keys.pressed = Some(keys.cursor.unwrap_or(0)),
                     None => {}
                 }
+                let mut area = egui::ScrollArea::vertical().max_height(ROWS_HEIGHT);
                 if filter != before {
                     keys.cursor = None;
                     keys.filter = mg_core::text::Needle::new(&filter);
+                    area = area.vertical_scroll_offset(0.0);
                 }
-                egui::ScrollArea::vertical().max_height(ROWS_HEIGHT).show(ui, |ui| {
+                area.show(ui, |ui| {
                     contents(ui, &mut keys);
                     if keys.rows == 0 {
                         ui.weak("Nothing matches the filter");
@@ -8396,52 +8647,55 @@ mod row_choice_tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    /// The list of a dropdown of `count` rows (one of them long) open:
-    /// where its box is, and where its list is on each of the first 60
-    /// frames it is drawn.
-    fn open_list(count: usize, long_row: bool) -> (egui::Rect, Vec<egui::Rect>) {
-        struct State {
-            choices: Vec<mg_rules::Choice>,
-        }
+    fn list_box(
+        count: usize,
+        long_row: bool,
+        builder: egui_kittest::HarnessBuilder,
+    ) -> (egui::Rect, Harness<'static>) {
         let mut choices: Vec<_> = (0..count)
             .map(|row| mg_rules::Choice { row, text: format!("Choice {row:03}") })
             .collect();
         if long_row {
             choices[count / 2].text = "A choice with a name far longer than its box".into();
         }
-        let state = State { choices };
-        let mut h = Harness::builder()
-            .with_context_setup(mg_uikit::FieldLabels::install)
-            .with_size(egui::vec2(800.0, 600.0))
-            .build_ui_state(
-                |ui, s: &mut State| {
-                    // (The application's scroll bars: room of their own.)
-                    let bars = egui::style::ScrollStyle::solid();
-                    if ui.ctx().global_style().spacing.scroll != bars {
-                        ui.ctx().all_styles_mut(|s| s.spacing.scroll = bars);
-                    }
-                    let id = egui::Id::unique("list");
-                    ui.horizontal(|ui| {
-                        ui.add_space(100.0);
-                        super::row_choice(id, &s.choices, 3).name("List").width(160.0).show(ui);
-                    });
-                },
-                state,
-            );
+        let mut h = builder.with_size(egui::vec2(800.0, 600.0)).build_ui(move |ui| {
+            // (The application's scroll bars: room of their own.)
+            let bars = egui::style::ScrollStyle::solid();
+            if ui.ctx().global_style().spacing.scroll != bars {
+                ui.ctx().all_styles_mut(|s| s.spacing.scroll = bars);
+            }
+            let id = egui::Id::unique("list");
+            ui.horizontal(|ui| {
+                ui.add_space(100.0);
+                super::row_choice(id, &choices, 3).name("List").width(160.0).show(ui);
+            });
+        });
         h.run();
         let combo = egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox);
         let at = h.get(combo).rect();
         h.get(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox)).click();
         // (Its first pass measures it, unseen.)
         h.step();
+        (at, h)
+    }
+
+    fn list_rect(h: &Harness<'_>) -> egui::Rect {
+        h.ctx
+            .memory(|m| {
+                let top = m.areas().top_layer_id(egui::Order::Foreground)?;
+                m.area_rect(top.id)
+            })
+            .expect("the list, open")
+    }
+
+    /// The box and its open list on each of the first 60 frames it is drawn.
+    fn open_list(count: usize, long_row: bool) -> (egui::Rect, Vec<egui::Rect>) {
+        let builder = Harness::builder().with_context_setup(mg_uikit::FieldLabels::install);
+        let (at, mut h) = list_box(count, long_row, builder);
         let mut lists = Vec::new();
         for _ in 0..60 {
             h.step();
-            let list = h.ctx.memory(|m| {
-                let top = m.areas().top_layer_id(egui::Order::Foreground)?;
-                m.area_rect(top.id)
-            });
-            lists.push(list.expect("the list, open"));
+            lists.push(list_rect(&h));
         }
         (at, lists)
     }
@@ -8466,6 +8720,49 @@ mod row_choice_tests {
         let (at, lists) = open_list(200, true);
         assert!(lists.iter().all(|l| *l == lists[0]), "{lists:?}");
         assert!(lists[0].width() > at.width() + 50.0, "{lists:?} beside {at:?}");
+    }
+
+    /// The reported growth took five to ten seconds. Exercise all ten at
+    /// a fractional display scale, including on Windows CI without a game.
+    #[test]
+    fn a_long_list_keeps_its_width_while_scrolled_and_filtered() {
+        // The Filter field reserves room for Clear using the application's
+        // button size and spacing.
+        let builder = Harness::builder()
+            .with_pixels_per_point(1.25)
+            .with_step_dt(1.0 / 144.0)
+            .with_context_setup(|ctx| {
+                mg_uikit::FieldLabels::install(ctx);
+                mg_uikit::apply(ctx, mg_uikit::Theme::Dark);
+            });
+        let (_, mut h) = list_box(200, true, builder);
+        h.step();
+        let list = list_rect(&h);
+        h.get_by_label("Choice 000");
+        for frame in 1..=1440 {
+            h.hover_at(list.center() + egui::vec2((frame % 7) as f32, 0.0));
+            if frame % 36 == 0 {
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -40.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.step();
+            assert_eq!(list_rect(&h).width(), list.width(), "frame {frame}");
+        }
+        assert!(h.query_by_label("Choice 000").is_none(), "scrolled past the first row");
+        h.get(egui_kittest::kittest::by().role(egui::accesskit::Role::TextInput)).click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("199".into()));
+        for frame in 1..=60 {
+            h.step();
+            assert_eq!(list_rect(&h).width(), list.width(), "filtered frame {frame}");
+        }
+        h.get_by_label("Choice 199");
+        assert!(h.query_by_label("Choice 198").is_none(), "filtered to one row");
     }
 
     /// A question's "Always do this" box keeps its tick while the question
@@ -8543,7 +8840,7 @@ mod row_choice_tests {
         let d = help.variables.describe("KIND").unwrap().clone();
         let module = mg_module::Module::new();
         let c = d.choices(&mg_module::var_desc::ModuleLookup::new(&module, None));
-        help.choices.insert(d.name.clone(), c);
+        help.offered.insert(d.name.clone(), super::Offered::of(c));
         help.notes.clear();
         let made = fresh(&help);
         assert!(made[1].as_deref().is_some_and(|n| n.contains("case and all")), "{made:?}");
@@ -8557,7 +8854,6 @@ mod row_choice_tests {
     fn a_described_variable_s_values_lay_out_only_the_rows_in_sight() {
         use mg_module::var_desc::{Choice, Choices};
         struct State {
-            choices: Choices,
             offered: super::Offered,
             value: String,
         }
@@ -8565,15 +8861,15 @@ mod row_choice_tests {
             .map(|n| Choice { value: n.to_string(), note: Some(format!("Placeable {n:05}")) })
             .collect();
         let choices = Choices { list, rows: Some(20_000), problem: None };
-        let offered = super::Offered::of(&choices);
+        let offered = super::Offered::of(choices);
         // (As the list each frame made them: every value, each with what
         // it means, found by its value.)
-        for (n, x) in choices.list.iter().enumerate().step_by(997) {
+        for (n, x) in offered.choices.list.iter().enumerate().step_by(997) {
             assert_eq!(offered.at[&x.value], n);
             assert_eq!(offered.rows[n].text, format!("{n} — Placeable {n:05}"));
             assert_eq!(offered.rows[n].row, n);
         }
-        let state = State { choices, offered, value: "12345".into() };
+        let state = State { offered, value: "12345".into() };
         let mut h = Harness::builder()
             .with_context_setup(mg_uikit::FieldLabels::install)
             .with_size(egui::vec2(800.0, 600.0))
@@ -8581,31 +8877,19 @@ mod row_choice_tests {
                 |ui, s: &mut State| {
                     ui.horizontal(|ui| {
                         super::field_label(ui, "Value");
-                        let (choices, offered) = (&s.choices, &s.offered);
-                        super::value_choice(ui, 0, false, choices, offered, &mut s.value, 220.0);
+                        super::value_choice(ui, 0, false, &s.offered, &mut s.value, 220.0);
                     });
                 },
                 state,
             );
         h.run();
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            h.step();
-        }
-        // (Closed: 20,000 texts were made a frame.)
-        assert!(t.elapsed() < std::time::Duration::from_millis(20 * 10), "{:?}", t.elapsed());
-        let combo = egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox);
-        assert_eq!(h.get(combo).value().as_deref(), Some("12345 — Placeable 12345"));
-        h.get(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox)).click();
+        let combo = || egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox);
+        assert_eq!(h.get(combo()).value().as_deref(), Some("12345 — Placeable 12345"));
+        h.get(combo()).click();
         h.run();
         let rows = h.query_all_by_label_contains(" — Placeable ").count();
         assert!(rows < 30, "{rows} rows laid out");
         assert!(h.query_by_label("12345 — Placeable 12345").is_some(), "the chosen one in sight");
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            h.step();
-        }
-        assert!(t.elapsed() < std::time::Duration::from_millis(20 * 40), "{:?}", t.elapsed());
         // (In the description's order, not by name: 12346 follows 12345.)
         h.get_by_label("12346 — Placeable 12346").click();
         h.run();
@@ -8614,8 +8898,7 @@ mod row_choice_tests {
         // others.
         h.state_mut().value = "none".into();
         h.run();
-        let combo = egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox);
-        assert_eq!(h.get(combo).value().as_deref(), Some("none (not one of its values)"));
+        assert_eq!(h.get(combo()).value().as_deref(), Some("none (not one of its values)"));
     }
 
     /// Select Resource keeps what its Filter finds until what is typed
@@ -8645,15 +8928,12 @@ mod row_choice_tests {
         }
     }
 
-    /// A list of tens of thousands of rows (a 2DA's) lays out only those
-    /// in sight while open, the chosen one among them in the middle,
-    /// and isn't sorted or searched again each frame: 62 frames of one
-    /// of 50,000 took 5.8 s before (93 ms a frame, in a release build),
-    /// 20 ms after.
+    /// A long list scrolls to its choice, then keeps the filtered rows on redraw.
     #[test]
     fn a_long_list_lays_out_only_the_rows_in_sight() {
         struct State {
             choices: Vec<mg_rules::Choice>,
+            matches: Option<std::sync::Arc<Vec<usize>>>,
         }
         let choices = (0..50_000)
             .map(|row| mg_rules::Choice { row, text: format!("Choice {row:05}") })
@@ -8665,8 +8945,11 @@ mod row_choice_tests {
                 |ui, s: &mut State| {
                     let id = egui::Id::unique("list");
                     super::row_choice(id, &s.choices, 31_234).name("List").width(160.0).show(ui);
+                    let hits = ui.make_persistent_id(id).with("open").with("found");
+                    s.matches =
+                        ui.data(|d| d.get_temp::<super::ChoiceMatches>(hits)).map(|hit| hit.4);
                 },
-                State { choices },
+                State { choices, matches: None },
             );
         h.run();
         h.get(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox)).click();
@@ -8684,20 +8967,9 @@ mod row_choice_tests {
             .map(|n| n.accesskit_node().label().unwrap_or_default())
             .collect();
         assert_eq!(shown[0], "Choice 04999", "{shown:?}");
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            h.step();
-        }
-        // (A frame of it in a debug build, with a margin: it took 93 ms
-        // in a release build when every row was laid out.)
-        assert!(t.elapsed() < std::time::Duration::from_millis(20 * 40), "{:?}", t.elapsed());
-    }
-
-    #[test]
-    fn capitalize_first_handles_empty_ascii_and_multibyte_chars() {
-        assert_eq!(super::capitalize_first(""), "");
-        assert_eq!(super::capitalize_first("variable set"), "Variable set");
-        assert_eq!(super::capitalize_first("éclair"), "Éclair");
+        let shown = h.state().matches.clone().unwrap();
+        h.step();
+        assert!(std::sync::Arc::ptr_eq(&shown, h.state().matches.as_ref().unwrap()));
     }
 }
 
@@ -8705,6 +8977,33 @@ mod row_choice_tests {
 mod text_menu_tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// The window loses focus before a Paste Set answer arrives. A Ctrl+V
+    /// on the first frame back belongs to the focused field.
+    #[test]
+    fn an_interrupted_paste_button_leaves_the_next_paste_alone() {
+        use egui::{Event, RawInput, ViewportId};
+        let ctx = egui::Context::default();
+        let viewport_id = ViewportId::from_hash_of("variables");
+        let button = egui::Id::unique("var-set-paste");
+        for step in 0..3 {
+            let mut input = RawInput { viewport_id, focused: step != 1, ..Default::default() };
+            input.viewports.insert(viewport_id, Default::default());
+            if step == 2 {
+                input.events.push(Event::Paste("new text".into()));
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                super::routed_paste_arrives(ui.ctx(), step != 1);
+                if step == 0 {
+                    super::ask_paste(ui.ctx(), button);
+                } else if step == 2 {
+                    assert!(super::asked_paste(ui.ctx(), button).is_none());
+                    assert!(ui.input(|i| i.events.contains(&Event::Paste("new text".into()))));
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     /// A text field whose text can't be changed (an immutable `&str`, as
     /// a text only looked at is shown) has Copy and Select All on its

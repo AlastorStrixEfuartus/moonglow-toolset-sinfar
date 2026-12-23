@@ -45,15 +45,13 @@ struct Cli {
     /// Ignore the user directory (base game only).
     #[arg(long, global = true)]
     no_user_dir: bool,
-    /// Read the haks the user directory's userpatch.ini names, as the game
-    /// does (under the module and its haks, over override/), as Options ›
-    /// General's switch has the window read them.
+    /// Read the haks listed in the user directory's userpatch.ini, below
+    /// the module and its haks and above override/ (Options › Folders).
     #[arg(long, global = true)]
     userpatch: bool,
-    /// Read the Steam Workshop items subscribed to, as the game started
-    /// through Steam does (each one's override/ under the user's, its hak/
-    /// and tlk/ searched), as Options › General's switch has the window
-    /// read them.
+    /// Read subscribed Steam Workshop items as the game does through Steam
+    /// (Options › Folders). Search each item's override/ below the user's
+    /// and include its hak/ and tlk/ folders.
     #[arg(long, global = true)]
     workshop: bool,
     /// Don't follow the user directory's nwn.ini folder aliases (HAK=,
@@ -206,18 +204,25 @@ enum Cmd {
         /// With --fix, print the fixes it would make; change nothing.
         #[arg(long, requires = "fix")]
         dry_run: bool,
-        /// Run the checks of every plugin the project comes with (its
-        /// `plugins/`), not only those you allowed in Moonglow: for a
+        /// Run the checks of every script plugin the project comes with
+        /// (its `plugins/`), not only those you allowed in Moonglow: for a
         /// build pipeline, where nobody is asked. Without it, a project's
         /// plugin runs only as you allowed it (`.moonglow/user.toml`), and
-        /// one not allowed is said.
+        /// one not allowed is said. It never allows an external program,
+        /// which runs with your rights: `mg plugin allow PROJECT ID
+        /// --external` answers for one, by itself.
         #[arg(long)]
         allow_project_plugins: bool,
         /// Print how long each part of the check took, to stderr.
         #[arg(long)]
         timings: bool,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
-    /// Plugins: list them, check them, run one's command on a module.
+    /// Plugins: list them, check them, run one's command on a module. A script
+    /// plugin is sandboxed. An external program (API 0.17) is not: it runs with
+    /// your rights, so it is allowed by itself and never by a broad answer
+    /// (--yes, --allow-project-plugins, `plugin allow` of the project's scripts).
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
@@ -366,16 +371,17 @@ enum Cmd {
     /// as tools/locks.sh does: `mg lock hold quiet -- CMD` (the machine
     /// alone, for a timing run), `mg lock share quiet -- CMD` (an ordinary
     /// heavy run), `mg lock hold display -- CMD` (the off-screen display),
-    /// or a lock file by its name (`mg lock share --file PATH --name
-    /// library -- CMD`). It waits while the lock is held, saying so, up to
+    /// `mg lock hold gpu -- CMD` (one GPU slot), or a lock file by its name
+    /// (`mg lock share --file PATH --name library -- CMD`).
+    /// It waits while the lock is held, saying so, up to
     /// MOONGLOW_LOCK_WAIT seconds, and refuses past that with status 2;
     /// the command is told what is held (MOONGLOW_LOCKS_HELD).
     Lock(lock::LockArgs),
-    /// Run a module in the game's headless server (nwserver): privately
-    /// unless --public, on a scratch user directory unless --dir, its log
-    /// and console printed. What you type goes to the server's console
-    /// (`status`, `exit`…); `/restart` starts it again and `/quit` stops
-    /// it. With --json, each line printed is one JSON event.
+    /// Run a module in the game's dedicated server (nwserver), privately
+    /// unless --public, in a scratch user directory unless --dir. Read
+    /// its logs here. On Linux, type server commands here too. On Windows
+    /// the server has its own window. Type `/restart` to start it again
+    /// or `/quit` to stop. With --json, each line is one JSON event.
     Serve {
         /// A .mod, a module folder or a nasher project (packed for the
         /// server, which loads an archive only).
@@ -1058,6 +1064,8 @@ enum Cmd {
         /// A plugin's warning of the save stops it too, as a refusal does.
         #[arg(long)]
         strict: bool,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
     /// Build a nasher project's module: compile its scripts and pack its
     /// target as nasher does (filters, modName and the rest). Fails if a
@@ -1472,6 +1480,8 @@ enum Cmd {
         /// A plugin's warning of the save stops it too, as a refusal does.
         #[arg(long)]
         strict: bool,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
     /// Apply a file of edits (JSON: fields set and removed, list items
     /// inserted and removed, resources written and removed) to a module and
@@ -1489,6 +1499,8 @@ enum Cmd {
         /// A plugin's warning of the save stops it too, as a refusal does.
         #[arg(long)]
         strict: bool,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
 }
 
@@ -1538,9 +1550,10 @@ enum ModelCmd {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum PluginCmd {
-    /// List plugins and what each adds: its commands, checks, events and
-    /// settings. A folder is a plugin's own, or one that holds plugins'
-    /// folders.
+    /// List plugins and what each adds, including commands, checks,
+    /// material previews and settings. Give a plugin's folder or one
+    /// containing several plugins. For an external program the list gives
+    /// the digest of its files for `--allow-external ID=sha256:DIGEST`.
     List {
         folders: Vec<PathBuf>,
         /// Also the plugins this project comes with (a module folder, a
@@ -1560,15 +1573,23 @@ enum PluginCmd {
         #[arg(required_unless_present = "prune")]
         project: Option<PathBuf>,
         /// The plugins' ids (`mg plugin list --project` shows them); none:
-        /// every one of the project's.
+        /// every one of the project's scripts (never an external program).
         ids: Vec<String>,
         /// Keep them off.
         #[arg(long)]
         deny: bool,
+        /// Answer for ONE external program of the project (name its id): it
+        /// is not sandboxed and runs with your rights, so it is allowed by
+        /// itself, for its files, its interpreter and this project, kept
+        /// apart from the scripts' answers. Without this, an external
+        /// program is never allowed, not by naming it, and not among
+        /// "every one".
+        #[arg(long)]
+        external: bool,
         /// Instead, take out the answers kept for projects no longer on
         /// disk (a removed checkout or worktree), and list them. A project
         /// on a drive not mounted is not on disk either: mount it first.
-        #[arg(long, conflicts_with_all = ["project", "ids", "deny"])]
+        #[arg(long, conflicts_with_all = ["project", "ids", "deny", "external"])]
         prune: bool,
     },
     /// Check plugins: the manifest reads, and the code registers what it
@@ -1663,6 +1684,8 @@ enum PluginCmd {
         /// Print the edits it would make; change nothing.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
     /// Run a plugin's exporter on a module (API 0.6), as File › Export ›
     /// (its title) does: it writes the file OUT, or into the folder OUT
@@ -1721,6 +1744,8 @@ enum PluginCmd {
         /// a nasher project), in place of those the test files name.
         #[arg(long)]
         module: Option<PathBuf>,
+        #[command(flatten)]
+        pins: plugins::Pins,
     },
     /// Pack a plugin's folder into an archive to hand around (a zip that
     /// Install Plugin from File and `mg plugin install` take). Hidden
@@ -2228,7 +2253,13 @@ fn main() -> ExitCode {
         (Cmd::Search(a), Some((_, m))) => a.negated_from(m),
         _ => Ok(()),
     };
-    let result = order.and_then(|()| run(&cli)).and_then(|out| {
+    let result = order.and_then(|()| run(&cli)).and_then(|mut out| {
+        // (A signal that stopped a plugin's program ends `mg` with a failure, whatever else
+        // finished since.)
+        if plugins::interrupted() {
+            out.note("interrupted: a signal stopped a plugin's program");
+            out.failed = true;
+        }
         let failed = out.failed;
         out.print(json)?;
         Ok(failed)
@@ -2723,11 +2754,12 @@ fn run(cli: &Cli) -> Result<Output> {
             out.notes.splice(0..0, notes.notes);
             out
         }
-        Cmd::Set { module, resource, fields, remove, dry_run, plugins, strict } => {
+        Cmd::Set { module, resource, fields, remove, dry_run, plugins, strict, pins } => {
             let m = crate::open_module(module)?;
             let codepage = module_codepage(cli, &m);
             let mut notes = Output::default();
-            let guard = save_guard(cli, &m, plugins, &mut notes)?.map(|g| g.strict(*strict));
+            let guard = save_guard(cli, &m, plugins, &pins.allow_external, &mut notes)?
+                .map(|g| g.strict(*strict));
             let gi = install(cli).ok();
             let gi = gi.as_ref();
             let mut out =
@@ -2735,7 +2767,7 @@ fn run(cli: &Cli) -> Result<Output> {
             out.notes.splice(0..0, notes.notes);
             out
         }
-        Cmd::BakeWalkmesh { module, area, object, unbake, dry_run, plugins, strict } => {
+        Cmd::BakeWalkmesh { module, area, object, unbake, dry_run, plugins, strict, pins } => {
             let asked = bake::Asked {
                 module,
                 area,
@@ -2743,15 +2775,17 @@ fn run(cli: &Cli) -> Result<Output> {
                 unbake: *unbake,
                 dry_run: *dry_run,
                 plugins,
+                pins: &pins.allow_external,
                 strict: *strict,
             };
             bake::run(cli, &asked)?
         }
-        Cmd::Apply { module, edits, dry_run, plugins, strict } => {
+        Cmd::Apply { module, edits, dry_run, plugins, strict, pins } => {
             let m = crate::open_module(module)?;
             let codepage = module_codepage(cli, &m);
             let mut notes = Output::default();
-            let guard = save_guard(cli, &m, plugins, &mut notes)?.map(|g| g.strict(*strict));
+            let guard = save_guard(cli, &m, plugins, &pins.allow_external, &mut notes)?
+                .map(|g| g.strict(*strict));
             let gi = install(cli).ok();
             let gi = gi.as_ref();
             let mut out = edits::apply(m, edits, *dry_run, codepage, guard.as_ref(), gi)?;
@@ -2860,9 +2894,14 @@ fn run(cli: &Cli) -> Result<Output> {
             dry_run,
             allow_project_plugins,
             timings,
+            pins,
         } => {
             let fixes = Fixes { checks: fix, dry_run: *dry_run };
-            let plugins = plugins::Chosen { dirs: plugins, project: *allow_project_plugins };
+            let plugins = plugins::Chosen {
+                dirs: plugins,
+                project: *allow_project_plugins,
+                pins: &pins.allow_external,
+            };
             let mut times = mg_module::doctor::Timings::default();
             let started = std::time::Instant::now();
             let words: Vec<String> =
@@ -2884,14 +2923,18 @@ fn run(cli: &Cli) -> Result<Output> {
                 plugins::tidy(project, dirs, *dry_run)?
             }
             PluginCmd::Allow { prune: true, .. } => plugins::prune()?,
-            PluginCmd::Allow { project, ids, deny, .. } => {
+            PluginCmd::Allow { project, ids, deny, external, .. } => {
                 // (Clap requires a project without --prune.)
-                plugins::allow(project.as_deref().unwrap_or(Path::new(".")), ids, *deny)?
+                let project = project.as_deref().unwrap_or(Path::new("."));
+                plugins::allow(project, ids, *deny, *external)?
             }
             // (A plugin that reads no game data needs no game.)
-            PluginCmd::Test { plugin, module } => {
-                plugins::test(install(cli).ok().as_ref(), plugin, module.as_deref())?
-            }
+            PluginCmd::Test { plugin, module, pins } => plugins::test(
+                install(cli).ok().as_ref(),
+                plugin,
+                module.as_deref(),
+                &pins.allow_external,
+            )?,
             PluginCmd::Run {
                 module,
                 plugin,
@@ -2909,6 +2952,7 @@ fn run(cli: &Cli) -> Result<Output> {
                 yes,
                 setting,
                 dry_run,
+                pins,
             } => {
                 let host = plugins::CliHost::new(answer, answers.as_deref(), file, *yes)?;
                 // (A plugin that reads no game data needs no game.)
@@ -2936,6 +2980,7 @@ fn run(cli: &Cli) -> Result<Output> {
                     settings: setting,
                     was: was.as_deref(),
                     by: by.as_deref(),
+                    pins: &pins.allow_external,
                 };
                 plugins::run(gi.as_ref(), module, plugin, &what, host, hak_dir, *dry_run)?
             }
@@ -3298,12 +3343,7 @@ fn run(cli: &Cli) -> Result<Output> {
                     ..Default::default()
                 },
             };
-            let resman = |m: &Module, notes: &mut Vec<String>| {
-                let mut out = Output::default();
-                let rm = module_resman_as(&gi, m, &mut out, !*no_nwsync)?;
-                notes.append(&mut out.notes);
-                Ok(rm)
-            };
+            let resman = test_resman(&gi, !*no_nwsync);
             let ran = test::run(&gi, &config, resman, &mut |line| {
                 if *log {
                     eprintln!("{line}");
@@ -3351,18 +3391,15 @@ fn run(cli: &Cli) -> Result<Output> {
             },
             Codepage::default(),
         )?,
-        Cmd::TlkDiff { a, b, base, output, lines, prefer } => diff::tlk(
-            &diff::Args {
-                a,
-                b,
-                base: base.as_ref(),
-                output: output.as_ref(),
-                changes: lines.as_ref(),
-                prefer: prefer.as_deref(),
-                resource: None,
-            },
-            Codepage::default(),
-        )?,
+        Cmd::TlkDiff { a, b, base, output, lines, prefer } => diff::tlk(&diff::Args {
+            a,
+            b,
+            base: base.as_ref(),
+            output: output.as_ref(),
+            changes: lines.as_ref(),
+            prefer: prefer.as_deref(),
+            resource: None,
+        })?,
         Cmd::MergeGff { base, ours, theirs, prefer, output, path, project } => {
             merge::merge_gff(&merge::Args {
                 base,
@@ -4141,7 +4178,7 @@ fn run(cli: &Cli) -> Result<Output> {
             // (The project's plugins asked, then the files copied, last,
             // just before the save: a refusal copies nothing.)
             let mut out = Output::default();
-            let guard = save_guard(cli, &m, &[], &mut out)?;
+            let guard = save_guard(cli, &m, &[], &[], &mut out)?;
             if let Some(g) = &guard {
                 g.before(&was, &m, &mut out)?;
             }
@@ -4158,7 +4195,6 @@ fn run(cli: &Cli) -> Result<Output> {
             out
         }
         Cmd::Minimap { .. } => cmd_minimap(cli)?,
-        Cmd::Find { palette_group, .. } if !palette_group.is_empty() => cmd_find_palette(cli)?,
         Cmd::Find { .. } => cmd_find(cli)?,
         Cmd::Nwsync { .. } => cmd_nwsync(cli)?,
         Cmd::NwsyncStatus { source, online } => nwsync_read::status(cli, source, *online)?,
@@ -4451,6 +4487,18 @@ fn cmd_pack(cli: &Cli, dir: &Path, archive: &Path, compile_models: bool) -> Resu
     Ok(out)
 }
 
+fn test_resman(
+    gi: &GameInstall,
+    nwsync: bool,
+) -> impl Fn(&Module, &mut Vec<String>) -> Result<ResMan> {
+    move |m, notes| {
+        let mut out = Output::default();
+        let rm = module_resman_as(gi, m, &mut out, nwsync)?;
+        notes.append(&mut out.notes);
+        Ok(rm)
+    }
+}
+
 fn cmd_watch(cli: &Cli) -> Result<Output> {
     use serde_json::json;
     let Cmd::Watch {
@@ -4474,7 +4522,8 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
     let name = serve::module_name(project);
     // (Held while it runs: another server of the project takes
     // another.)
-    let scratch = (*serve && dir.is_none()).then(|| serve::run_dir("serve", project));
+    let scratch =
+        (*serve && dir.is_none()).then(|| serve::run_dir("serve", project)).transpose()?;
     let server_dir = serve.then(|| {
         let dir = dir.clone().or_else(|| scratch.as_ref().map(|s| s.dir.clone()));
         let dir = dir.expect("one or the other");
@@ -4563,12 +4612,7 @@ fn cmd_watch(cli: &Cli) -> Result<Output> {
                 ..Default::default()
             },
         };
-        let resman = |m: &Module, notes: &mut Vec<String>| {
-            let mut out = Output::default();
-            let rm = module_resman_as(&gi, m, &mut out, !*no_nwsync)?;
-            notes.append(&mut out.notes);
-            Ok(rm)
-        };
+        let resman = test_resman(&gi, !*no_nwsync);
         match test::run_on(&gi, &config, w.module().clone(), resman, &mut |_| {}) {
             Ok(ran) => {
                 let mut v = ran.json();
@@ -5158,6 +5202,27 @@ fn cmd_import(
     Ok(out)
 }
 
+/// Refuse a batch export before writing its first file. Avoid even probing
+/// the destination on a dry run or when overwriting was requested.
+fn check_overwrites<S: std::borrow::Borrow<str>>(
+    dir: &Path,
+    names: impl Iterator<Item = S>,
+    overwrite: bool,
+) -> Result<()> {
+    if !overwrite {
+        let existing: Vec<_> = names.filter(|name| dir.join(name.borrow()).exists()).collect();
+        if !existing.is_empty() {
+            bail!(
+                "{} has {} of these files already ({}): --force writes over them",
+                dir.display(),
+                existing.len(),
+                existing.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_minimap(cli: &Cli) -> Result<Output> {
     use mg_core::ResRef;
     use serde_json::json;
@@ -5228,16 +5293,7 @@ fn cmd_minimap(cli: &Cli) -> Result<Output> {
         if areas.is_empty() && failed.is_empty() {
             bail!("name the areas, or pass --all for every one");
         }
-        let existing: Vec<String> =
-            (areas.iter()).map(|a| format!("{a}.png")).filter(|f| dir.join(f).exists()).collect();
-        if !existing.is_empty() && !force {
-            bail!(
-                "{} has {} of these files already ({}): --force writes over them",
-                dir.display(),
-                existing.len(),
-                existing.join(", ")
-            );
-        }
+        check_overwrites(dir, areas.iter().map(|a| format!("{a}.png")), *force)?;
         std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         let mut written = Vec::new();
         for area in areas {
@@ -5279,30 +5335,21 @@ fn cmd_minimap(cli: &Cli) -> Result<Output> {
     Ok(out)
 }
 
-fn cmd_find_palette(cli: &Cli) -> Result<Output> {
-    let Cmd::Find { module, types, name, resref, palette_group: specs, .. } = &cli.cmd else {
-        unreachable!()
-    };
-    let m = crate::open_module(module)?;
-    let types = parse_types(
-        types,
-        |t| mg_rules::ObjectKind::from_restype(t).is_some(),
-        "a blueprint type (utc, utp, …)",
-    )?;
-    let mut notes = Output::default();
-    let game = game_data_if_any(cli, &m, &mut notes)
-        .context("a palette group's blueprints are read from the palettes, with the game's data")?;
-    let mut out =
-        palette_group_found(&m, &game, specs, &types, name.as_deref(), resref.as_deref())?;
-    out.notes.splice(0..0, notes.notes);
-    project_file_notes(&m, &mut out);
-    Ok(out)
-}
-
 fn cmd_find(cli: &Cli) -> Result<Output> {
     use serde_json::json;
-    let Cmd::Find { module, types, tag, name, resref, area, placed, blueprints, fields, .. } =
-        &cli.cmd
+    let Cmd::Find {
+        module,
+        types,
+        tag,
+        name,
+        resref,
+        area,
+        placed,
+        blueprints,
+        fields,
+        palette_group,
+        ..
+    } = &cli.cmd
     else {
         unreachable!()
     };
@@ -5317,6 +5364,22 @@ fn cmd_find(cli: &Cli) -> Result<Output> {
     // none of its own, another language's where it has no English.)
     let mut notes = Output::default();
     let game = game_data_if_any(cli, &m, &mut notes);
+    if !palette_group.is_empty() {
+        let game = game.context(
+            "a palette group's blueprints are read from the palettes, with the game's data",
+        )?;
+        let mut out = palette_group_found(
+            &m,
+            &game,
+            palette_group,
+            &types,
+            name.as_deref(),
+            resref.as_deref(),
+        )?;
+        out.notes.splice(0..0, notes.notes);
+        project_file_notes(&m, &mut out);
+        return Ok(out);
+    }
     let cp = codepage_with(cli, &m, game.as_ref());
     let mut q = mg_module::query::Query {
         types,
@@ -5612,15 +5675,17 @@ fn save_guard(
     cli: &Cli,
     m: &Module,
     dirs: &[PathBuf],
+    pins: &[String],
     out: &mut Output,
 ) -> Result<Option<plugins::SaveGuard>> {
-    // (Only a module of a project has plugins of its own.)
+    // (Only a module of a project has plugins of its own. A pin without a plugin named
+    // is an error, said by the guard.)
     let project = m.location.as_ref().and_then(mg_module::project_file::ProjectFile::root_of);
-    if dirs.is_empty() && project.is_none() {
+    if dirs.is_empty() && project.is_none() && pins.is_empty() {
         return Ok(None);
     }
     let gi = install(cli).ok();
-    plugins::save_guard(gi.as_ref(), m, dirs, out)
+    plugins::save_guard(gi.as_ref(), m, dirs, pins, out)
 }
 
 /// Saves a module a command changed, as `mg set` saves: the project's own
@@ -5633,7 +5698,7 @@ fn save_guard(
 /// with `m.save()` wrote what the project's plugin refuses of another
 /// (the manual lists them, in Plugins).
 fn save_asked(cli: &Cli, was: &Module, m: &mut Module, out: &mut Output) -> Result<()> {
-    let guard = save_guard(cli, m, &[], out)?;
+    let guard = save_guard(cli, m, &[], &[], out)?;
     if let Some(g) = &guard {
         g.before(was, m, out)?;
     }
@@ -5652,7 +5717,7 @@ pub(crate) fn save_workspace_asked(
     out: &mut Output,
 ) -> Result<()> {
     ws.flush()?;
-    let Some(guard) = save_guard(cli, &ws.module, &[], out)? else {
+    let Some(guard) = save_guard(cli, &ws.module, &[], &[], out)? else {
         ws.save()?;
         return Ok(());
     };
@@ -6103,7 +6168,7 @@ fn make_fixes(
     if !fixed.is_empty() && !asked.dry_run {
         // (The project's own plugins asked first, as `mg set` asks them.)
         ws.flush()?;
-        let guard = plugins::save_guard(Some(gi), m, &[], out)?;
+        let guard = plugins::save_guard(Some(gi), m, &[], &[], out)?;
         if let Some(g) = &guard {
             g.before(m, &ws.module, out)?;
         }
@@ -6459,16 +6524,7 @@ fn model_files(
         (files.iter().filter(|f| every || !f.stock))
             .map(|f| (f.key.to_string(), f.origin.clone(), f.stock, None)),
     );
-    let existing: Vec<&str> =
-        chosen.iter().map(|f| f.0.as_str()).filter(|name| dir.join(name).exists()).collect();
-    if !existing.is_empty() && !force && !dry_run {
-        bail!(
-            "{} has {} of these files already ({}): --force writes over them",
-            dir.display(),
-            existing.len(),
-            existing.join(", ")
-        );
-    }
+    check_overwrites(dir, chosen.iter().map(|f| f.0.as_str()), force || dry_run)?;
     if !dry_run {
         std::fs::create_dir_all(dir)?;
     }
@@ -6545,16 +6601,7 @@ fn dialog_export_into(
         bail!("name the conversations (name.dlg), or pass --all for every one");
     }
     let file = |k: &ResKey| format!("{}.{}", k.resref, format.extensions()[0]);
-    let existing: Vec<String> =
-        keys.iter().map(file).filter(|name| dir.join(name).exists()).collect();
-    if !existing.is_empty() && !force {
-        bail!(
-            "{} has {} of these files already ({}): --force writes over them",
-            dir.display(),
-            existing.len(),
-            existing.join(", ")
-        );
-    }
+    check_overwrites(dir, keys.iter().map(file), force)?;
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
     let codepage = module_codepage(cli, m);
     let mut out = Output::default();

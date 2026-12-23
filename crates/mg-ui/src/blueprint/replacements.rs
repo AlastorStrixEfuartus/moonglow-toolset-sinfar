@@ -164,12 +164,10 @@ impl Pairs {
 const CHEST_SLOT: u32 = 0x2;
 
 /// Why a PLT texture has no replacement to pick.
-const PLT_WHY: &str = "A PLT, drawn in the object's colors. The replacement draws its texture as \
-                       it is.";
+const PLT_WHY: &str = "The replacement keeps its own colors instead of the object's PLT colors";
 
 /// Why a texture with a name longer than a resref has no replacement.
-const TOO_LONG: &str = "The model names it with more than 16 characters, which a replacement can't \
-                        name";
+const TOO_LONG: &str = "The original name exceeds the 16-character replacement limit";
 
 /// Said of an entry whose texture or animation the object's models don't have.
 const NOT_IN_THE_MODEL: &str = "not in the model";
@@ -607,8 +605,8 @@ pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
                         }
                         if row.of_model.is_none() {
                             ui.weak(format!("({NOT_IN_THE_MODEL})")).on_hover_text(
-                            "Its models don't have this texture. The replacement is kept as it is.",
-                        );
+                                "Keep the replacement even though the models lack this texture",
+                            );
                         } else if plt.is_some() {
                             ui.weak("PLT").on_hover_text(PLT_WHY);
                         }
@@ -958,10 +956,9 @@ fn list_game_textures(game: &mg_rules::GameData) -> Arc<Textures> {
     // ResRef sorted and made a name once: listed type by type, a
     // world's 135,000 textures took 36 ms.)
     let names = sorted_names(
-        (game.resman.layers().iter())
-            .flat_map(|l| l.container.keys())
-            .filter(|k| k.restype == ResType::DDS || k.restype == ResType::TGA)
-            .map(|k| k.resref),
+        (game.resman.keys_where(|_| true))
+            .filter(|(_, k)| k.restype == ResType::DDS || k.restype == ResType::TGA)
+            .map(|(_, k)| k.resref),
     );
     let icons = icon_prefixes(game);
     Arc::new(Textures::of(names, |name| {

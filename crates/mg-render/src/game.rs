@@ -303,6 +303,8 @@ pub(crate) struct Plan {
     /// Of those, the ones a draw's material alone decides (its textures,
     /// an MTR's parameters): written once into a material's template.
     material: Vec<(Member, Key)>,
+    /// Only stages with MTR parameters need a template per value set.
+    parameters: bool,
     /// And the draw's own (its transforms, colors, lights), each written
     /// as it is laid out where it is one of the usual kinds ([`Own`]).
     own: Vec<(Own, Member, Key)>,
@@ -364,7 +366,7 @@ fn fill_own(own: &[(Own, Member, Key)], f: &FrameValues, d: &DrawValues<'_>, out
             Own::Ambient => put_floats(out, m.offset, &d.ambient),
             Own::Diffuse => put_floats(out, m.offset, &d.diffuse),
             Own::Emissive => put_floats(out, m.offset, &d.emissive),
-            Own::Any => fill_member(m, key, f, d, &mut mv, out),
+            Own::Any => fill_member(m, key, &[], f, d, &mut mv, out),
         }
     }
 }
@@ -408,7 +410,9 @@ impl Plan {
             )
         });
         let own = own.into_iter().map(|(m, k)| (Own::of(&m, &k), m, k)).collect();
-        Plan { size: block.size, members, material, own }
+        let parameters =
+            material.iter().any(|(_, k)| matches!(k, Key::Param(_) | Key::ParamOr(..)));
+        Plan { size: block.size, members, material, parameters, own }
     }
 
     /// The bytes a draw of `n` bones fills of a bones block that holds
@@ -488,6 +492,14 @@ impl FrameValues {
     }
 }
 
+/// The values an instance supplies for this mesh's material.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaterialValues<'a> {
+    pub(crate) id: u32,
+    pub(crate) mtr: &'a str,
+    pub(crate) rows: &'a [mg_image::mtr::MaterialValue],
+}
+
 /// One draw's own values.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DrawValues<'a> {
@@ -514,8 +526,9 @@ pub(crate) struct DrawValues<'a> {
     pub(crate) bbox: (Vec3, Vec3),
     /// The MTR's parameters.
     pub(crate) params: &'a [(String, MtrParam)],
-    /// What the material is, as the renderer numbers it (with `params`,
-    /// all that its template of values is made of).
+    /// The instance's values over those parameters.
+    pub(crate) overrides: Option<MaterialValues<'a>>,
+    /// What the material is, as the renderer numbers it.
     pub(crate) material: u32,
     /// `m_texture`.
     pub(crate) texture_matrix: Mat4,
@@ -531,9 +544,24 @@ pub(crate) struct DrawValues<'a> {
 }
 
 impl DrawValues<'_> {
-    /// Its MTR's parameter of this name (any case).
+    /// The last matching override wins. Only a named override can
+    /// introduce a parameter the MTR itself did not declare.
     fn param(&self, name: &str) -> Option<&MtrParam> {
-        self.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p)
+        let base = self.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p);
+        let Some(values) = self.overrides else { return base };
+        values
+            .rows
+            .iter()
+            .rev()
+            .find(|row| {
+                row.name.eq_ignore_ascii_case(name)
+                    && match &row.material {
+                        Some(m) => m.eq_ignore_ascii_case(values.mtr),
+                        None => base.is_some(),
+                    }
+            })
+            .map(|row| &row.value)
+            .or(base)
     }
 }
 
@@ -594,7 +622,14 @@ fn pitch_yaw(eye: Vec3, target: Vec3) -> (f32, f32) {
 
 /// A member's value; `mv` the draw's model-view matrix once worked out
 /// (`m_mv`, `m_mvp` and `m_normal` all start from it).
-fn value<'a>(key: &Key, f: &FrameValues, d: &DrawValues<'a>, mv: &mut Option<Mat4>) -> Val<'a> {
+fn value<'a>(
+    key: &Key,
+    set: &[String],
+    ty: ValueType,
+    f: &FrameValues,
+    d: &DrawValues<'a>,
+    mv: &mut Option<Mat4>,
+) -> Val<'a> {
     use Key::*;
     let mut mv = || *mv.get_or_insert_with(|| f.view * d.world);
     match key {
@@ -666,17 +701,27 @@ fn value<'a>(key: &Key, f: &FrameValues, d: &DrawValues<'a>, mv: &mut Option<Mat
         AreaWeatherDensity => Val::F(f.environment.weather_density),
         BlendMode => Val::I(d.blend_mode),
         ParticleSoftness => Val::F(d.particle_softness),
-        Param(name) => d.param(name).map_or(Val::Zero, param_value),
-        ParamOr(name, declared) => param_value(d.param(name).unwrap_or(declared)),
+        Param(name) => d.param(name).map_or(Val::Zero, |p| param_value(p, ty)),
+        // A uniform keeps its initializer only until some MTR sets it on
+        // this pair of programs. An explicit value always wins.
+        ParamOr(name, declared) => match d.param(name) {
+            Some(v) => param_value(v, ty),
+            None if set.iter().any(|s| s.eq_ignore_ascii_case(name)) => Val::Zero,
+            None => param_value(declared, ty),
+        },
     }
 }
 
 /// An MTR parameter's value (or a uniform's declared one).
-fn param_value(p: &MtrParam) -> Val<'static> {
+/// An object's Type 2 `ShaderParams` supplies four floats even for a
+/// scalar uniform, which takes just `Float1`.
+fn param_value(p: &MtrParam, ty: ValueType) -> Val<'static> {
     match p {
         MtrParam::Int(i) => Val::I(*i),
-        MtrParam::Float(v) if v.len() == 1 => Val::F(v[0]),
-        MtrParam::Float(v) => Val::V(std::array::from_fn(|i| v.get(i).copied().unwrap_or(0.0))),
+        MtrParam::Float(v) if v.len() > 1 && matches!(ty, ValueType::Vector(..)) => {
+            Val::V(std::array::from_fn(|i| v.get(i).copied().unwrap_or(0.0)))
+        }
+        MtrParam::Float(v) => v.first().copied().map_or(Val::Zero, Val::F),
     }
 }
 
@@ -782,29 +827,21 @@ fn put_matrix(out: &mut [u8], at: u32, columns: u8, rows: u8, m: &[[f32; 4]; 4])
 
 /// Fills a block (`out`, zeroed, `plan.size` long) for a draw.
 pub(crate) fn fill(plan: &Plan, f: &FrameValues, d: &DrawValues<'_>, out: &mut [u8]) {
-    fill_members(&plan.members, f, d, out);
+    fill_members(&plan.members, &[], f, d, out);
 }
 
-/// Fills the members of a block's `members` for a draw.
-/// `members` with each uniform declared with a value that an MTR has set
-/// on these programs (`set`) read as an MTR parameter alone: zero where
-/// this draw's MTR doesn't set it ([`GameShaders::set_on`]).
-fn set_by_mtrs(members: &[(Member, Key)], set: &[String]) -> Vec<(Member, Key)> {
-    members
-        .iter()
-        .map(|(m, k)| match k {
-            Key::ParamOr(name, _) if set.iter().any(|s| s.eq_ignore_ascii_case(name)) => {
-                (m.clone(), Key::Param(name.clone()))
-            }
-            _ => (m.clone(), k.clone()),
-        })
-        .collect()
-}
-
-fn fill_members(members: &[(Member, Key)], f: &FrameValues, d: &DrawValues<'_>, out: &mut [u8]) {
+/// Fill from the original plan, consulting the pair's MTR declarations
+/// only where a shader initializer might apply ([`GameShaders::set_on`]).
+fn fill_members(
+    members: &[(Member, Key)],
+    set: &[String],
+    f: &FrameValues,
+    d: &DrawValues<'_>,
+    out: &mut [u8],
+) {
     let mut mv = None;
     for (m, key) in members {
-        fill_member(m, key, f, d, &mut mv, out);
+        fill_member(m, key, set, f, d, &mut mv, out);
     }
 }
 
@@ -813,12 +850,13 @@ fn fill_members(members: &[(Member, Key)], f: &FrameValues, d: &DrawValues<'_>, 
 fn fill_member(
     m: &Member,
     key: &Key,
+    set: &[String],
     f: &FrameValues,
     d: &DrawValues<'_>,
     mv: &mut Option<Mat4>,
     out: &mut [u8],
 ) {
-    let v = value(key, f, d, mv);
+    let v = value(key, set, m.ty, f, d, mv);
     if matches!(v, Val::Zero) {
         return;
     }
@@ -1005,8 +1043,8 @@ const FB_NAMES: [&str; 2] = ["texFBColor", "texFBDepth"];
 /// sampler, then the depth and its.
 const FB_BINDING: u32 = 7;
 
-/// The framebuffer's entries of group 1's layout: the colour filtered, the
-/// depth (`R32Float`) not.
+/// The framebuffer's entries of group 1's layout. Filter the color and
+/// read the depth at the nearest pixel (Depth32Float on GL, R32Float elsewhere).
 fn fb_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     let texture = |binding, filterable| wgpu::BindGroupLayoutEntry {
         binding,
@@ -1681,6 +1719,14 @@ struct Region {
 }
 
 impl Region {
+    /// Start with the material's bytes. Only the per-draw fields will change.
+    fn push_template(&mut self, template: &[u8]) -> (u32, &mut [u8]) {
+        debug_assert_eq!(template.len(), self.stride as usize);
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(template);
+        ((at / self.stride.max(1) as usize) as u32, &mut self.bytes[at..])
+    }
+
     /// Room for one more element, zeroed: its place and bytes.
     fn take(&mut self) -> (u32, &mut [u8]) {
         let at = self.bytes.len();
@@ -1774,6 +1820,44 @@ fn blocks_buffer(gpu: &Gpu, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
+/// Which pipelines can share the values of their draws. Two programs
+/// can have identical source yet disagree on a uniform's default. The
+/// client tracks which uniforms the materials set by the pair's names.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct ValuesKey {
+    vs: u64,
+    fs: u64,
+    no_discard: bool,
+    skinned: bool,
+    declared: Option<(String, String)>,
+}
+
+/// What determines the material bytes of a draw's uniform block.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct TemplateKey {
+    program: u32,
+    stage: u32,
+    material: u32,
+    /// The instance's value set, or 0 for the MTR alone.
+    values: u32,
+    /// Address in the original slots, kept for the life of the material.
+    mtr: usize,
+}
+
+impl TemplateKey {
+    fn new(program: u32, stage: usize, plan: &Plan, d: &DrawValues<'_>) -> Self {
+        // Only textures and alpha settings: the material alone decides.
+        // With overrides even two MTRs sharing the empty parameters slice
+        // can take different named values. Their names live in the slots.
+        let (values, mtr) = match (plan.parameters, d.overrides) {
+            (false, _) => (0, 0),
+            (true, Some(v)) => (v.id, v.mtr.as_ptr() as usize),
+            (true, None) => (0, d.params.as_ptr() as usize),
+        };
+        Self { program, stage: stage as u32, material: d.material, values, mtr }
+    }
+}
+
 /// The game's programs, their pipelines and the frame's blocks.
 #[derive(Debug)]
 pub(crate) struct GameShaders {
@@ -1824,15 +1908,12 @@ pub(crate) struct GameShaders {
     /// uploaded.
     regions: Vec<[Region; 4]>,
     /// Each program pair's values' number ([`GamePipeline::values`]).
-    /// (By the programs' text: [`Made`].)
-    value_ids: HashMap<(u64, u64, bool, bool), u32>,
+    value_ids: HashMap<ValuesKey, u32>,
     /// The places of the lights' values written this frame, by pipeline's
     /// values, stage and set (its number plus one: the particles', with
     /// none, `u32::MAX`, at 0); `u32::MAX` where not written.
     light_places: Vec<[Vec<u32>; 2]>,
-    /// What each material decides of a draw's values, by pipeline's
-    /// values, stage, material and MTR parameters.
-    templates: Fast<(u32, usize, u32, usize), Vec<u8>>,
+    templates: Fast<TemplateKey, Vec<u8>>,
     /// The MTR parameter names the materials read so far set on each
     /// custom pair ([`GameShaders::note_set`]). A uniform its programs
     /// declare with a value holds it until an MTR sets it on them, and
@@ -2606,7 +2687,12 @@ impl GameShaders {
             return;
         }
         self.groups.retain(|&(_, m), _| !gone.contains(&m));
-        self.templates.retain(|&(_, _, m, _), _| !gone.contains(&m));
+        self.templates.retain(|key, _| !gone.contains(&key.material));
+    }
+
+    /// Drop only the templates whose instance values are no longer drawn.
+    pub(crate) fn retain_values(&mut self, live: impl Fn(u32) -> bool) {
+        self.templates.retain(|key, _| key.values == 0 || live(key.values));
     }
 
     /// Forgets the bind groups that hold the materials' textures and
@@ -2880,20 +2966,26 @@ impl GameShaders {
                     }
                 }
                 self.next_id += 1;
-                let value_ids = &mut self.value_ids;
-                let next_values_id = &mut self.next_values_id;
-                let values = *value_ids
-                    .entry((key.vs, key.fs, key.key.no_discard, key.key.skinned))
-                    .or_insert_with(|| {
-                        *next_values_id += 1;
-                        *next_values_id
-                    });
                 let declared = b
                     .stages
                     .iter()
                     .filter_map(|s| s.draw.as_ref())
                     .any(|p| p.material.iter().any(|(_, k)| matches!(k, Key::ParamOr(..))))
                     .then(|| (key.key.vs.to_ascii_lowercase(), key.key.fs.to_ascii_lowercase()));
+                let value_ids = &mut self.value_ids;
+                let next_values_id = &mut self.next_values_id;
+                let values = *value_ids
+                    .entry(ValuesKey {
+                        vs: key.vs,
+                        fs: key.fs,
+                        no_discard: key.key.no_discard,
+                        skinned: key.key.skinned,
+                        declared: declared.clone(),
+                    })
+                    .or_insert_with(|| {
+                        *next_values_id += 1;
+                        *next_values_id
+                    });
                 Some(Arc::new(GamePipeline {
                     id: self.next_id,
                     content: key.key.content(),
@@ -2980,24 +3072,27 @@ impl GameShaders {
             self.light_places.resize_with(at + 1, Default::default);
         }
         let mut places = [0u32; 4];
-        let set = pipeline.declared.as_ref().and_then(|k| self.set_on.get(k));
+        let set = pipeline
+            .declared
+            .as_ref()
+            .and_then(|k| self.set_on.get(k))
+            .map_or(&[][..], Vec::as_slice);
         for (stage, plan) in pipeline.stages.iter().enumerate() {
             if let Some(p) = &plan.draw {
-                // (What the material decides, from its template: made the
-                // first time a draw of it is written.)
-                let key = (id, stage, d.material, d.params.as_ptr() as usize);
-                let template = self.templates.entry(key).or_insert_with(|| {
-                    let mut t = vec![0; p.size as usize];
-                    match set {
-                        Some(set) => fill_members(&set_by_mtrs(&p.material, set), f, d, &mut t),
-                        None => fill_members(&p.material, f, d, &mut t),
-                    }
-                    t
-                });
                 let r = &mut self.regions[at][stage];
                 r.stride = p.size;
-                let (at, out) = r.take();
-                out.copy_from_slice(template);
+                let (at, out) = if p.material.is_empty() {
+                    // Transforms and other per-draw fields alone.
+                    r.take()
+                } else {
+                    let key = TemplateKey::new(id, stage, p, d);
+                    let template = self.templates.entry(key).or_insert_with(|| {
+                        let mut t = vec![0; p.size as usize];
+                        fill_members(&p.material, set, f, d, &mut t);
+                        t
+                    });
+                    r.push_template(template)
+                };
                 fill_own(&p.own, f, d, out);
                 places[stage] = at;
             }
@@ -3772,6 +3867,26 @@ pub(crate) fn program_pair(
 mod tests {
     use std::collections::BTreeMap;
 
+    #[test]
+    fn material_templates_keep_the_offsets_and_bytes_of_each_draw() {
+        let mut r = super::Region { stride: 4, ..Default::default() };
+        let template = [7, 2, 3, 4];
+        for index in 0..4 {
+            let (at, bytes) = r.push_template(&template);
+            assert_eq!(at, index);
+            assert_eq!(bytes, &template);
+            bytes[0] = index as u8;
+        }
+        let (at, zero) = r.take();
+        assert_eq!(at, 4);
+        assert_eq!(zero, &[0; 4]);
+        assert_eq!(r.bytes, [0, 2, 3, 4, 1, 2, 3, 4, 2, 2, 3, 4, 3, 2, 3, 4, 0, 0, 0, 0]);
+        r.bytes.clear();
+        let (at, fresh) = r.push_template(&template);
+        assert_eq!(at, 0);
+        assert_eq!(fresh, &template);
+    }
+
     /// The game's script uniforms by `inc_scriptable`'s names, 1 to 16 the
     /// places 0 to 15, written once a frame; other names alike are an
     /// MTR's parameters, or zero as the frame's.
@@ -4397,7 +4512,7 @@ void main ()
             let size = plan.size as usize;
             let (mut quick, mut each) = (vec![0u8; size], vec![0u8; size]);
             fill_own(&plan.own, &f, d, &mut quick);
-            fill_members(&own, &f, d, &mut each);
+            fill_members(&own, &[], &f, d, &mut each);
             assert_eq!(quick, each);
             assert!(quick.iter().any(|&b| b != 0));
         }
@@ -4513,6 +4628,58 @@ void main ()
         let wind = m("areaGlobalWind").offset;
         assert!((f32_at(&out, wind) - std::f32::consts::SQRT_2).abs() < 1e-5);
         assert_eq!(f32_at(&out, wind + 8), 0.0);
+
+        // The same mesh under two sets of overrides. A stage reading
+        // only texture flags can still reuse one template for both.
+        let key = |stage: &Plan, id| {
+            let overrides = Some(MaterialValues { id, mtr: "cloth", rows: &[] });
+            TemplateKey::new(1, 0, stage, &DrawValues { overrides, ..d.clone() })
+        };
+        assert_ne!(key(&plan, 1), key(&plan, 2));
+        let mut flags = block;
+        flags.members.retain(|m| m.name == "texture0Bound");
+        let flags = Plan::new(&flags);
+        assert_eq!(flags.material.len(), 1);
+        assert_eq!(key(&flags, 1), key(&flags, 2));
+    }
+
+    /// A saved Type 2 ShaderParams entry supplies four floats even for a
+    /// scalar. Only the shader knows how many components to use.
+    #[test]
+    fn saved_shader_floats_follow_the_uniform_type() {
+        let fs = r#"
+#define SHADER_TYPE 2
+uniform float weight = 0.125;
+uniform int stepCount;
+uniform uint layer;
+uniform bool enabled;
+uniform vec4 tint;
+void main() {
+    gl_FragColor = enabled ? tint * weight : vec4(float(stepCount) + float(layer));
+}
+"#;
+        let src: BTreeMap<String, String> = [("fs_saved".into(), fs.into())].into();
+        let p =
+            mg_shader::compile("fs_saved", Stage::Fragment, &Preamble::default(), &src).unwrap();
+        let block = &p.reflection.uniforms[0];
+        let plan = Plan::declared(block, &p.defaults);
+        let at = |name: &str| block.member(name).unwrap().offset;
+        let tint = [0.25, 0.5, 0.75, 1.0];
+        let params = [
+            ("weight".into(), MtrParam::Float(vec![0.625, 0.0, 0.0, 0.0])),
+            ("stepCount".into(), MtrParam::Float(vec![-2.75, 1.0, 2.0, 3.0])),
+            ("layer".into(), MtrParam::Float(vec![3.75, 0.0, 0.0, 0.0])),
+            ("enabled".into(), MtrParam::Float(vec![1.0, 0.0, 0.0, 0.0])),
+            ("tint".into(), MtrParam::Float(tint.to_vec())),
+        ];
+        let d = DrawValues { params: &params, ..Default::default() };
+        let mut out = vec![0u8; plan.size as usize];
+        fill(&plan, &FrameValues::default().derive(), &d, &mut out);
+        assert_eq!(f32_at(&out, at("weight")), 0.625);
+        assert_eq!(i32_at(&out, at("stepCount")), -3);
+        assert_eq!(i32_at(&out, at("layer")), 4);
+        assert_eq!(i32_at(&out, at("enabled")), 1);
+        assert_eq!([0, 4, 8, 12].map(|i| f32_at(&out, at("tint") + i)), tint);
     }
 
     /// A uniform its program declares with a value holds it where the MTR
@@ -4581,31 +4748,16 @@ void main ()
         // (A sibling's MTR set `mggain` on these programs, not `MgTint`.)
         let set = vec!["mggain".to_string()];
         let mut out = vec![0u8; plan.size as usize];
-        fill_members(
-            &set_by_mtrs(&plan.material, &set),
-            &FrameValues::default().derive(),
-            &unset,
-            &mut out,
-        );
+        fill_members(&plan.material, &set, &FrameValues::default().derive(), &unset, &mut out);
         assert_eq!(f32_at(&out, m("MgGain")), 0.0, "set on the programs, unset here: zero");
         assert_eq!(f32_at(&out, m("MgTint")), 0.4, "set by no MTR: the declared value");
         // (A draw that sets it reads its own.)
         let params = vec![("MgGain".to_string(), MtrParam::Float(vec![0.8]))];
         let own = DrawValues { params: &params, ..Default::default() };
-        fill_members(
-            &set_by_mtrs(&plan.material, &set),
-            &FrameValues::default().derive(),
-            &own,
-            &mut out,
-        );
+        fill_members(&plan.material, &set, &FrameValues::default().derive(), &own, &mut out);
         assert_eq!(f32_at(&out, m("MgGain")), 0.8);
         // (Before any MTR sets it: the declared value.)
-        fill_members(
-            &set_by_mtrs(&plan.material, &[]),
-            &FrameValues::default().derive(),
-            &unset,
-            &mut out,
-        );
+        fill_members(&plan.material, &[], &FrameValues::default().derive(), &unset, &mut out);
         assert_eq!(f32_at(&out, m("MgGain")), 0.4);
     }
 

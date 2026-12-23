@@ -58,13 +58,8 @@ fn a_new_window_is_saved_and_passes_the_checks() {
     assert!(ok, "{checked}");
     assert_eq!((&checked["errors"], &checked["warnings"]), (&json!(0), &json!(0)));
     assert_eq!(checked["findings"], json!([]));
-}
 
-#[test]
-fn new_refuses_a_window_the_module_has_and_a_name_too_long() {
-    let path = module("mg-nui-refused");
-    let p = path.to_str().unwrap();
-    assert!(mg(None, &["new", p, "shop"]).0);
+    // A second request or an overlong name must leave the window alone.
     let before = std::fs::read(&path).unwrap();
     let (ok, again) = mg(None, &["new", p, "shop"]);
     assert!(!ok && again["error"].as_str().unwrap().contains("shop.jui"), "{again}");
@@ -132,7 +127,11 @@ fn validate_checks_a_window_of_any_name() {
 #[test]
 fn generate_writes_the_scripts_and_compiles_the_event_script() {
     let root = mg_testkit::corpus!();
-    let path = module("mg-nui-generate");
+    // Keep the path new even when the caller reuses the compile cache.
+    let made = module("mg-nui-generate");
+    let stamp = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let path = made.with_file_name(format!("fresh{stamp}.mod"));
+    std::fs::rename(&made, &path).unwrap();
     let p = path.to_str().unwrap();
     assert!(mg(None, &["new", p, "shop"]).0);
     let (ok, made) = mg(Some(&root), &["generate", p, "shop"]);
@@ -144,6 +143,25 @@ fn generate_writes_the_scripts_and_compiles_the_event_script() {
     let m = Module::open(&path).unwrap();
     assert!(m.contains(&key("shop_o.nss")) && m.contains(&key("shop_e.nss")));
     assert!(m.contains(&key("shop_e.ncs")) && !m.contains(&key("shop_o.ncs")));
+
+    // The compile command shares the event script's cache with generate.
+    let before = std::fs::read(&path).unwrap();
+    let out = output(Some(&root), &["--json", "compile", p]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let compiled: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // (The opener is looked at, an include: the event script is not.)
+    assert_eq!(
+        (&compiled["scripts"], &compiled["unchanged"]),
+        (&json!(1), &json!(1)),
+        "{compiled}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Generating the same window again does not save or change any bytes.
+    let (ok, again) = mg(Some(&root), &["generate", p, "shop"]);
+    assert!(ok, "{again}");
+    assert_eq!((&again["resources"], &again["saved"]), (&json!([]), &json!(false)));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 
     // For people: the resources and a summary on standard output, and
     // nothing on standard error.
@@ -249,20 +267,6 @@ fn a_rename_fails_when_a_script_that_opens_the_window_does_not_compile() {
     assert!(!m.contains(&key("my_broken.ncs")));
     let broken = String::from_utf8_lossy(m.get(&key("my_broken.nss")).unwrap()).into_owned();
     assert!(broken.contains("#include \"store_o\""), "{broken}");
-}
-
-#[test]
-fn a_second_generate_changes_nothing() {
-    let root = mg_testkit::corpus!();
-    let path = module("mg-nui-again");
-    let p = path.to_str().unwrap();
-    assert!(mg(None, &["new", p, "shop"]).0);
-    assert!(mg(Some(&root), &["generate", p, "shop"]).0);
-    let before = std::fs::read(&path).unwrap();
-    let (ok, again) = mg(Some(&root), &["generate", p, "shop"]);
-    assert!(ok, "{again}");
-    assert_eq!((&again["resources"], &again["saved"]), (&json!([]), &json!(false)));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[test]
@@ -381,30 +385,6 @@ fn a_script_that_includes_the_opener_and_fails_is_printed_and_the_window_is_buil
     m.save().unwrap();
     let (ok, made) = mg(Some(&root), &["generate", p, "shop"]);
     assert!(ok && made["failed"] == 0, "{made}");
-}
-
-/// What `mg nui generate` compiled, `mg compile` passes over: both keep
-/// what they compiled in one place.
-#[test]
-fn compile_passes_over_what_generate_compiled() {
-    let root = mg_testkit::corpus!();
-    // (A module no earlier run compiled: what is remembered goes by its path.)
-    let made = module("mg-nui-remembered");
-    let stamp = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-    let path = made.with_file_name(format!("fresh{stamp}.mod"));
-    std::fs::rename(&made, &path).unwrap();
-    let p = path.to_str().unwrap();
-    assert!(mg(None, &["new", p, "shop"]).0);
-    assert!(mg(Some(&root), &["generate", p, "shop"]).0);
-    let out = output(Some(&root), &["--json", "compile", p]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let compiled: Value = serde_json::from_slice(&out.stdout).unwrap();
-    // (The opener is looked at, an include: the event script is not.)
-    assert_eq!(
-        (&compiled["scripts"], &compiled["unchanged"]),
-        (&json!(1), &json!(1)),
-        "{compiled}"
-    );
 }
 
 /// A window whose events go to the module's own event script: generate
@@ -846,12 +826,69 @@ fn render_draws_a_window_into_a_png_at_its_scale() {
     };
     assert_eq!((&drawn["width"], &drawn["height"]), (&json!(840), &json!(480)));
     assert_eq!(png_size(&png), (840, 480));
-    // A window's file, at the size asked for.
-    let jui = crier_files("mg-nui-render-file");
-    let out = jui.with_file_name("crier.png");
-    let drawn = render(&[jui.to_str().unwrap(), "--size", "500x320", "-o", out.to_str().unwrap()]);
-    assert_eq!(drawn.unwrap()["window"], "crier");
-    assert_eq!(png_size(&out), (500, 320));
+}
+
+#[cfg(feature = "nui-preview")]
+#[test]
+fn render_refuses_a_missing_backend_before_writing_a_picture() {
+    mg_testkit::gpu::hold();
+    let file = crier_files("mg-nui-no-backend");
+    let png = file.with_extension("png");
+    let args = ["--json", "nui", "render", file.to_str().unwrap(), "-o", png.to_str().unwrap()];
+    let (flag, name) =
+        if cfg!(target_os = "macos") { ("dx12", "Direct3D 12") } else { ("metal", "Metal") };
+    let mut cmd = command(None, &args);
+    cmd.env_remove("WGPU_BACKEND").args(["--backend", flag]);
+    let (ok, answer) = crate::json_out(&mut cmd);
+    assert!(!ok && answer["error"].as_str().is_some_and(|s| s.contains(name)), "{answer}");
+    assert!(!png.exists());
+    for invalid in ["gl", "bogus"] {
+        let out = command(None, &args).args(["--backend", invalid]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--backend"));
+        assert!(!png.exists());
+    }
+    let out = output(None, &["nui", "layout", file.to_str().unwrap(), "--backend", "vulkan"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--backend"));
+}
+
+#[cfg(feature = "nui-preview")]
+#[test]
+fn render_draws_a_file_at_the_requested_size_and_honors_backend_overrides() {
+    mg_testkit::gpu::hold();
+    let file = crier_files("mg-nui-with-backend");
+    let png = file.with_extension("png");
+    let (input, output) = (file.to_str().unwrap(), png.to_str().unwrap());
+    // Use the file render itself to discover the automatic backend.
+    let Some(automatic) = render(&[input, "--size", "500x320", "-o", output]) else {
+        return;
+    };
+    assert_eq!(automatic["window"], "crier");
+    assert_eq!(png_size(&png), (500, 320));
+    let flag = match automatic["backend"].as_str() {
+        Some("Direct3D 12") => "dx12",
+        Some("Metal") => "metal",
+        Some("Vulkan") => "vulkan",
+        Some("OpenGL") => "gl",
+        _ => panic!("{automatic}"),
+    };
+    let draw = |requested: &str, env: Option<&str>| {
+        std::fs::remove_file(&png).unwrap();
+        let mut cmd = command(None, &["--json", "nui", "render"]);
+        cmd.args([input, "-o", output, "--backend", requested]).env_remove("WGPU_BACKEND");
+        if let Some(value) = env {
+            cmd.env("WGPU_BACKEND", value);
+        }
+        let (ok, answer) = crate::json_out(&mut cmd);
+        assert!(ok && png.exists(), "{answer}");
+        assert_eq!(answer["backend"], automatic["backend"]);
+        assert_eq!(answer["notes"].to_string().contains("WGPU_BACKEND overrides"), env.is_some());
+    };
+    if flag != "gl" {
+        draw(flag, None);
+    }
+    draw(if flag == "metal" { "dx12" } else { "metal" }, Some(flag));
 }
 
 /// A window that only the project's hak target packs: `validate` and Verify

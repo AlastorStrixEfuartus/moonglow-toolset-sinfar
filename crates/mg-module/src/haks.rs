@@ -106,9 +106,7 @@ pub fn hak_report_with(
             report.resources.entry(k).or_default().push(name.clone());
         }
     }
-    let in_base = |k: &ResKey| {
-        base.layers().iter().filter(|l| l.class == LayerClass::Key).any(|l| l.container.contains(k))
-    };
+    let in_base = |k: &ResKey| base.find_where(k, |l| l.class == LayerClass::Key).is_some();
     report.overrides =
         report.resources.iter().filter(|(k, _)| in_base(k)).map(|(k, v)| (*k, v.clone())).collect();
     step(total, total);
@@ -159,7 +157,9 @@ mod tests {
         // Layered as the game has them: the user's and a Workshop item's
         // over the install's own.
         let mut rm = mg_resman::ResMan::new();
-        let missing = rm.add_haks(&install, &["shared", "mine", "nowhere"]).unwrap();
+        std::fs::write(user.join("hak/broken.hak"), b"broken").unwrap();
+        let (missing, error) = rm.mount_haks(&install, &["shared", "broken", "mine", "nowhere"]);
+        assert!(error.unwrap().to_string().contains("broken.hak"));
         assert_eq!(missing, ["nowhere"]);
         std::fs::remove_file(user.join("hak/stock.hak")).unwrap();
         rm.add_haks(&install, &["stock"]).unwrap();

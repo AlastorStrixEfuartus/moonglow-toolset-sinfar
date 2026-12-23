@@ -81,8 +81,14 @@ impl CompileError {
     /// error is in one) and the 1-based line, from the message.
     pub fn location(&self) -> Option<(String, usize)> {
         let (file, rest) = self.message.split_once(".nss(")?;
-        let (line, _) = rest.split_once(')')?;
-        let file = file.rsplit([' ', ':', '/', '\\']).next().unwrap_or(file);
+        let (line, detail) = rest.split_once(')')?;
+        // nwnsc starts a diagnostic with the file name, spaces included.
+        // Other compilers can put a message before it on the same line.
+        let file = if detail.starts_with(": Error: NSC") {
+            file.rsplit(['\n', ':', '/', '\\']).next()?.trim_start()
+        } else {
+            file.rsplit([' ', ':', '/', '\\']).next()?
+        };
         Some((file.to_string(), line.trim().parse().ok()?))
     }
 }
@@ -338,13 +344,7 @@ impl<'r> Compiler<'r> {
             self.with_active(|raw| unsafe { scriptCompApiCompileFile(raw, cname.as_ptr()) })
         });
         if result.code == 0 {
-            let sources = read.iter().map(|(n, d)| (n.clone(), &d[..])).collect();
-            output.warnings = crate::return_types::mismatches(name, &sources, &mut self.declared);
-            (output.warnings).extend(crate::return_types::included_entry(
-                name,
-                &sources,
-                &mut self.declared,
-            ));
+            output.warnings = self.declared.warnings(name, read);
             return Ok(output);
         }
         let mut message = if result.str_.is_null() {
@@ -369,9 +369,7 @@ impl<'r> Compiler<'r> {
     pub fn passed_over(&mut self, name: &str) -> Vec<CompileWarning> {
         let resolver = &mut self.resolver;
         let mut read = |n: &str| resolver(n, ResType::NSS);
-        let sources = crate::return_types::gather(name, &mut read, &mut self.declared);
-        let sources = sources.iter().map(|(n, d)| (n.clone(), &d[..])).collect();
-        crate::return_types::included_entry(name, &sources, &mut self.declared)
+        self.declared.passed_over(name, &mut read)
     }
 
     /// Sets the optimisation flags ([`optimize`]).
@@ -419,6 +417,10 @@ mod location_tests {
         assert_eq!(
             e("usesinc.nss: brokeninc.nss(1): ERROR: UNKNOWN STATE").location(),
             Some(("brokeninc".into(), 1))
+        );
+        assert_eq!(
+            e("bad script.nss(2): Error: NSC1020: Undeclared identifier").location(),
+            Some(("bad script".into(), 2))
         );
         assert_eq!(e("\"x\": invalid script name").location(), None);
     }

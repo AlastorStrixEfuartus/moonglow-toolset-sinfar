@@ -46,6 +46,7 @@ mod handles;
 mod header;
 pub(crate) mod header_menu;
 pub mod ruler;
+mod walk_overlay;
 pub(crate) use header::START_TIP;
 pub(crate) mod tools;
 pub(crate) mod tour;
@@ -622,6 +623,7 @@ pub struct AreaView {
     pub layers: crate::layers::Drawn,
     /// Moved on whenever `model` is another or changed.
     pub(crate) model_gen: u64,
+    pub(crate) materials: crate::preview_values::Applied,
     /// How many times the ARE's lists had been rewritten then
     /// ([`mg_edit::Workspace::rewrites`]).
     rewrites: Option<u64>,
@@ -655,7 +657,7 @@ pub struct AreaView {
     pub(crate) overlay_generation: u64,
     /// The ground's walkmesh overlay as last made, and what for: kept
     /// while the camera, the view's rect and the area stay as they were.
-    walk_mesh: Option<(OverlayKey, std::sync::Arc<egui::Mesh>)>,
+    walk_mesh: Option<walk_overlay::Overlay>,
     /// The objects' walkmesh overlay as last made (its faces and their
     /// edges), and what for.
     object_walk_mesh:
@@ -1346,9 +1348,11 @@ impl AreaView {
         self.left_out.clear();
         self.terrain = None;
         self.scene = None;
+        self.materials = Default::default();
         self.ground = None;
         self.outlines.borrow_mut().clear();
         self.walkable = None;
+        self.walk_mesh = None;
         self.object_walks = Default::default();
         self.object_faces = None;
         self.map = None;
@@ -1551,7 +1555,7 @@ impl AreaView {
         self.refused = None;
     }
 
-    fn new(area: ResRef) -> AreaView {
+    pub(crate) fn new(area: ResRef) -> AreaView {
         AreaView {
             area,
             model: None,
@@ -1578,6 +1582,7 @@ impl AreaView {
             swapped: Default::default(),
             layers: Default::default(),
             model_gen: 0,
+            materials: Default::default(),
             rewrites: None,
             tileset: None,
             terrain: None,
@@ -1816,7 +1821,7 @@ impl AreaView {
 
     /// Whether a point is within the picture last drawn (one behind
     /// something counts as seen); none is before the first.
-    fn in_sight(&self, p: Vec3) -> bool {
+    pub(crate) fn in_sight(&self, p: Vec3) -> bool {
         self.screen_pos(p).is_some_and(|at| self.rect.contains(at))
     }
 
@@ -3063,9 +3068,19 @@ impl AreaView {
         ui.ctx().pointer_hover_pos().filter(|p| self.is_over(ui, *p))
     }
 
+    fn retain_shown_selection(&mut self) {
+        self.selection.retain(|(k, _)| self.show[k.index()]);
+        if !self.show_start {
+            self.start_selected = false;
+            if matches!(self.drag, Some(Drag::Start { .. })) {
+                self.drag = None;
+            }
+        }
+    }
+
     /// Whether the start location's marker is what is selected.
     pub(crate) fn start_is_selected(&self) -> bool {
-        self.start_selected && self.selection.is_empty()
+        self.show_start && self.start_selected && self.selection.is_empty()
     }
 
     /// How a press at `pos` takes hold of the start location's marker, at
@@ -3645,6 +3660,7 @@ fn preview_variables(app: &mut Moonglow, view: &mut AreaView) {
     view.posed = None;
     if let (Some(scene), Some(vp)) = (&mut view.scene, &app.viewport) {
         scene.update_objects(&vp.gpu, &game, model, &read);
+        view.materials.reread(&read);
     }
     view.drawn = None;
     // (Their models changed with no edit: the overlays kept are made
@@ -3666,6 +3682,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
                 view.tileset = Some(read.tileset);
                 view.ground = Some(read.ground);
                 view.scene = Some(read.scene);
+                view.materials = Default::default();
                 show(app, view, &game, read.model, again, again);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -3729,6 +3746,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
         // (The ground, the tiles' alone, is kept as it is.)
         if let (Some(s), Some(vp)) = (&mut view.scene, &app.viewport) {
             s.update_objects(&vp.gpu, &game, &model, &at);
+            view.materials.reread(&at);
         }
         show(app, view, &game, model, false, false);
         return;
@@ -3788,6 +3806,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
             // (The ground, the tiles' alone, is kept as it is.)
             if let (Some(s), Some(vp)) = (&mut view.scene, &app.viewport) {
                 s.update_objects(&vp.gpu, &game, &model, &at);
+                view.materials.reread(&at);
             }
             if let Some((_, was_git)) = &mut view.read_from {
                 *was_git = git;
@@ -3878,6 +3897,7 @@ fn refresh(app: &mut Moonglow, view: &mut AreaView, ctx: &egui::Context) {
             Some(s) => s.update(&vp.gpu, &game, &model),
             None => view.scene = Some(AreaScene::new(&vp.gpu, &game, &model)),
         }
+        view.materials = Default::default();
         step("scene (models and textures) made");
     } else {
         step("no 3D viewport: no scene");
@@ -4583,7 +4603,7 @@ fn share(app: &mut Moonglow, show: [bool; 9], show_start: bool) {
     app.settings.hidden_in_areas = hidden_of(show, show_start);
     for other in app.area_views.values_mut() {
         (other.show, other.show_start) = (show, show_start);
-        other.selection.retain(|(k, _)| show[k.index()]);
+        other.retain_shown_selection();
     }
 }
 
@@ -4816,6 +4836,7 @@ fn viewport(
     // place of those they replace.
     // The grass: as Area Properties › Grass tries it out, else the area's.
     crate::swaps::follow(app, view);
+    crate::preview_values::area(app, view, ui.ctx());
     if let (Some(scene), Some(model), Some(vp), Some(game)) = (
         view.scene.as_mut(),
         view.swapped.over(&view.model),
@@ -5282,6 +5303,7 @@ fn viewport(
         spawn_points: (!app.settings.no_spawn_markers)
             .then_some((f32::from(height) / 10.0, f32::from(width) / 10.0)),
         door_arrows: !app.settings.no_door_arrows,
+        walk_route: walk_route(app, view, shown),
         guides: alignment_guides(view, shown, ghost.as_ref(), ghost_box, &pasted, &paste_boxes),
         ghost_box,
         paste_boxes,
@@ -5683,10 +5705,10 @@ fn walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
     }
     view.read_walkable(app);
     let Some(key) = OverlayKey::of(view) else { return };
-    if let Some((kept, mesh)) = &view.walk_mesh
-        && *kept == key
+    if let Some(overlay) = &view.walk_mesh
+        && overlay.key == key
     {
-        ui.painter_at(view.rect).add(egui::Shape::Mesh(mesh.clone()));
+        ui.painter_at(view.rect).add(egui::Shape::Mesh(overlay.mesh.clone()));
         return;
     }
     let (Some(ground), Some(walkable), Some(camera), Some(to_screen)) =
@@ -5694,43 +5716,16 @@ fn walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
     else {
         return;
     };
-    let mut mesh = egui::Mesh::default();
-    let (walk, wall) = (
-        egui::Color32::from_rgba_unmultiplied(60, 200, 80, 70),
-        egui::Color32::from_rgba_unmultiplied(220, 60, 60, 70),
-    );
-    const LIFT: Vec3 = Vec3::new(0.0, 0.0, 0.03);
-    let depth = NearDepth::of(&camera);
-    for (w, to) in ground.tiles() {
-        // A tile wholly in front of the eye and beside the view: none of
-        // its faces show.
-        let corners = mg_render::box_corners(w.min + LIFT, w.max + LIFT)
-            .map(|c| to.transform_point3(c))
-            .map(|c| (depth.of_point(c) >= 0.0).then(|| to_screen.at(c)).flatten());
-        if let Some(points) = corners.into_iter().collect::<Option<Vec<Pos2>>>()
-            && beside(&points, view.rect)
-        {
-            continue;
-        }
-        for f in &w.faces {
-            let lifted = f.corners.map(|c| to.transform_point3(c) + LIFT);
-            let (points, count) = face_on_screen(view, &depth, &to_screen, lifted);
-            let points = &points[..count];
-            if points.len() < 3 || beside(points, view.rect) {
-                continue;
-            }
-            let color = if walkable.get(f.material as usize).copied().unwrap_or(false) {
-                walk
-            } else {
-                wall
-            };
-            fan(&mut mesh, points, color);
-        }
-    }
-    let mesh = std::sync::Arc::new(mesh);
+    let mut overlay = view
+        .walk_mesh
+        .take()
+        .filter(|old| old.key.generation == key.generation)
+        .unwrap_or_else(|| walk_overlay::Overlay::new(key, ground.tiles(), walkable));
+    overlay.key = key;
+    overlay.project(view, &NearDepth::of(&camera), &to_screen);
     view.overlay_builds[0] += 1;
-    view.walk_mesh = Some((key, mesh.clone()));
-    ui.painter_at(view.rect).add(egui::Shape::Mesh(mesh));
+    ui.painter_at(view.rect).add(egui::Shape::Mesh(overlay.mesh.clone()));
+    view.walk_mesh = Some(overlay);
 }
 
 /// Where a placed sound may play from (the Sound Ranges switch), if its
@@ -6130,6 +6125,8 @@ struct Marks {
     /// An arrow along each door's facing.
     door_arrows: bool,
     ghost_box: Option<(glam::Mat4, (Vec3, Vec3))>,
+    /// The selected creature and its numbered waypoints, in walk order.
+    walk_route: Vec<Vec3>,
     /// The alignment guides of what moves ([`alignment_guides`]).
     guides: Vec<guides::Guide>,
     /// Each copy being pasted: where its model stands and its box (none
@@ -6149,8 +6146,10 @@ const OWN_SELECTED_WIDTH: f32 = 2.5;
 
 /// Which objects of the selection `selection` are selected, by kind and
 /// place (a set of 5,000 was hashed each frame a drag posed them).
-fn chosen_of(selection: &[(ObjectKind, usize)]) -> [Vec<bool>; ObjectKind::ALL.len()] {
-    let mut chosen: [Vec<bool>; ObjectKind::ALL.len()] = Default::default();
+pub(crate) type Chosen = [Vec<bool>; ObjectKind::ALL.len()];
+
+pub(crate) fn chosen_of(selection: &[(ObjectKind, usize)]) -> Chosen {
+    let mut chosen = Chosen::default();
     for &(kind, index) in selection {
         let of = &mut chosen[kind.index()];
         if of.len() <= index {
@@ -6355,6 +6354,84 @@ fn alignment_guides(
     guides::find(&mover, others, tolerance, level)
 }
 
+/// Aurora matches the complete tag, including case. Compare the GIT bytes directly:
+/// different game-codepage tags can look identical after lossy UTF-8 decoding.
+/// A number beyond the list length cannot be reached without a gap.
+fn walk_indices(tag: &[u8], waypoints: &[mg_gff::Struct]) -> impl Iterator<Item = usize> {
+    let prefix = [b"WP_".as_slice(), tag, b"_"].concat();
+    let mut order = vec![None; waypoints.len()];
+    for (i, point) in waypoints.iter().enumerate() {
+        let Some(digits) =
+            point.string("Tag").and_then(|name| name.strip_prefix(prefix.as_slice()))
+        else {
+            continue;
+        };
+        // Only 01, 02, ... 09, 10, ... 99, 100, ... in the exact case.
+        if digits.len() < 2
+            || (digits.len() > 2 && digits[0] == b'0')
+            || !digits[0].is_ascii_digit()
+        {
+            continue;
+        }
+        if let Some(n) = std::str::from_utf8(digits).ok().and_then(|s| s.parse::<usize>().ok())
+            && (1..=order.len()).contains(&n)
+        {
+            // Aurora uses the first in the area's waypoint list for a duplicate.
+            order[n - 1].get_or_insert(i);
+        }
+    }
+    order.into_iter().map_while(std::convert::identity)
+}
+
+/// Take the positions from the model being shown, including an ongoing drag.
+fn walk_route(app: &Moonglow, view: &AreaView, shown: &AreaModel) -> Vec<Vec3> {
+    use ObjectKind::{Creature, Waypoint};
+    let [(Creature, index)] = *view.selection.as_slice() else { return Vec::new() };
+    if !view.show[Creature.index()] || !view.show[Waypoint.index()] {
+        return Vec::new();
+    }
+    let Some(git) = app.ws.as_ref().and_then(|ws| ws.loaded(&view.git())) else {
+        return Vec::new();
+    };
+    let Some(tag) =
+        git.root.list(Creature.list()).and_then(|l| l.get(index)).and_then(|c| c.string("Tag"))
+    else {
+        return Vec::new();
+    };
+    let Some(points) = git.root.list(Waypoint.list()) else { return Vec::new() };
+    let position = |k, i| view.place_in(shown, k, i).map(|at| shown.objects[at].position);
+    let Some(start) = position(Creature, index) else { return Vec::new() };
+    let mut route = Vec::new();
+    for i in walk_indices(tag, points) {
+        let Some(point) = position(Waypoint, i) else { break };
+        if route.is_empty() {
+            route.push(start);
+        }
+        route.push(point);
+    }
+    route
+}
+
+/// Draw the creature's numbered waypoints in order, under the edit handles.
+/// Project each leg separately. A point behind the camera can have a visible
+/// leg on either side of it, with no line between the two clipped ends.
+fn walk_guide(
+    canvas: &mut handles::Canvas,
+    rect: Rect,
+    route: &[Vec3],
+    segment: &dyn Fn(Vec3, Vec3) -> Option<[Pos2; 2]>,
+) {
+    for leg in route.windows(2) {
+        let Some([a, b]) = segment(leg[0], leg[1]) else { continue };
+        // The segment is already cut at the near plane. Keep a crossing
+        // even when both ends are outside. The area painter clips it.
+        let length_sq = a.distance_sq(b);
+        if length_sq.is_finite() && length_sq > 0.0 && rect.intersects(Rect::from_two_pos(a, b)) {
+            canvas.path(vec![a, b], false, 1.25, Color32::from_gray(230), 1.0, handles::Lay::Back);
+        }
+    }
+}
+
 /// The alignment guides over the view, in `color` over the handles' dark
 /// edge (under the handles): an edge's or a middle's line through both
 /// boxes, with a dot at each end of the other's edge; a level mark a
@@ -6443,6 +6520,7 @@ fn overlays(
         let (a, b) = mg_area::pick::clip_segment(camera, a, b, camera.near)?;
         Some([to_screen.at(a)?, to_screen.at(b)?])
     };
+    walk_guide(&mut canvas, view.rect, &marks.walk_route, &segment);
     let line = |a: Vec3, b: Vec3, stroke: Stroke| {
         if let Some(points) = segment(a, b) {
             painter.line_segment(points, stroke);
@@ -7221,6 +7299,7 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
             && let Some(at) = view.area_point(pos)
             && let Some(light) = light_of_row(app, row)
         {
+            let at = view.afloat_at(pos, at);
             add_light(app, view, &light, at);
             if !shift {
                 app.palette.placing_light = None;
@@ -8123,7 +8202,7 @@ fn drop_blueprint(app: &mut Moonglow, view: &mut AreaView, response: &egui::Resp
     if kind.has_outline() {
         app.palette.selected = Some(key);
         view.outline = vec![at];
-        app.log.info("Click the outline's corners; double-click to close it");
+        app.log.info("Click each corner and double-click to close the outline");
         return;
     } else if kind == ObjectKind::Door {
         let off = hooks_off(&response.ctx);
@@ -8695,7 +8774,7 @@ fn wheel_scales(
     let turned = ui.input(|i| i.zoom_delta().ln()) / speed.max(f32::EPSILON);
     // The pointer on one of the selected objects (or a scaling under way,
     // which a model shrunk from under the pointer goes on with): elsewhere
-    // Ctrl + wheel zooms, slowly, as it does with nothing selected. Ctrl
+    // Ctrl + wheel zooms slowly. With nothing selected it does nothing. Ctrl
     // also moves the view (Ctrl + drag), and a builder who then turned the
     // wheel to zoom scaled the placeable selected.
     let on_selected = || {
@@ -9989,27 +10068,21 @@ fn edit_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Op
             ui.close();
         }
         if menu::keyed(ui, "Drop onto Object", &onto)
-            .on_hover_text(
-                "Set each selected object on the placeable or door below it, else on the ground",
-            )
+            .on_hover_text("Lower each object onto the placeable, door, or ground below")
             .clicked()
         {
             drop_onto_objects(app, view);
             ui.close();
         }
         if menu::keyed(ui, "Up to the Next Surface", &above)
-            .on_hover_text(
-                "Raise the selection onto the next flat surface above it, such as a counter",
-            )
+            .on_hover_text("Raise the selection to the next flat surface, such as a counter")
             .clicked()
         {
             step_to_surface(app, view, true);
             ui.close();
         }
         if menu::keyed(ui, "Down to the Next Surface", &below)
-            .on_hover_text(
-                "Lower the selection onto the next flat surface below it, down to the ground",
-            )
+            .on_hover_text("Lower the selection to the next flat surface or the ground")
             .clicked()
         {
             step_to_surface(app, view, false);
@@ -10017,9 +10090,7 @@ fn edit_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Op
         }
         if ui
             .button("Random Facing")
-            .on_hover_text(
-                "Turn each selected object to a random facing, by the snap angle if one is set",
-            )
+            .on_hover_text("Turn each selected object randomly, respecting the snap angle")
             .clicked()
         {
             random_facing(app, view);
@@ -10060,10 +10131,8 @@ fn edit_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Op
         }
     });
     if menu::row_if(ui, any, "Lock").is_some_and(|r| {
-        r.on_hover_text(
-            "Clicks and boxes pass over locked objects. Unlock All, on the area, frees them.",
-        )
-        .clicked()
+        r.on_hover_text("Skip locked objects when selecting (Unlock All includes them again)")
+            .clicked()
     }) {
         let chosen = view.selection.clone();
         set_locked(app, view, &chosen, true);
@@ -10110,10 +10179,7 @@ fn kind_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Op
     if placeables.iter().any(|p| p.1)
         && ui
             .button("Make Dynamic")
-            .on_hover_text(
-                "Clear Static, so the model can be tilted and scaled. Static placeables draw \
-                 faster.",
-            )
+            .on_hover_text("Clear Static to tilt or scale this placeable")
             .clicked()
     {
         let fixed = placeables.iter().filter(|p| p.1);
@@ -10125,8 +10191,7 @@ fn kind_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Op
         && ui
             .button("Make Static")
             .on_hover_text(
-                "Set Static: scenery that can't be used, tilted or scaled. Its visual transform \
-                 goes.",
+                "Make scenery static and remove its visual transform, disabling tilt and scale",
             )
             .clicked()
     {
@@ -10309,6 +10374,7 @@ fn new_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Ope
     if !on.lights.is_empty() {
         mg_uikit::menu_button(ui, "Add Light Here", |ui| {
             mg_uikit::menu_rows(ui);
+            let at = view.menu_pos.map_or(at, |pos| view.afloat_at(pos, at));
             for light in on.lights.iter() {
                 if light_button(ui, light).clicked() {
                     add_light(app, view, light, at);
@@ -10333,8 +10399,7 @@ fn new_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Ope
                 if ui
                     .button("Custom Light…")
                     .on_hover_text(
-                        "Make a light of your color, reach and shadows, written into a hak you \
-                         choose",
+                        "Create a light with custom color, reach, and shadows in a chosen hak",
                     )
                     .clicked()
                 {
@@ -10346,10 +10411,7 @@ fn new_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Ope
             }
         })
         .response
-        .on_hover_text(
-            "An invisible placeable that lights what is around it. The game's own, no custom \
-             content.",
-        );
+        .on_hover_text("Use the game's invisible light placeable without custom content");
     }
     if let Some((ObjectKind::Encounter, index)) = single
         && ui.button("Add Spawn Point").clicked()
@@ -10367,7 +10429,7 @@ fn new_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Ope
     // (Aurora places it from the palette).
     if ui
         .button("Set Start Location Here")
-        .on_hover_text("Players enter the module here, facing the way the view looks")
+        .on_hover_text("Start players here facing the camera's viewing direction")
         .clicked()
     {
         set_start_location(app, view, at, view_facing(view));
@@ -10377,7 +10439,11 @@ fn new_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &Ope
     // camera looks: with the first local character, or one chosen in the
     // game's character selection.
     let tests = [
-        ("Test From Here", "Start the game here, with the module as it is now (not saved)", false),
+        (
+            "Test From Here",
+            "Start the game here with unsaved changes, without saving the module",
+            false,
+        ),
         (
             "Test From Here, Choose Character",
             "As Test From Here, choosing the character in the game",
@@ -10416,9 +10482,7 @@ fn reuse_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &O
         if let Some((kind, index)) = single
             && ui
                 .button("Export as Blueprint…")
-                .on_hover_text(
-                    "Write it into an .erf as a blueprint, with its items, for another module",
-                )
+                .on_hover_text("Export the blueprint and its items to an .erf for another module")
                 .clicked()
         {
             app.actions.push(Action::ExportObject { area: view.area, kind, index });
@@ -10429,7 +10493,7 @@ fn reuse_rows(app: &mut Moonglow, view: &mut AreaView, ui: &mut egui::Ui, on: &O
             ui.close();
         }
     })
-    .map(|r| r.on_hover_text("Keep objects to place again, as a blueprint or a prefab"));
+    .map(|r| r.on_hover_text("Save objects for reuse as a blueprint or prefab"));
 }
 
 /// The Plugins group: the plugins' commands for what is selected (with
@@ -10537,7 +10601,7 @@ pub(crate) fn turn_start_location(app: &mut Moonglow, facing: f32) {
 }
 
 /// An edit of one of the IFO's fields.
-fn start_field(label: &str, value: Value) -> mg_edit::Edit {
+pub(crate) fn start_field(label: &str, value: Value) -> mg_edit::Edit {
     mg_edit::Edit::SetField {
         key: crate::module_props::info_key(),
         path: mg_edit::GffPath::root(),
@@ -11493,6 +11557,97 @@ fn clock_of(seconds: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn walk_indices_follow_numbering_across_both_decimal_boundaries() {
+        let points: Vec<_> = (1..=101)
+            .rev()
+            .map(|n| {
+                mg_module::instances::walk_waypoint(
+                    format!("WP_Gate_Guard_{n:02}").as_bytes(),
+                    [0.; 3],
+                )
+            })
+            .collect();
+        assert!(super::walk_indices(b"Gate_Guard", &points).eq((0..101).rev()));
+        assert!(super::walk_indices(b"Gate", &points).next().is_none());
+        assert!(super::walk_indices(b"Gate_Guard", &points[..100]).next().is_none());
+    }
+
+    #[test]
+    fn walk_indices_require_a_continuous_set_and_exact_game_bytes() {
+        let tags: &[&[u8]] = &[
+            b"WP_G\xe9_02",
+            b"WN_G\xe9_01",
+            b"WP_G\xe8_01",
+            b"WP_G\xe9_01",
+            b"WP_G\xe9_00",
+            b"WP_G\xe9_3",
+            b"WP_G\xe9_003",
+            b"WP_G\xe9_+3",
+            b"WP_G\xe9_04",
+            b"WP_G\xe9_03x",
+            b"WP_G\xe9_99999999999999999999999",
+        ];
+        let points: Vec<_> =
+            tags.iter().map(|t| mg_module::instances::walk_waypoint(t, [0.; 3])).collect();
+        assert!(super::walk_indices(b"G\xe9", &points).eq([3, 0]));
+    }
+
+    #[test]
+    fn walk_indices_take_the_first_exact_match_in_list_order() {
+        let tags = ["wp_Scout_01", "WP_scout_01", "WP_Scout_01", "WP_Scout_01", "WP_SCOUT_02"];
+        let points: Vec<_> = tags
+            .iter()
+            .map(|t| mg_module::instances::walk_waypoint(t.as_bytes(), [0.; 3]))
+            .collect();
+        assert!(super::walk_indices(b"Scout", &points).eq([2]));
+        assert!(super::walk_indices(b"scout", &points).eq([1]));
+        assert!(super::walk_indices(b"SCOUT", &points).next().is_none());
+    }
+
+    #[test]
+    fn walk_guide_keeps_crossings_and_leaves_separate_legs_apart() {
+        let rect = Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(110.0, 110.0));
+        let p = |x, y| Vec3::new(x, y, 0.0);
+        let route = [
+            p(0.0, 30.0),
+            p(130.0, 30.0), // crosses the view with neither endpoint inside
+            p(130.0, 60.0), // outside
+            p(50.0, 60.0),
+            p(50.0, 60.0), // coincident
+            p(f32::NAN, 50.0),
+            p(60.0, 90.0),
+            p(80.0, 90.0),
+        ];
+        let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+            let mut canvas = handles::Canvas::new(Color32::BLACK);
+            walk_guide(&mut canvas, rect, &route, &|a, b| {
+                Some([egui::pos2(a.x, a.y), egui::pos2(b.x, b.y)])
+            });
+            canvas.paint(&ui.painter_at(rect));
+        });
+        out.textures_delta.clear();
+        let lines: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.stroke.width == 1.25 => {
+                    Some(path.points.as_slice())
+                }
+                _ => None,
+            })
+            .collect();
+        use egui::pos2;
+        assert_eq!(
+            lines,
+            [
+                [pos2(0.0, 30.0), pos2(130.0, 30.0)],
+                [pos2(130.0, 60.0), pos2(50.0, 60.0)],
+                [pos2(60.0, 90.0), pos2(80.0, 90.0)],
+            ]
+        );
+    }
+
     #[test]
     fn the_position_line_is_afloat_only_while_a_placeable_is_to_be_placed() {
         use super::{ObjectKind as K, readout_afloat};

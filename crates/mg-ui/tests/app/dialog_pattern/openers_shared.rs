@@ -134,6 +134,28 @@ fn project_with(dir: std::path::PathBuf) -> Option<Harness<'static, Moonglow>> {
     Some(harness(app, 1280.0, 720.0))
 }
 
+/// An external program installed, off and not asked about. It is run by no
+/// interpreter, so that it can be allowed on every system, and nothing
+/// here runs it.
+fn program_installed() -> Option<Harness<'static, Moonglow>> {
+    let dir = mg_testkit::scratch_dir(&super::scratch("u27-shared-program"));
+    let plugin = dir.join("plugins/tool");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.cfg"),
+        "[plugin]\nid = \"test.program\"\nname = \"Tool\"\nversion = \"1.0.0\"\n\
+         api = \"0.17\"\nlicense = \"GPL-3.0-or-later\"\nruntime = \"external\"\n\
+         program = \"tool\"\n\n[command]\nid = \"run\"\ntitle = \"Run the Tool\"\n",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("tool"), "not a program").unwrap();
+    let mut app = app_with(Vec::new());
+    app.plugin_dir = Some(dir.join("plugins"));
+    app.program_answers = Some(dir.join("external-programs.toml"));
+    app.load_plugins();
+    Some(harness(app, 1280.0, 720.0))
+}
+
 /// [`project_with_plugins`] with its plugin allowed, so that its settings
 /// can be opened.
 fn project_with_allowed_plugin() -> Option<Harness<'static, Moonglow>> {
@@ -214,7 +236,7 @@ fn replacing(h: &mut Harness<'static, Moonglow>) {
 
 /// A job that runs until it is called off; waits until its first progress step
 /// is posted so the modal's layout does not jump from spinner to bar mid-click.
-fn a_job_under_way(h: &mut Harness<'static, Moonglow>) {
+pub(super) fn a_job_under_way(h: &mut Harness<'static, Moonglow>) {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     h.state_mut().start_job_for_tests("Held", move |progress| {
         progress.step(1, 3);
@@ -520,6 +542,9 @@ pub(crate) fn openers() -> Vec<Opener> {
                 h.state_mut().plugins.project_asking = asking;
             },
         ),
+        Opener::new("plugin_programs.rs:window#1", "Allow This Program?", program_installed, |h| {
+            h.state_mut().enable_plugin("test.program", true)
+        }),
         Opener::new(
             "plugins.rs:remove_window#1",
             "Remove Tag conventions 1.0.0?",

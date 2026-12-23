@@ -102,6 +102,15 @@ fn a_placeable_s_model_files_are_exported() {
     assert!(h.state().model_export.is_none());
     assert_eq!(std::fs::read(dir.join(model)).unwrap(), b"mine");
     assert!(dir.join(walk).is_file());
+    std::fs::remove_file(dir.join(walk)).unwrap();
+    h.state_mut().dialogs =
+        Box::new(NoDialogs { folders: vec![dir.clone()], ..Default::default() });
+    mg_ui::model_view::export_files(h.state_mut(), &source);
+    settle(&mut h);
+    std::fs::write(dir.join(walk), b"late").unwrap();
+    h.get_by_label("Skip Those").click();
+    settle(&mut h);
+    assert_eq!(std::fs::read(dir.join(walk)).unwrap(), b"late");
     // Replace writes them all; Cancel none.
     for (button, replaced) in [("Cancel", false), ("Replace", true)] {
         let again = NoDialogs { folders: vec![dir.clone()], ..Default::default() };
@@ -296,26 +305,104 @@ fn a_creature_s_appearance_list_shows_it_in_the_appearance() {
     assert_eq!(h.state().thumbnails.creature_pictures().1, 0, "drawn with something to draw");
 }
 
+fn appearance_combo<'a>(h: &'a Harness<'_, Moonglow>) -> egui_kittest::Node<'a> {
+    let y = h.get_by_label("Gallery…").rect().center().y;
+    h.get_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|n| (n.rect().center().y - y).abs() < 6.0)
+        .expect("the Appearance dropdown")
+}
+
 /// Picks appearance `name` in a creature's Basic page's Appearance
 /// dropdown (the one beside Gallery…).
 fn pick_appearance(h: &mut Harness<'_, Moonglow>, name: &str) {
-    let combo = egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox);
-    let line = h.get_by_label("Gallery…").rect().center().y;
-    let at = h
-        .query_all(combo)
-        .map(|n| n.rect().center())
-        .find(|c| (c.y - line).abs() < 6.0)
-        .expect("the Appearance dropdown");
-    h.hover_at(at);
-    press(h, at, true, egui::Modifiers::NONE);
-    press(h, at, false, egui::Modifiers::NONE);
-    h.run();
-    type_into_hint(h, "Filter", name);
+    appearance_combo(h).click();
+    settle(h);
+    if h.query_by_label("Clear Appearance Filter").is_none() {
+        type_into_hint(h, "Filter", name);
+    }
     let row = h.get_by_label(name).rect().center();
     h.hover_at(row);
     press(h, row, true, egui::Modifiers::NONE);
     press(h, row, false, egui::Modifiers::NONE);
     h.run();
+}
+
+#[test]
+fn appearance_filter_stays_on_the_creature_after_a_pick() {
+    let Some((mut h, key)) = blueprint_harness("nw_bandit001", "utc_filter", ResType::UTC) else {
+        return;
+    };
+    settle(&mut h);
+    pick_appearance(&mut h, "Minotaur");
+    assert_eq!(field(&mut h, &key).integer("Appearance_Type"), Some(120));
+    h.get_by_label("Clear Appearance Filter");
+    use egui::Key::*;
+    for (key, expected) in [
+        (ArrowDown, "Minotaur, Chieftain"),
+        (PageDown, "Minotaur, Shaman"),
+        (End, "Minotaur, Shaman"),
+        (Home, "Minotaur"),
+        (PageUp, "Minotaur"),
+        (ArrowUp, "Minotaur"),
+    ] {
+        h.key_press(key);
+        settle(&mut h);
+        assert_eq!(
+            appearance_combo(&h).accesskit_node().value().as_deref(),
+            Some(expected),
+            "{key:?}"
+        );
+    }
+    appearance_combo(&h).click();
+    settle(&mut h);
+    let filter =
+        egui_kittest::kittest::by().role(egui::accesskit::Role::TextInput).value("Minotaur");
+    h.get(filter).click();
+    settle(&mut h);
+    let filter = egui_kittest::kittest::by().predicate(list_filter);
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.get(filter.clone()).accesskit_node().value().unwrap_or_default().is_empty());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.query(filter).is_none());
+    assert!(h.query_by_label("Clear Appearance Filter").is_none());
+    h.get_by_label("Gallery…");
+}
+
+#[test]
+fn appearance_filter_closing_without_a_pick_and_clearing_make_no_edit() {
+    let Some((mut h, key)) = blueprint_harness("nw_bandit001", "utc_no_match", ResType::UTC) else {
+        return;
+    };
+    settle(&mut h);
+    let revision = h.state().ws.as_ref().unwrap().revision();
+    appearance_combo(&h).click();
+    settle(&mut h);
+    type_into_hint(&mut h, "Filter", "no such appearance xyz");
+    // Click away into another field. Its keys stay there.
+    let tag =
+        egui_kittest::kittest::by().role(egui::accesskit::Role::TextInput).value("NW_BANDIT001");
+    h.get(tag.clone()).click();
+    settle(&mut h);
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    assert!(h.get(tag).is_focused());
+    appearance_combo(&h).focus();
+    settle(&mut h);
+    h.key_press(egui::Key::ArrowDown);
+    settle(&mut h);
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision);
+    h.get_by_label("Clear Appearance Filter").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Clear Appearance Filter").is_none());
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision);
+    let original = field(&mut h, &key).integer("Appearance_Type");
+    h.key_press(egui::Key::ArrowDown);
+    settle(&mut h);
+    assert_ne!(field(&mut h, &key).integer("Appearance_Type"), original);
 }
 
 /// Options › General › Set a creature's portrait with its appearance: a
@@ -406,6 +493,9 @@ fn body_parts_lists_offer_the_default_phenotype_s_parts() {
     h.run();
     // The torso's list: beside its label, on its row. The wheel over it
     // steps to the next part it offers.
+    // The gallery precedes the lists in a narrow window.
+    label_nodes(&h, "Torso").next().unwrap().scroll_to_me();
+    settle(&mut h);
     let label = label_nodes(&h, "Torso").next().unwrap().rect();
     let list = h
         .get_all_by_role(egui::accesskit::Role::ComboBox)
@@ -2905,7 +2995,7 @@ fn fields_that_differ_among_blueprints_edited_together_are_marked() {
     // The mark says what it means.
     h.get_all_by_value("mixed").next().unwrap().hover();
     h.run();
-    assert!(h.query_by_label_contains("The objects differ here").is_some());
+    assert!(h.query_by_label_contains("Values differ (showing the first, editing all)").is_some());
     assert_eq!(marks(&mut h, "Advanced"), 3, "the conversation, No Interrupt, the variables");
     assert_eq!(marks(&mut h, "Comments"), 1);
     assert_eq!(marks(&mut h, "Visuals"), 1, "the mouse cursor");
@@ -4797,7 +4887,7 @@ fn a_placeable_s_appearance_is_chosen_from_pictures() {
     h.run_steps(3);
     assert_eq!(field(&mut h, &key).integer("Appearance"), Some(next.row as i64));
     assert!(h.state().dock.find_tab(&Tab::PlaceableGallery).is_some(), "the gallery stays, a tab");
-    assert!(h.query_by_label_contains("A click gives my_chest.utp the appearance").is_some());
+    assert!(h.query_by_label_contains("Click to apply this appearance to my_chest.utp").is_some());
 }
 
 /// The Appearance Gallery opens scrolled to the object's own appearance,
@@ -5777,7 +5867,6 @@ fn sinfar_texture_edits_only_the_string_local_and_undo_restores_the_object() {
     h.get_by_label("XDATA adjustments").click();
     settle(&mut h);
     let controls = [
-        ("Scale factor", 1.5),
         ("X offset", 2.25),
         ("Y offset", -3.5),
         ("Z offset", 0.25),
@@ -5792,15 +5881,24 @@ fn sinfar_texture_edits_only_the_string_local_and_undo_restores_the_object() {
     for (label, value) in controls {
         let control = h
             .get_all_by_label(label)
-            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
+            .find(|n| {
+                matches!(
+                    n.accesskit_node().role(),
+                    egui::accesskit::Role::SpinButton | egui::accesskit::Role::Slider
+                )
+            })
             .unwrap_or_else(|| panic!("missing XDATA control {label}"));
         set_number(&h, &control, value);
         settle(&mut h);
     }
     let mut vars = expected.list("VarTable").unwrap().to_vec();
-    vars.last_mut().unwrap().set("Value", mg_gff::Value::String(
-        b"BC1F0000C03F00001040000060C00000803EDB0F493FDB0FC93FE4CB96400F807FFF4055521324005192C1081100".to_vec(),
-    ));
+    vars.last_mut().unwrap().set(
+        "Value",
+        mg_gff::Value::String(
+            b"B81F00001040000060C00000803EDB0F493FDB0FC93FE4CB96400F807FFF4055521324005192C1081100"
+                .to_vec(),
+        ),
+    );
     let mut adjusted = expected.clone();
     adjusted.set("VarTable", mg_gff::Value::List(vars));
     assert_eq!(field(&mut h, &key), adjusted);
@@ -5812,4 +5910,86 @@ fn sinfar_texture_edits_only_the_string_local_and_undo_restores_the_object() {
     h.state_mut().actions.push(mg_ui::Action::Undo);
     h.run();
     assert_eq!(field(&mut h, &key), before);
+}
+
+/// With the parts side by side, the gallery gets all the room left
+/// below the buttons, even when a resize wraps another row of buttons.
+#[test]
+fn creature_part_pictures_fill_the_column_down_to_the_last_list() {
+    let Some((mut h, key)) = blueprint_harness("nw_bandit001", "part_height", ResType::UTC) else {
+        return;
+    };
+    settle(&mut h);
+    let set = mg_edit::Edit::SetField {
+        key,
+        path: mg_edit::GffPath::root(),
+        label: "Appearance_Type".into(),
+        value: Some(mg_gff::Value::Word(6)),
+    };
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("Human", vec![set])));
+    h.set_size(egui::vec2(1340.0, 1240.0));
+    let mut tops = Vec::new();
+    for width in [1300.0, 940.0] {
+        own_window(&mut h, &Tab::Blueprint(key), egui::pos2(20.0, 40.0), egui::vec2(width, 1190.0));
+        page(&mut h, "Appearance");
+        settle(&mut h);
+        let foot = label_node(&h, "Left foot").rect().center().y;
+        let last = h
+            .get_all_by_role(egui::accesskit::Role::ComboBox)
+            .map(|n| n.rect())
+            .find(|r| (r.center().y - foot).abs() < 6.0)
+            .expect("last body part list");
+        let head = h.get_by_label("Head 1").rect();
+        let bar = h
+            .query_all_by(|n| n.role() == egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .find(|r| r.left() > head.right() && (r.top() - head.top()).abs() < 8.0)
+            .expect("gallery scrollbar");
+        assert!((bar.bottom() - last.bottom()).abs() < 3.0, "width {width}: {bar:?} vs {last:?}");
+        tops.push(bar.top() - last.top());
+    }
+    assert!(tops[1] > tops[0], "more rows of buttons at the narrower width: {tops:?}");
+}
+
+/// An extra head in the user's override sorts last. The cell carries
+/// its model number through to the Word field, even beyond the byte.
+#[test]
+fn creature_part_pictures_choose_a_custom_head_beyond_255() {
+    let root = mg_testkit::corpus!();
+    let user = mg_testkit::scratch_dir("ui-head-picture-wide");
+    std::fs::create_dir_all(user.join("override")).unwrap();
+    {
+        let app = game_app(&root, None);
+        let game = app.game.as_deref().unwrap();
+        let model = game.resman.get_named("pmh0_head001", ResType::MDL).unwrap();
+        std::fs::write(user.join("override/pmh0_head65535.mdl"), model.as_ref()).unwrap();
+    }
+    let Some((mut h, key)) =
+        blueprint_harness_with("nw_bandit001", "wide_picture", ResType::UTC, Some(user))
+    else {
+        return;
+    };
+    settle(&mut h);
+    let set = mg_edit::Edit::SetField {
+        key,
+        path: mg_edit::GffPath::root(),
+        label: "Appearance_Type".into(),
+        value: Some(mg_gff::Value::Word(6)),
+    };
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("Human", vec![set])));
+    h.set_size(egui::vec2(1200.0, 1024.0));
+    own_window(&mut h, &Tab::Blueprint(key), egui::pos2(10.0, 10.0), egui::vec2(1180.0, 1000.0));
+    page(&mut h, "Appearance");
+    h.get_by_label("Head 1").click();
+    settle(&mut h);
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    h.get_by_label("Head 65535").click();
+    settle(&mut h);
+    let changed = field(&mut h, &key);
+    assert_eq!(changed.integer("Appearance_Head"), Some(255));
+    assert_eq!(changed.integer("xAppearance_Head"), Some(65535));
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(mg_rules::items::part_number(&field(&mut h, &key), "Appearance_Head"), Some(1));
 }

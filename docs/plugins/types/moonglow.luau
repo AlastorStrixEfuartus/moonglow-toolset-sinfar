@@ -1,5 +1,5 @@
 --!strict
--- The types of Moonglow's plugin API, version 0.15, for editors that check
+-- The types of Moonglow's plugin API, version 0.18, for editors that check
 -- Luau (luau-lsp): point the alias "moonglow" at this file in a `.luaurc`
 -- in or above your plugin's folder, and `require("@moonglow")` is typed
 -- and completed:
@@ -7,7 +7,8 @@
 --     { "aliases": { "moonglow": "./types/moonglow" } }
 --
 -- Moonglow itself never reads this file (it serves "@moonglow" itself):
--- the functions here do nothing.
+-- the functions here do nothing. A plugin that is a program of its own
+-- (`runtime = "external"`, API 0.17) has no Luau and no use for it.
 
 -- A value with its type, as `mg gff` writes fields: { type = "int", value = 3 }.
 export type Value = { type: string, value: any }
@@ -431,9 +432,39 @@ export type LayerEntry = {
     offset: { number }?,
 }
 
+-- A material preview (API 0.18). Every table the handler receives is frozen.
+export type PreviewTable = {
+    rows: number,
+    columns: { string },
+    get: (self: PreviewTable, row: number, column: string) -> string?,
+}
+
+export type PreviewGame = {
+    table: (self: PreviewGame, name: string) -> PreviewTable,
+}
+
+export type PreviewContext = {
+    settings: { [string]: string | number | boolean | { string } },
+    game: PreviewGame,
+}
+
+export type PreviewTarget = {
+    kind: "creature" | "door" | "item" | "placeable",
+    source: "blueprint" | "instance",
+    resource: string,
+    area: string?,
+    selected: boolean,
+    fields: Struct,
+}
+
+-- Exactly one target and one value. A float has four components.
+export type PreviewValue = { name: string }
+    & ({ material: string } | { all: true })
+    & ({ int: number } | { float: { number } })
+
 local mg = {}
 
-mg.api = "0.15"
+mg.api = "0.18"
 
 -- A command's handler may return what Undo calls the change:
 -- { label = "..." }, or the text alone.
@@ -460,6 +491,9 @@ function mg.panel(id: string, handler: (ctx: Context) -> { Element }?) end
 -- A layer (API 0.12): what it adds to the view of the area, by its resref;
 -- it only reads.
 function mg.layer(id: string, handler: (ctx: Context, area: string) -> { LayerEntry }?) end
+
+-- Only reading the target, the plugin's settings and game tables.
+function mg.preview(id: string, handler: (ctx: PreviewContext, target: PreviewTarget) -> { PreviewValue }) end
 
 local function typed(type: string, value: any): Value
     return { type = type, value = value }
@@ -503,7 +537,7 @@ export type Described = {
     columns: { [string]: string },
     notes: { string },
     name: (self: Described, column: string, value: string | number) -> string?,
-    faults: (self: Described, table: TwoDa, lengths: { [string]: number }?) -> { { row: number, column: string, value: string?, message: string } },
+    faults: (self: Described, table: TwoDa, lengths: { [string]: number }?, strings: boolean?) -> { { row: number, column: string, value: string?, message: string } },
 }
 
 -- 2DAs made, read (from a file's bytes) and written; `kinds` says which

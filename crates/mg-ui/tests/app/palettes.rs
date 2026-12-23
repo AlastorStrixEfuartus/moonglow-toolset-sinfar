@@ -1917,9 +1917,9 @@ fn the_palette_s_hover_tells_of_blueprints_without_a_model() {
     assert!(h.query_by_label_contains("Spawns ").is_none());
     h.hover_at(row);
     // (A tooltip waits a moment.)
-    h.run_steps(60);
-    assert!(h.query_by_label_contains("Spawns ").is_some(), "its creatures are named");
-    assert!(h.query_by_label_contains(" creatures; ").is_some());
+    h.run();
+    h.get_by_label_contains("Spawns ");
+    h.get_by_label_contains(" creatures (spawns ");
 }
 
 /// Prefabs are found where builders look: a button on the area's toolbar
@@ -2831,12 +2831,12 @@ fn the_placeable_gallery_places_gives_and_makes_an_appearance() {
         app.actions.push(mg_ui::Action::PlaceableGallery);
     }
     h.run_steps(5);
-    assert!(h.query_by_label_contains("A click takes a placeable to place").is_some());
+    assert!(h.query_by_label_contains("Click to place a new object").is_some());
     h.state_mut().area_views.get_mut(&area).unwrap().selection = vec![(ObjectKind::Placeable, 0)];
     h.state_mut().placeable_gallery.as_mut().unwrap().filter = "Flame".into();
     h.run_steps(40);
     assert!(
-        h.query_by_label_contains("Right click gives it to the 1 placeable selected.").is_some()
+        h.query_by_label_contains("right-click for Give to the Selection (1 placeable)").is_some()
     );
     let img = h.render().expect("render");
     img.save(mg_testkit::scratch_dir("ui-placeable-gallery").join("gallery.png")).unwrap();
@@ -3980,7 +3980,10 @@ fn delete_world(name: &str, read_only: bool) -> Option<DeleteWorld> {
         let post = named("nw_waypoint001", ResType::UTW, "mg_del_post", "Del Post");
         named("nw_waypoint001", ResType::UTW, "mg_del_lone", "Del Lone");
         let torch = named("nw_it_torch001", ResType::UTI, "mg_del_torch", "Del Torch");
-        m.set(ResKey::parse("mg_del_note", ResType::NSS).unwrap(), b"void main() {}\n".to_vec());
+        m.set(
+            ResKey::parse("mg_del_note", ResType::NSS).unwrap(),
+            br#"void main() { string name = "mg_del_post"; }"#.to_vec(),
+        );
         // (In the module's custom palettes, as Aurora's Save writes them.)
         use mg_module::palette::{BlueprintKind, rebuild_custom_palette};
         for kind in [BlueprintKind::Waypoint, BlueprintKind::Item] {
@@ -4115,6 +4118,8 @@ fn deleting_a_blueprint_takes_its_instances_in_every_area() {
     let selected = (mg_area::ObjectKind::Waypoint, 3);
     h.state_mut().area_views.get_mut(&field).unwrap().selection = vec![selected];
     palette_delete(&mut h, "Del Gate", "Delete");
+    h.get_by_label("Nothing else in the module names it.");
+    assert!(h.query_by_label("Find References").is_none());
     let draft = h.state().palette_delete.clone().expect("the Delete Blueprint window");
     assert_eq!((draft.found.removed(), draft.found.areas()), (3, 2));
     assert!(h.query_by_label("mg_del_gate has 3 instances in 2 areas:").is_some());
@@ -4167,11 +4172,69 @@ fn deleting_a_blueprint_only_or_cancelling_leaves_its_instances() {
     assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision, "nothing changed");
     assert!(h.state().ws.as_ref().unwrap().module.contains(&gate));
     palette_delete(&mut h, "Del Gate", "Delete");
-    h.get_by_label("Delete, Keep Instances").click();
+    h.key_press(egui::Key::Enter);
     settle(&mut h);
     assert!(h.state().palette_delete.is_none());
     assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
     assert_eq!(both_gits(&mut h, [field, second]), before, "its objects stay");
+}
+
+#[test]
+fn palette_delete_shows_the_script_and_find_references_leaves_everything_in_place() {
+    let Some(DeleteWorld { mut h, field, second }) = delete_world("del-references", false) else {
+        return;
+    };
+    let post = del_key("mg_del_post", ResType::UTW);
+    let before = both_gits(&mut h, [field, second]);
+    let revision = h.state().ws.as_ref().unwrap().revision();
+    palette_delete(&mut h, "Del Post", "Delete");
+    h.get_by_label("Spelled out in scripts (1), which may mean it:");
+    h.get_by_label_contains("mg_del_note.nss line 1:");
+    h.get_by_label("Find References").click();
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none());
+    assert!(h.state().dock.find_tab(&Tab::References).is_some());
+    assert_eq!(h.state().references.query, Some(mg_ui::references::Query::Resource(post)));
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), revision);
+    assert_eq!(both_gits(&mut h, [field, second]), before);
+}
+
+#[test]
+fn palette_delete_waits_for_new_references_before_either_choice() {
+    let Some(DeleteWorld { mut h, .. }) = delete_world("del-reading", false) else { return };
+    palette_delete(&mut h, "Del Gate", "Delete");
+    h.get_by_label("Nothing else in the module names it.");
+    // Change enough resources to need a background read while the question is open.
+    let edits = (0..100)
+        .map(|i| mg_edit::Edit::SetResource {
+            key: del_key(&format!("caller{i}"), ResType::NSS),
+            data: Some(br#"void main() { string s = "mg_del_gate"; }"#.to_vec()),
+        })
+        .collect();
+    h.state_mut().background_jobs = true;
+    h.state_mut().run(mg_ui::Action::Apply(mg_edit::Command::new("Add callers", edits)));
+    let started = std::time::Instant::now();
+    let mut reading = false;
+    while h.query_by_label("Spelled out in scripts (100), which may mean it:").is_none() {
+        assert!(started.elapsed().as_secs() < 30, "references ready in time");
+        h.run_steps(1);
+        if h.query_by_label("Reading the module's references…").is_some() {
+            reading = true;
+            for name in ["Delete, Keep Instances", "Delete with 3 Instances"] {
+                assert!(h.get_by_label(name).accesskit_node().is_disabled());
+            }
+            assert!(!h.get_by_label("Cancel").accesskit_node().is_disabled());
+            assert!(h.query_by_label("Nothing else in the module names it.").is_none());
+        }
+    }
+    assert!(reading);
+    for name in ["Delete, Keep Instances", "Delete with 3 Instances"] {
+        assert!(!h.get_by_label(name).accesskit_node().is_disabled());
+    }
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().palette_delete.is_none());
+    assert!(h.state().ws.as_ref().unwrap().module.contains(&del_key("mg_del_gate", ResType::UTW)));
 }
 
 /// Two blueprints chosen (Ctrl+click) and deleted together: one window,
@@ -4196,6 +4259,9 @@ fn deleting_several_blueprints_asks_once_for_them_all() {
     assert_eq!(draft.blueprints.len(), 2);
     h.get_by_label("Delete these 2 blueprints?");
     assert!(h.query_by_label("These 2 blueprints have 4 instances in 2 areas:").is_some());
+    h.get_by_label("Spelled out in scripts (1), which may mean them:");
+    h.get_by_label_contains("mg_del_note.nss line 1:");
+    assert!(h.query_by_label("Find References").is_none());
     h.get_by_label("Delete with 4 Instances").click();
     settle(&mut h);
     let ws = &h.state().ws.as_ref().unwrap().module;
@@ -4229,6 +4295,7 @@ fn deleting_an_item_blueprint_leaves_the_items_held() {
     palette_delete(&mut h, "Del Torch", "Delete");
     assert!(h.query_by_label("mg_del_torch has 1 instance in 1 area:").is_some());
     assert!(h.query_by_label("Items held in inventories and stores are not removed.").is_some());
+    h.get_by_label("2 places will still refer to it:");
     h.get_by_label("Delete with 1 Instance").click();
     settle(&mut h);
     assert!(!h.state().ws.as_ref().unwrap().module.contains(&torch));
@@ -4260,11 +4327,33 @@ fn deleting_a_blueprint_leaves_a_read_only_area_s_instances() {
     };
     let gate = del_key("mg_del_gate", ResType::UTW);
     let second_before = both_gits(&mut h, [second, second]).remove(0);
-    palette_delete(&mut h, "Del Gate", "Delete");
-    let draft = h.state().palette_delete.clone().expect("the window");
-    assert_eq!((draft.found.removed(), draft.found.total()), (2, 3));
+    // A project reload changes access without editing the module. Both
+    // dialogs must count again and update the references that will remain.
     let said = format!("Not removed: 1 instance in {second}, which is read-only here");
-    assert!(h.query_by_label_contains(&said).is_some(), "said apart");
+    for tree in [true, false] {
+        if tree {
+            tree_delete(&mut h, &[gate]);
+        } else {
+            palette_delete(&mut h, "Del Gate", "Delete");
+        }
+        // A click queued for two must not remove three after the reload.
+        h.get_by_label("Delete with 2 Instances").click();
+        for (code, n) in [("cd", 3), ("ab", 2)] {
+            let m = &mut h.state_mut().ws.as_mut().unwrap().module;
+            let mut project = m.project_file.clone();
+            project.user.builder_code = Some(code.to_owned());
+            m.reread_project_file_as(project);
+            settle(&mut h);
+            h.get_by_label(&format!("Delete with {n} Instances"));
+            assert_eq!(h.query_by_label_contains(&said).is_some(), n == 2);
+            assert_eq!(h.query_by_label("1 place will still refer to it:").is_some(), n == 2);
+        }
+        if tree {
+            h.get_by_label("Cancel").click();
+            settle(&mut h);
+        }
+    }
+
     h.get_by_label("Delete with 2 Instances").click();
     settle(&mut h);
     assert!(!h.state().ws.as_ref().unwrap().module.contains(&gate));
@@ -4282,6 +4371,27 @@ fn tree_delete(h: &mut Harness<'static, Moonglow>, keys: &[ResKey]) {
     h.state_mut().actions.push(action);
     settle(h);
     assert!(h.state().confirm_delete.is_some(), "Delete from Module");
+}
+
+/// A store and an item sold there are both selected for deletion. The
+/// list of placed instances covers the store, but its stock is a separate
+/// reference to the item, even if the builder keeps the placed store.
+#[test]
+fn delete_reports_the_item_in_a_store_even_when_the_store_is_listed() {
+    let Some(DeleteWorld { mut h, .. }) = delete_world("del-store-and-stock", false) else {
+        return;
+    };
+    let torch = del_key("mg_del_torch", ResType::UTI);
+    let store = del_key("mg_del_store", ResType::UTM);
+    let mut g = Gff::new(*b"UTM ");
+    g.root.set("ResRef", mg_gff::Value::resref(store.resref));
+    let edit = mg_edit::Edit::SetResource { key: store, data: Some(g.to_bytes().unwrap()) };
+    let ws = h.state_mut().ws.as_mut().unwrap();
+    ws.apply(mg_edit::Command::new("Add Store Blueprint", vec![edit])).unwrap();
+    tree_delete(&mut h, &[store, torch]);
+    h.get_by_label("Delete with 2 Instances");
+    // The chest and the store both hold a torch.
+    h.get_by_label("2 places will still refer to them:");
 }
 
 /// The module tree's Delete of a blueprint placed in two areas offers

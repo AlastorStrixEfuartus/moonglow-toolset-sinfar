@@ -139,12 +139,30 @@ impl Host for AtOnce {
 }
 
 /// The enabled plugins with a handler of an event of `kind`, each with its
-/// settings: the plugin, the handler's id, its settings.
-fn handlers(app: &Moonglow, kind: EventKind) -> Vec<(Plugin, String, mg_plugin::Settings)> {
+/// settings: the plugin, the handler's id, its settings. (An external
+/// program only as it is allowed now: the caller runs them at once.)
+fn handlers(app: &mut Moonglow, kind: EventKind) -> Vec<(Plugin, String, mg_plugin::Settings)> {
+    handlers_with(app, kind, |_| {})
+}
+
+fn handlers_with(
+    app: &mut Moonglow,
+    kind: EventKind,
+    mut blocked: impl FnMut(&str),
+) -> Vec<(Plugin, String, mg_plugin::Settings)> {
+    let wanted: Vec<Plugin> = (app.enabled_plugins().into_iter())
+        .filter(|p| p.manifest.events.iter().any(|e| e.on == kind))
+        .cloned()
+        .collect();
     let mut out = Vec::new();
-    for p in app.enabled_plugins() {
+    for p in wanted {
+        let name = p.manifest.name.clone();
+        let Some(p) = app.cleared_to_run(p) else {
+            blocked(&name);
+            continue;
+        };
         for e in p.manifest.events.iter().filter(|e| e.on == kind) {
-            out.push((p.clone(), e.id.clone(), app.plugin_settings(p)));
+            out.push((p.clone(), e.id.clone(), app.plugin_settings(&p)));
         }
     }
     out
@@ -299,34 +317,45 @@ pub(crate) fn hold_save(app: &mut Moonglow, then: Action) -> bool {
     if std::mem::take(&mut app.plugins.save.cleared) {
         return false;
     }
-    let wanted = handlers(app, EventKind::ResourceSaving);
-    if wanted.is_empty() {
+    let mut heard = Vec::new();
+    let wanted = handlers_with(app, EventKind::ResourceSaving, |name| {
+        heard.push(Heard {
+            plugin: name.to_string(),
+            resource: None,
+            text: "Could not check the save. The program no longer has permission to run.".into(),
+            refused: false,
+            fix: None,
+        });
+    });
+    if wanted.is_empty() && heard.is_empty() {
         return false;
     }
     let Some((module, event)) = saving(app, EventKind::ResourceSaving) else { return false };
     if event.resources.is_empty() {
         return false;
     }
-    let mut heard = Vec::new();
     for (plugin, id, settings) in wanted {
         let name = plugin.manifest.name.clone();
-        match run_at_once(app, &plugin, &id, &event, module.clone(), settings) {
-            Ok(outcome) => heard.extend(outcome.said.into_iter().map(|s| Heard {
-                plugin: name.clone(),
-                resource: Some(s.resource),
-                text: s.text,
-                refused: s.refused,
-                fix: s.fix,
-            })),
-            // (A plugin that can't check refuses nothing.)
-            Err(e) => heard.push(Heard {
-                plugin: name.clone(),
-                resource: None,
-                text: format!("could not check the save: {}", why(&e)),
-                refused: false,
-                fix: None,
-            }),
-        }
+        let reports = match run_at_once(app, &plugin, &id, &event, module.clone(), settings) {
+            Ok(outcome) => outcome.said,
+            Err(e) => {
+                heard.push(Heard {
+                    plugin: name.clone(),
+                    resource: None,
+                    text: format!("could not check the save: {}", why(&e)),
+                    refused: false,
+                    fix: None,
+                });
+                e.refusals().collect()
+            }
+        };
+        heard.extend(reports.into_iter().map(|s| Heard {
+            plugin: name.clone(),
+            resource: Some(s.resource),
+            text: s.text,
+            refused: s.refused,
+            fix: s.fix,
+        }));
     }
     if heard.is_empty() {
         return false;
@@ -368,7 +397,7 @@ pub(crate) fn queue_saved(app: &mut Moonglow, was: Option<&mg_module::Module>) {
 /// The window of a held save: what the plugins said, each with its fix;
 /// Save Anyway (not for a refusal) and Cancel.
 pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
-    let Some(held) = app.plugins.save.held.clone() else { return };
+    let Some(mut held) = app.plugins.save.held.take() else { return };
     let refused = held.heard.iter().any(|h| h.refused);
     let mut fixed = None;
     let modal =
@@ -380,11 +409,11 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
                     // (Never past the application's window: the modal holds it.)
                     ui.set_width(ui.available_width().min(540.0));
                     ui.label(if refused {
-            "A plugin refuses what the save would write. Nothing was written; change it (or \
-             make the fix offered), then save again."
-        } else {
-            "The plugins have warnings about what the save would write. Nothing is written yet."
-        });
+                        "A plugin stopped this save. Fix the reported problems and save again."
+                    } else {
+                        "Review the plugin warnings before saving. Nothing has been written yet."
+                    });
+
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (i, h) in held.heard.iter().enumerate() {
@@ -402,28 +431,23 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
                             });
                             ui.label(&h.text);
                             if let Some(fix) = &h.fix
-                            && ui
-                                .button(&fix.label)
-                                .on_hover_text(
-                                    "Make this change (Edit › Undo takes it back), and save again",
-                                )
-                                .clicked()
-                        {
-                            fixed = Some(i);
-                        }
+                                && ui.button(&fix.label)
+                                    .on_hover_text("Apply this fix and retry the save (Edit › Undo reverses the fix)")
+                                    .clicked()
+                            {
+                                fixed = Some(i);
+                            }
                         }
                     });
                     ui.separator();
-                    ui.weak(
-            "Plugins check a save as their manifests declare (the Plugins tab lists what each \
-             does, and disables one).",
-        );
+                    ui.weak("Use the Plugins tab to review save checks or disable a plugin.");
+
                     let foot = crate::widgets::Foot::new();
                     let foot = match refused {
                         true => foot.leave("Close"),
                         false => foot
                             .main("Save Anyway", true)
-                            .tip("Write the module as it is")
+                            .tip("Save despite the warnings")
                             .no_enter()
                             .cancel(),
                     };
@@ -435,17 +459,11 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
     let (stop, pressed) = (modal.should_close(), modal.inner);
     let (anyway, close) = (pressed.main(), pressed.cancelled());
     if let Some(i) = fixed {
-        let fix = held.heard[i].fix.clone().expect("a fix was clicked");
-        app.plugins.save.held = None;
-        apply_save_fix(
-            app,
-            held.heard[i].plugin.clone(),
-            fix.label.clone(),
-            fix.command(),
-            held.then,
-        );
+        let heard = held.heard.swap_remove(i);
+        let fix = heard.fix.expect("a fix was clicked");
+        let command = Command::new(fix.label.clone(), fix.edits);
+        apply_save_fix(app, heard.plugin, fix.label, command, held.then);
     } else if anyway {
-        app.plugins.save.held = None;
         app.plugins.save.cleared = true;
         // (The claims were asked before the plugins, and the module is as
         // it was then: not asked again. Of a Save As they are not asked,
@@ -456,12 +474,11 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
         }
         app.actions.push(held.then);
     } else if close || stop {
-        app.plugins.save.held = None;
         app.log.said(
             if refused { Level::Warning } else { Level::Info },
             match refused {
-                true => "Not saved: a plugin refused it, for what follows".to_string(),
-                false => "Not saved: canceled, after the plugins' warnings that follow".to_string(),
+                true => "A plugin stopped the save.".to_string(),
+                false => "Save canceled after plugin warnings.".to_string(),
             },
         );
         for h in &held.heard {
@@ -471,6 +488,8 @@ pub(crate) fn window(app: &mut Moonglow, ctx: &egui::Context) {
                 format!("{}: {at}{}", h.plugin, h.text),
             );
         }
+    } else {
+        app.plugins.save.held = Some(held);
     }
 }
 
