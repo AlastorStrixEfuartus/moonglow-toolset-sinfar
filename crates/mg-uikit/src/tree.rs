@@ -330,8 +330,10 @@ fn eye_rect(ui: &Ui, rect: Rect) -> Rect {
 /// the row). A toggle for a screen reader (said pressed while shown),
 /// named by its own name. Its response; clicked, the caller shows or hides
 /// what it stands for. Drawn after the row ([`paint_toggle`]), over its fill.
-fn eye_button(ui: &mut Ui, rect: Rect, row_id: egui::Id, eye: &Eye) -> Response {
-    let response = ui.interact(rect, row_id.with("eye"), Sense::click());
+fn eye_button(ui: &mut Ui, rect: Rect, row_id: egui::Id, eye: &Eye, draggable: bool) -> Response {
+    // Capture vertical sweeps on object toggles before the surrounding scroll area.
+    let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+    let response = ui.interact(rect, row_id.with("eye"), sense);
     let enabled = ui.is_enabled();
     response
         .widget_info(|| WidgetInfo::selected(Role::Button, enabled, eye.shown, eye.name.clone()));
@@ -522,8 +524,8 @@ impl TreeGroup {
         ui.vertical(|ui| {
             let id = ui.make_persistent_id(id_salt);
             let mut row = line.allocate(ui, Sense::click(), Some(id));
-            let eye =
-                (line.eye.as_ref()).map(|eye| eye_button(ui, eye_rect(ui, row.rect), id, eye));
+            let eye = (line.eye.as_ref())
+                .map(|eye| eye_button(ui, eye_rect(ui, row.rect), id, eye, false));
             let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
             if let Some(open) = open {
                 if open != state.is_open() {
@@ -713,11 +715,11 @@ impl TreeRow {
         let cursor = line.cursor.as_ref().map(|toggle| {
             let shift = if line.eye.is_some() { EYE + ROW_GAP } else { 0.0 };
             let rect = eye_rect(ui, row.rect).translate(vec2(-shift, 0.0));
-            eye_button(ui, rect, row.response.id.with("cursor"), toggle)
+            eye_button(ui, rect, row.response.id.with("cursor"), toggle, true)
         });
         let eye = (line.eye.as_ref()).map(|eye| {
             let rect = eye_rect(ui, row.rect);
-            eye_button(ui, rect, row.response.id, eye)
+            eye_button(ui, rect, row.response.id, eye, line.cursor.is_some())
         });
         let (enabled, selected) = (ui.is_enabled(), line.marked);
         // (A row that takes no click, as [`TreeRow::dim`]'s, is a label.)

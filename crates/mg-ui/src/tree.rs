@@ -1271,11 +1271,15 @@ pub(crate) fn contents_ui(
                             .quiet(flags.hidden || !seen)
                             .selected(is_marked)
                             .show_parts(ui);
-                        if row.eye.is_some_and(|r| r.clicked()) {
-                            keys.toggle = Some((key, Toggle::Eye));
-                        }
-                        if row.cursor.is_some_and(|r| r.clicked()) {
-                            keys.toggle = Some((key, Toggle::Cursor));
+                        for (column, button) in [(Toggle::Eye, row.eye), (Toggle::Cursor, row.cursor)] {
+                            let Some(button) = button else { continue };
+                            let drag = button.drag_started_by(egui::PointerButton::Primary);
+                            if drag || button.clicked() {
+                                keys.toggle = Some((key, column, drag));
+                            }
+                            if keys.sweeping {
+                                keys.targets.push((key, column, button.rect.intersect(button.interact_rect)));
+                            }
                         }
                         if flags.hidden || flags.unselectable {
                             let why = if flags.hidden {
@@ -1625,7 +1629,9 @@ pub(crate) struct ContentKeys {
     pub(crate) listed: Vec<(mg_area::ObjectKind, bool, Order)>,
     /// The kind whose eye was clicked (the Outliner's).
     pub(crate) eye: Option<mg_area::ObjectKind>,
-    pub(crate) toggle: Option<(Placed, crate::object_filters::Toggle)>,
+    pub(crate) toggle: Option<(Placed, crate::object_filters::Toggle, bool)>,
+    pub(crate) sweeping: bool,
+    pub(crate) targets: Vec<(Placed, crate::object_filters::Toggle, egui::Rect)>,
     /// What the Start Location row asked ([`StartRow`]): Select, Go or
     /// Adjust.
     pub(crate) start_asked: Option<Asked>,

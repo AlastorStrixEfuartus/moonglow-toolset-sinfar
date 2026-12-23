@@ -1005,6 +1005,20 @@ the right of each placed object's row.
   box selection and Shift ranges skip it. The category eye preserves both
   choices. To see the object, both eyes must be on.
 
+**Change several objects at once**
+
+- Click the **cursor** or **eye** in the Outliner header to change that
+  setting for every placed object in this area, including collapsed kinds
+  and rows outside the visible list. If any objects have that setting
+  disabled, the first click restores it for all. The next click disables it
+  for all. Category eyes and the Start Location marker stay independent.
+- Drag up or down along either column. Every icon crossed takes the same
+  setting as the first one, even if you pass over it twice. Start on a
+  crossed-out icon to restore a range.
+- Select several objects and click either icon on a selected row to apply
+  it to the whole selection. Clicking an unselected row's icon changes
+  only that object.
+
 These are personal editor preferences. They leave the module, Sinfar ERFs
 and the existing **Lock** setting unchanged. Moonglow remembers them by
 module path and area under **open-tabs/outliner** in its data folder. A new

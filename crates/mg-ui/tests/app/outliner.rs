@@ -1467,3 +1467,111 @@ fn cursor_clicks_through_overlapping_models_and_the_eye_is_independent() {
     in_outliner(&h, &eye).click();
     until(&mut h, "restored", |h| h.state().area_views[&area].pick(pos) == Some(first));
 }
+
+#[test]
+fn header_filters_cover_collapsed_kinds_and_restore_mixed_columns() {
+    let Some((mut h, area)) = outliner_harness("outliner-all", 80) else { return };
+    let rev = h.state().ws.as_ref().unwrap().revision();
+    let check = |h: &Harness<'_, Moonglow>, hidden, blocked| {
+        let objects = &h.state().area_views[&area].model.as_ref().unwrap().objects;
+        assert_eq!(objects.len(), 82);
+        assert!(
+            objects.iter().all(|o| o.editor_hidden == hidden && o.editor_unselectable == blocked)
+        );
+    };
+    in_outliner(&h, "Hide all objects in this area").click();
+    h.run_steps(3);
+    check(&h, true, false);
+    in_outliner(&h, "Disable selection of all objects in this area").click();
+    h.run_steps(3);
+    check(&h, true, true);
+    in_outliner(&h, "Show all objects in this area").click();
+    h.run_steps(3);
+    check(&h, false, true);
+    in_outliner(&h, "Allow selection of all objects in this area").click();
+    h.run_steps(3);
+    check(&h, false, false);
+    in_outliner(&h, "80 placeables").click();
+    until(&mut h, "first rows", |h| outliner_row(h, "Visible placeable 2").is_some());
+    rest(&mut h);
+    in_outliner(&h, "Visible placeable 1").click();
+    h.run_steps(3);
+    in_outliner(&h, "Selectable placeable 2").click();
+    h.run_steps(3);
+    in_outliner(&h, "Show all objects in this area").click();
+    h.run_steps(3);
+    in_outliner(&h, "Allow selection of all objects in this area").click();
+    h.run_steps(3);
+    check(&h, false, false);
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), rev);
+}
+
+#[test]
+fn selected_rows_change_together_but_an_unselected_row_changes_alone() {
+    let Some((mut h, area)) = outliner_harness("outliner-selected", 5) else { return };
+    in_outliner(&h, "5 placeables").click();
+    until(&mut h, "rows", |h| outliner_row(h, "Selectable placeable 5").is_some());
+    rest(&mut h);
+    let p = |i| (ObjectKind::Placeable, i);
+    let group = vec![p(0), p(2), (ObjectKind::Waypoint, 1)];
+    for column in ["Selectable", "Visible"] {
+        h.state_mut().area_views.get_mut(&area).unwrap().selection = group.clone();
+        h.run_steps(5);
+        rest(&mut h);
+        in_outliner(&h, &format!("{column} placeable 2")).click();
+        h.run_steps(3);
+        assert_eq!(selection(&h, area), group);
+        in_outliner(&h, &format!("{column} placeable 3")).click();
+        h.run_steps(3);
+        assert!(selection(&h, area).is_empty());
+        for o in &h.state().area_views[&area].model.as_ref().unwrap().objects {
+            let restricted =
+                if column == "Visible" { o.editor_hidden } else { o.editor_unselectable };
+            let key = (o.kind, o.index);
+            assert_eq!(restricted, group.contains(&key) || key == p(1), "{key:?}");
+        }
+        let reset = if column == "Visible" {
+            "Show all objects in this area"
+        } else {
+            "Allow selection of all objects in this area"
+        };
+        in_outliner(&h, reset).click();
+        h.run_steps(3);
+    }
+}
+
+#[test]
+fn drag_paints_one_column_in_both_directions_even_across_mixed_and_revisited_rows() {
+    let Some((mut h, area)) = outliner_harness("outliner-sweep", 6) else { return };
+    in_outliner(&h, "6 placeables").click();
+    until(&mut h, "rows", |h| outliner_row(h, "Selectable placeable 6").is_some());
+    rest(&mut h);
+    for column in ["Selectable", "Visible"] {
+        let label = |n| format!("{column} placeable {n}");
+        in_outliner(&h, &label(3)).click();
+        h.run_steps(3);
+        let from = in_outliner(&h, &label(2)).rect().center();
+        let to = in_outliner(&h, &label(5)).rect().center();
+        h.hover_at(from);
+        h.run_steps(2);
+        h.drag_at(from);
+        h.step();
+        h.hover_at(to);
+        h.step();
+        h.hover_at(from);
+        h.step();
+        h.drop_at(from);
+        h.run_steps(3);
+        for n in 1..=6 {
+            assert_eq!(pressed(&in_outliner(&h, &label(n))), !(2..=5).contains(&n), "{column} {n}");
+            let other = if column == "Visible" { "Selectable" } else { "Visible" };
+            assert!(pressed(&in_outliner(&h, &format!("{other} placeable {n}"))));
+        }
+        assert_eq!(from, in_outliner(&h, &label(2)).rect().center());
+        drag(&mut h, to, from);
+        for n in 1..=6 {
+            assert!(pressed(&in_outliner(&h, &label(n))), "{column} {n} restored");
+        }
+        assert!(selection(&h, area).is_empty());
+    }
+}

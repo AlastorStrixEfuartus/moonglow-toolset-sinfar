@@ -16,10 +16,19 @@ pub(crate) struct Flags {
     pub unselectable: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Toggle {
     Eye,
     Cursor,
+}
+
+impl Toggle {
+    pub(crate) fn restricted(self, flags: Flags) -> bool {
+        match self {
+            Self::Eye => flags.hidden,
+            Self::Cursor => flags.unselectable,
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -137,25 +146,55 @@ pub(crate) fn prepare(app: &mut Moonglow, area: ResRef) {
     app.object_filters.insert(area, filters);
 }
 
-pub(crate) fn toggle(app: &mut Moonglow, area: ResRef, key: Placed, toggle: Toggle) {
-    prepare(app, area);
-    let Some(filters) = app.object_filters.get_mut(&area) else { return };
-    let flags = filters.objects.entry(key).or_default();
-    match toggle {
-        Toggle::Eye => flags.hidden = !flags.hidden,
-        Toggle::Cursor => flags.unselectable = !flags.unselectable,
+/// Set a single column to the same value for a selection or a sweep.
+/// Crossing an already painted row a second time has no effect.
+pub(crate) fn set(
+    app: &mut Moonglow,
+    area: ResRef,
+    keys: impl IntoIterator<Item = Placed>,
+    column: Toggle,
+    restricted: bool,
+) -> bool {
+    let Some(filters) = app.object_filters.get_mut(&area) else { return false };
+    let mut changed = false;
+    for key in keys {
+        let mut flags = filters.flags(key);
+        if column.restricted(flags) == restricted {
+            continue;
+        }
+        match column {
+            Toggle::Eye => flags.hidden = restricted,
+            Toggle::Cursor => flags.unselectable = restricted,
+        }
+        if flags == Flags::default() {
+            filters.objects.remove(&key);
+        } else {
+            filters.objects.insert(key, flags);
+        }
+        changed = true;
     }
-    if *flags == Flags::default() {
-        filters.objects.remove(&key);
+    if changed {
+        filters.changed = true;
+        if let Some(view) = app.area_views.get_mut(&area) {
+            view.apply_filters(filters);
+        }
     }
-    filters.changed = true;
-    if let Some(view) = app.area_views.get_mut(&area) {
-        view.apply_filters(filters);
-    }
-    save(app, area);
+    changed
 }
 
-fn save(app: &mut Moonglow, area: ResRef) {
+/// Count the GIT lists themselves, including closed kinds and offscreen rows.
+pub(crate) fn set_all(app: &mut Moonglow, area: ResRef, column: Toggle, restricted: bool) {
+    let Some(ws) = app.ws.as_mut() else { return };
+    let Ok(doc) = ws.doc(&ResKey::new(area, ResType::GIT)) else { return };
+    let counts =
+        ObjectKind::ALL.map(|kind| (kind, doc.root.list(kind.list()).map_or(0, |v| v.len())));
+    let keys = counts.into_iter().flat_map(|(kind, n)| (0..n).map(move |i| (kind, i)));
+    if set(app, area, keys, column, restricted) {
+        save(app, area);
+    }
+}
+
+pub(crate) fn save(app: &mut Moonglow, area: ResRef) {
     let Some(path) = file(app, area) else { return };
     let Some(filters) = app.object_filters.get_mut(&area) else { return };
     if filters.unreadable.as_ref() == Some(&path) {

@@ -68,6 +68,7 @@ use mg_core::ResRef;
 use mg_resman::ResKey;
 
 use crate::Moonglow;
+use crate::object_filters::{self, Toggle};
 use crate::palette_view::{Keys, give_keys, keys_are};
 use crate::tree::{self, Asked, Look, Placed, Step, TreeAt};
 
@@ -141,6 +142,7 @@ pub(crate) const OUTLINER_HEADER: &str = "Outliner Header";
 /// The Outliner's own state (its rows' open states are egui's).
 #[derive(Debug, Default)]
 pub(crate) struct Outliner {
+    sweep: Option<Sweep>,
     /// The area's view's selection as last seen, with its area, and
     /// whether the start location was what it had selected.
     seen: Option<(ResRef, Vec<Placed>, bool)>,
@@ -533,10 +535,126 @@ pub(crate) fn window_ui(app: &mut Moonglow, ui: &mut Ui, owner: Owner) {
     }
 }
 
+/// A sweep paints the initial value, including rows crossed between frames.
+#[derive(Debug)]
+struct Sweep {
+    area: ResRef,
+    column: Toggle,
+    restricted: bool,
+    previous: egui::Pos2,
+}
+
+impl Sweep {
+    fn crosses(&self, to: egui::Pos2, rect: egui::Rect) -> bool {
+        let from = self.previous;
+        if !rect.is_positive() || !egui::Rect::from_two_pos(from, to).intersects(rect) {
+            return false;
+        }
+        let delta = to - from;
+        if delta.y == 0.0 {
+            return true;
+        }
+        // Clip the segment to the button's vertical span, then test its X range.
+        let x = |y: f32| from.x + delta.x * ((y - from.y) / delta.y).clamp(0.0, 1.0);
+        let (a, b) = (x(rect.top()), x(rect.bottom()));
+        a.min(b) <= rect.right() && a.max(b) >= rect.left()
+    }
+}
+
+/// A mixed column always restores all first. Group eyes belong to the
+/// shared area toolbar and are deliberately independent of these buttons.
+fn filter_buttons(
+    ui: &mut Ui,
+    filters: Option<&object_filters::Filters>,
+) -> Option<(Toggle, bool)> {
+    use mg_uikit::Icon;
+    let any =
+        |column: Toggle| filters.is_some_and(|f| f.objects.values().any(|&v| column.restricted(v)));
+    let blocked = any(Toggle::Cursor);
+    let hidden = any(Toggle::Eye);
+    let cursor = if blocked {
+        "Allow selection of all objects in this area"
+    } else {
+        "Disable selection of all objects in this area"
+    };
+    let button = crate::widgets::icon_button(ui, Icon::Select, cursor, cursor);
+    if blocked {
+        let center = button.rect.center();
+        let d = egui::vec2(7.0, -7.0);
+        ui.painter().line_segment(
+            [center - d, center + d],
+            egui::Stroke::new(1.7, ui.visuals().text_color()),
+        );
+    }
+    let (icon, eye) = if hidden {
+        (Icon::EyeOff, "Show all objects in this area")
+    } else {
+        (Icon::Eye, "Hide all objects in this area")
+    };
+    let visible = crate::widgets::icon_button(ui, icon, eye, eye);
+    if button.clicked() {
+        Some((Toggle::Cursor, !blocked))
+    } else if visible.clicked() {
+        Some((Toggle::Eye, !hidden))
+    } else {
+        None
+    }
+}
+
+fn row_filters(app: &mut Moonglow, ui: &Ui, area: ResRef, keys: &tree::ContentKeys) {
+    let (origin, pos, down) = ui
+        .input(|i| (i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.primary_down()));
+    let mut changed = false;
+    if let Some((key, column, drag)) = keys.toggle {
+        let flags = app.object_filters.get(&area).map(|f| f.flags(key)).unwrap_or_default();
+        let restricted = !column.restricted(flags);
+        // Take the selection before changing it. Both restrictions deselect
+        // their targets immediately, including any outside the scroll window.
+        let targets = if app.outliner.chosen.contains(&key) {
+            app.outliner.chosen.iter().copied().collect()
+        } else {
+            vec![key]
+        };
+        changed = object_filters::set(app, area, targets, column, restricted);
+        if drag && let Some(previous) = origin {
+            app.outliner.sweep = Some(Sweep { area, column, restricted, previous });
+        } else if changed {
+            object_filters::save(app, area);
+        }
+    }
+    if let Some(mut sweep) = app.outliner.sweep.take() {
+        if let Some(to) = pos {
+            let hits = keys.targets.iter().filter_map(|&(key, column, rect)| {
+                (column == sweep.column && sweep.crosses(to, rect)).then_some(key)
+            });
+            changed |= object_filters::set(app, area, hits, sweep.column, sweep.restricted);
+            sweep.previous = to;
+        }
+        if down {
+            app.outliner.sweep = Some(sweep);
+        } else {
+            // Save once per gesture, even if released outside the list.
+            object_filters::save(app, area);
+        }
+    }
+    if changed {
+        made_here(app, area);
+        ui.ctx().request_repaint();
+    }
+}
+
 fn panel(app: &mut Moonglow, ui: &mut Ui) {
     let Some(area) = area(app) else { return };
     let ctx = ui.ctx().clone();
     mg_uikit::name_group(ui, OUTLINER);
+    object_filters::prepare(app, area);
+    if let Some(sweep) = &app.outliner.sweep
+        && (sweep.area != area || ui.input(|i| i.pointer.primary_pressed()))
+    {
+        let old = sweep.area;
+        app.outliner.sweep = None;
+        object_filters::save(app, old);
+    }
     // Another area listed: what was kept of the rows of the one before
     // goes (the keys' row, the anchor, a kind to open, what was typed),
     // so that no key acts on a row of an area not shown; the keys, if
@@ -596,11 +714,17 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     let keymap = &app.keymap;
     let header = mg_uikit::shell::PanelHeader::new(OUTLINER).detail(detail).name(OUTLINER_HEADER);
     let shown = header.show(ui, |ui| {
+        let all = filter_buttons(ui, app.object_filters.get(&area));
         let fold = crate::palette_view::fold_icons(ui, "kind", keymap);
         header_end(ui, false);
-        fold
+        (all, fold)
     });
-    let mut fold = shown.inner;
+    let (all, mut fold) = shown.inner;
+    if let Some((column, restricted)) = all {
+        object_filters::set_all(app, area, column, restricted);
+        made_here(app, area);
+        ctx.request_repaint();
+    }
     fold = fold.or(app.outliner.fold_all.take());
     if here && let Some(asked) = crate::palette_view::fold_keys(ui, &app.keymap) {
         app.outliner.fold_all = Some(asked);
@@ -629,6 +753,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
     let mut keys = tree::ContentKeys {
         viewer_found: app.viewer_found(),
         cursor: app.outliner.cursor,
+        sweeping: app.outliner.sweep.is_some() || ui.input(|i| i.pointer.primary_down()),
         moved: std::mem::take(&mut app.outliner.cursor_moved),
         menu: Some(outliner_keys),
         fold: app.outliner.fold.take(),
@@ -693,10 +818,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         rows.inner_rect.height(),
         pitch,
     );
-    if let Some((key, toggle)) = keys.toggle {
-        crate::object_filters::toggle(app, area, key, toggle);
-        ctx.request_repaint();
-    }
+    row_filters(app, ui, area, &keys);
     // An eye clicked: its kind shown or hidden, in every view.
     if let Some(kind) = keys.eye {
         crate::area_view::show_kind(app, area, kind, !shown[kind.index()]);
