@@ -46,6 +46,7 @@ mod handles;
 mod header;
 pub(crate) mod header_menu;
 pub mod ruler;
+mod sinfar_rotation;
 mod walk_overlay;
 pub(crate) use header::START_TIP;
 pub(crate) mod tools;
@@ -342,6 +343,7 @@ struct TurnRing {
 /// Shift is held.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TiltRing {
+    sinfar: bool,
     /// 0: about the model's X (Y Rotation tips it so), 1: about its Y (Z
     /// Rotation leans it so).
     axis: usize,
@@ -459,6 +461,7 @@ impl Handle {
             Handle::Arrow(a) => {
                 ["Move East or West", "Move North or South", "Raise or Lower"][a.axis]
             }
+            Handle::Tilt(r) if r.sinfar => sinfar_rotation::LABELS[r.axis],
             Handle::Tilt(r) => ["Tilt (Y Rotation)", "Tilt (Z Rotation)"][r.axis],
             Handle::Ring(_) => "Turn",
             Handle::StartTip => "Turn Start Location",
@@ -811,6 +814,7 @@ pub struct AreaView {
     pub(crate) held: Held,
     /// Options › Area: the turning ring shows around the selection.
     pub turn_ring: bool,
+    sinfar_rotations: std::collections::BTreeMap<usize, sinfar_rotation::Pose>,
     /// Why the area is read-only here, where it is (another builder's, in
     /// a project that keeps those read-only: `claims::access`): it is
     /// looked at and selected in, its tools off, its forms gray.
@@ -1651,6 +1655,7 @@ impl AreaView {
             drag: None,
             held: Held::default(),
             turn_ring: true,
+            sinfar_rotations: Default::default(),
             read_only: None,
             outline: Vec::new(),
             rectangle: false,
@@ -2697,7 +2702,8 @@ impl AreaView {
     /// [`mg_area::VisualTransform::matrix`]).
     fn tilt_rings(&self, model: &AreaModel) -> Vec<TiltRing> {
         let Some(camera) = self.camera().filter(|_| self.turn_ring) else { return Vec::new() };
-        self.chosen(model)
+        let mut rings: Vec<_> = self
+            .chosen(model)
             .filter(|o| o.takes_visual_transform())
             .flat_map(|o| {
                 let visual = o.visual.unwrap_or_default();
@@ -2709,11 +2715,47 @@ impl AreaView {
                 let radius = self.handle_radius(&camera, pivot);
                 let ring = |axis: usize, n: Vec3| {
                     let u = n.any_orthonormal_vector();
-                    TiltRing { axis, of: (o.kind, o.index), pivot, radius, u, v: n.cross(u) }
+                    TiltRing {
+                        sinfar: false,
+                        axis,
+                        of: (o.kind, o.index),
+                        pivot,
+                        radius,
+                        u,
+                        v: n.cross(u),
+                    }
                 };
                 [ring(0, about_x * Vec3::X), ring(1, about_y * Vec3::Y)]
             })
-            .collect()
+            .collect();
+        for o in self.chosen(model).filter(|o| o.kind == ObjectKind::Placeable && o.is_static) {
+            if let Some(pose) = self.sinfar_rotations.get(&o.index) {
+                let pivot = o.model_transform().transform_point3(pose.offset);
+                let radius = self.handle_radius(&camera, pivot);
+                for axis in 0..3 {
+                    let normal =
+                        glam::Quat::from_rotation_z(o.client_rotation()) * pose.normal(axis);
+                    // At a quarter turn of the middle Euler angle two axes coincide.
+                    // Give the inner ring its own radius so either field can still be picked.
+                    let radius = if axis == 0 && pose.normal(0).z.abs() > 0.96 {
+                        radius * 0.62
+                    } else {
+                        radius
+                    };
+                    let u = normal.any_orthonormal_vector();
+                    rings.push(TiltRing {
+                        sinfar: true,
+                        axis,
+                        of: (o.kind, o.index),
+                        pivot,
+                        radius,
+                        u,
+                        v: normal.cross(u),
+                    });
+                }
+            }
+        }
+        rings
     }
 
     /// The handles for scaling the selection's models: one beside each
@@ -3163,6 +3205,9 @@ impl AreaView {
         let (Some(model), Some(Drag::Tilt { ring, angle, .. })) = (&self.model, self.drag) else {
             return Vec::new();
         };
+        if ring.sinfar {
+            return Vec::new();
+        }
         let tilts: Vec<usize> = self
             .selected_indices()
             .filter(|&i| model.objects[i].takes_visual_transform() && !model.objects[i].locked)
@@ -3960,7 +4005,12 @@ fn show(
     // another's now.)
     if matches!(
         view.drag,
-        Some(Drag::FaceSpawn { .. } | Drag::MoveSpawn { .. } | Drag::MoveCorner { .. })
+        Some(
+            Drag::FaceSpawn { .. }
+                | Drag::MoveSpawn { .. }
+                | Drag::MoveCorner { .. }
+                | Drag::Tilt { ring: TiltRing { sinfar: true, .. }, .. }
+        )
     ) {
         view.drag = None;
     }
@@ -4489,6 +4539,7 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         view.redraw = None;
         view.drag = view.drag.filter(|d| matches!(d, Drag::Box { .. }));
     }
+    sinfar_rotation::read_selection(app, ui.ctx(), &mut view);
     let top = ui.cursor().top();
     header::header(app, ui, &mut view);
     // Whose the area is, where it isn't the builder's (the claims table).
@@ -5045,6 +5096,7 @@ fn viewport(
     // The scene, with the drag (or Adjust Location) applied to what it
     // moves.
     let (dragged, tilted, scaled) = (view.dragged(), view.tilted(), view.scaled());
+    let sinfar_turns = sinfar_rotation::turns(view);
     let spawn = match view.drag {
         Some(Drag::FaceSpawn { object, point, facing, .. }) => {
             Some((object, point, Led::Face(facing)))
@@ -5058,9 +5110,10 @@ fn viewport(
     // (Where nothing but Adjust Location poses the objects: their boxes
     // kept while its values rest. Not while a drag, a key or a handle
     // poses what it moves.)
-    let kept_poses = (dragged.is_empty() && tilted.is_empty() && scaled.is_empty())
-        .then(|| spawn.is_none().then(|| adjusting.clone()))
-        .flatten();
+    let kept_poses =
+        (dragged.is_empty() && tilted.is_empty() && scaled.is_empty() && sinfar_turns.is_empty())
+            .then(|| spawn.is_none().then(|| adjusting.clone()))
+            .flatten();
     let mut poses = adjusting.0;
     poses.extend(dragged);
     let mut visuals = adjusting.1;
@@ -5071,7 +5124,7 @@ fn viewport(
     // (With other tiles shown, the model that has them.)
     let Some(model) = view.swapped.over(&view.model) else { return };
     let mut copy = view.posed.take();
-    if poses.is_empty() && visuals.is_empty() && spawn.is_none() {
+    if poses.is_empty() && visuals.is_empty() && sinfar_turns.is_empty() && spawn.is_none() {
         copy = None;
     } else {
         if copy.is_none() {
@@ -5079,6 +5132,10 @@ fn viewport(
         }
         let (posed, last) = copy.get_or_insert_with(|| (model.clone(), Vec::new()));
         pose_kept(&mut posed.objects, last, &model.objects, &poses, &visuals, spawn);
+        for turn in &sinfar_turns {
+            posed.objects[turn.object].drag_transform = Some(Box::new(turn.delta));
+            last.push(turn.object);
+        }
     }
     let shown: &AreaModel = copy.as_ref().map_or(model, |(posed, _)| posed);
     // The boxes of the objects selected or marked, as this frame poses
@@ -7850,6 +7907,11 @@ fn input(app: &mut Moonglow, ui: &egui::Ui, view: &mut AreaView, response: &egui
                     move_start_location(app, at);
                 }
             }
+            Some(drag @ Drag::Tilt { ring, .. }) if ring.sinfar => {
+                view.drag = Some(drag);
+                sinfar_rotation::commit(app, view, ring.axis);
+                view.drag = None;
+            }
             Some(drag @ Drag::Tilt { .. }) => {
                 view.drag = Some(drag);
                 let tilted = view.tilted();
@@ -9341,6 +9403,7 @@ fn pose_kept(
     // they differ: most objects have none.)
     for &i in last.iter().chain(&now) {
         let (Some(o), Some(was)) = (posed.get_mut(i), base.get(i)) else { continue };
+        o.drag_transform = None;
         (o.position, o.rotation, o.visual) = (was.position, was.rotation, was.visual);
         if o.outline != was.outline {
             o.outline.clone_from(&was.outline);

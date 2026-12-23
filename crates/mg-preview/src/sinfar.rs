@@ -182,7 +182,7 @@ impl XData {
 
     /// The model-space transform used for the preview. The Sinfar VFX
     /// importer in NeverBlender uses these axes for the same PcPartXData rotation.
-    pub(crate) fn preview_matrix(&self) -> Option<glam::Mat4> {
+    pub fn preview_matrix(&self) -> Option<glam::Mat4> {
         use glam::{Mat4, Vec3};
         let [scale, x, y, z, rx, ry, rz] = std::array::from_fn(|i| {
             self.floats[i]

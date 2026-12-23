@@ -1056,3 +1056,126 @@ fn the_spawn_point_and_the_start_location_answer_as_handles() {
     assert!(said.iter().any(|s| s == "Turn 15°"), "the start's turn snaps: {said:?}");
     drop_drag(&mut h, path[5]);
 }
+
+/// Each of the three Shift rings changes just one XDATA field on a static instance.
+#[test]
+fn sinfar_static_rotation_rings_write_xdata_and_undo_each_drag() {
+    use mg_preview::sinfar::{Adjustment::*, XData};
+    let Some((mut h, area)) = chest_harness("sinfar-rotation-rings") else { return };
+    let key = ResKey::new(area, ResType::GIT);
+    let path = mg_edit::GffPath::root().item("Placeable List", 0);
+    let set = |label: &str, value| mg_edit::Edit::SetField {
+        key,
+        path: path.clone(),
+        label: label.into(),
+        value: Some(value),
+    };
+    let mut local = mg_gff::Struct::new(0);
+    local.set("Name", mg_gff::Value::String(b"XDATA".to_vec()));
+    local.set("Type", mg_gff::Value::Dword(3));
+    let mut initial = XData::default();
+    initial.set_adjustment(PositionX, 0.75).unwrap();
+    initial.set_adjustment(Red, -10.0).unwrap();
+    initial.textures.insert("st_bar".into(), "s_bird".into());
+    local.set("Value", mg_gff::Value::String(initial.encode().unwrap().unwrap().into_bytes()));
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new(
+        "Static XDATA",
+        vec![
+            set("Static", mg_gff::Value::Byte(1)),
+            set("VarTable", mg_gff::Value::List(vec![local])),
+        ],
+    )));
+    settle(&mut h);
+    let object = |h: &mut Harness<'_, Moonglow>| {
+        path.get(&h.state_mut().ws.as_mut().unwrap().doc(&key).unwrap().root).unwrap().clone()
+    };
+    let before = object(&mut h);
+    let chest = h.state().area_views[&area]
+        .model
+        .as_ref()
+        .unwrap()
+        .object(ObjectKind::Placeable, 0)
+        .unwrap();
+    let pivot = chest.model_transform().transform_point3(Vec3::X * 0.75);
+    let stands = glam::Quat::from_rotation_z(chest.client_rotation());
+    let shift = egui::Modifiers::SHIFT;
+    for (field, label, n, yaw, pitch) in [
+        (OrientationZ, "XDATA Z Rotation", Vec3::X, 0.2, 0.3),
+        (OrientationY, "XDATA Y Rotation", -Vec3::Y, 1.4, 0.3),
+        (OrientationX, "XDATA X Rotation", -Vec3::Z, 0.7, 1.2),
+    ] {
+        let o = h.state_mut().area_views.get_mut(&area).unwrap().orbit.as_mut().unwrap();
+        (o.target, o.yaw, o.pitch) = (pivot, yaw, pitch);
+        h.event(egui::Event::ModifiersChanged(shift));
+        h.run_steps(2);
+        let radius = h.state().area_views[&area].handle_radius_at(pivot).unwrap();
+        let normal = stands * n;
+        let u = normal.any_orthonormal_vector();
+        let point = |angle: f32| pivot + radius * (angle.cos() * u + angle.sin() * normal.cross(u));
+        // Pick an exposed segment, away from the arrows and ring crossings.
+        let start = (0..24)
+            .map(|k| k as f32 * std::f32::consts::TAU / 24.0)
+            .find(|&a| {
+                h.hover_at(screen(&h, area, point(a)));
+                h.run_steps(2);
+                words(&h).iter().any(|w| w == label)
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let mut at = screen(&h, area, point(start));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: shift,
+        };
+        h.event(button(at, true));
+        for k in 1..=6 {
+            at = screen(&h, area, point(start + std::f32::consts::FRAC_PI_6 * k as f32 / 6.0));
+            h.hover_at(at);
+        }
+        h.run_steps(1);
+        assert!(h.state().area_views[&area].is_dragging());
+        assert_eq!(object(&mut h), before, "preview only until release");
+        h.event(button(at, false));
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        settle(&mut h);
+        let mut after = object(&mut h);
+        let got = XData::from_object(&after).unwrap().adjustment(field);
+        assert!((got - 30.0).abs() < 1.0, "{label}: {got}");
+        let mut expected = XData::from_object(&before).unwrap();
+        expected.set_adjustment(field, got).unwrap();
+        assert_eq!(
+            XData::from_object(&after).unwrap().encode().unwrap(),
+            expected.encode().unwrap()
+        );
+        after.set("VarTable", before.get("VarTable").unwrap().clone());
+        assert_eq!(after, before, "facing, static flag and EE fields preserved");
+        assert_eq!(h.state().ws.as_ref().unwrap().can_undo(), Some("Rotate Sinfar XDATA"));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        settle(&mut h);
+        assert_eq!(object(&mut h), before);
+    }
+    // A fresh static can use the rings before the first XDATA value exists.
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new(
+        "Clear locals",
+        vec![set("VarTable", mg_gff::Value::List(Vec::new()))],
+    )));
+    settle(&mut h);
+    h.event(egui::Event::ModifiersChanged(shift));
+    h.run_steps(2);
+    let ordinary = h.state().area_views[&area].handle_points(true).len();
+    let tab = Tab::Instance { area, path: path.clone() };
+    for enabled in [true, false] {
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.state_mut().blueprint_pages.insert((key, path.clone()), "Visuals");
+        h.state_mut().actions.push(mg_ui::Action::OpenTab(tab.clone()));
+        settle(&mut h);
+        h.get_by_label("Sinfar replacements (XDATA)").click();
+        h.run_steps(2);
+        close_tab(h.state_mut(), &tab);
+        h.event(egui::Event::ModifiersChanged(shift));
+        h.run_steps(2);
+        assert_eq!(h.state().area_views[&area].handle_points(true).len() > ordinary, enabled);
+        assert!(object(&mut h).list("VarTable").unwrap().is_empty());
+    }
+}

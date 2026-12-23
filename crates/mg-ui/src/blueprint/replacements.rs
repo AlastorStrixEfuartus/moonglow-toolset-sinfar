@@ -334,37 +334,47 @@ fn xdata_command(
         let object = path
             .get(&ws.doc(&key).map_err(|_| "Cannot read placeable")?.root)
             .ok_or("The placeable no longer exists")?;
-        let mut data = mg_preview::sinfar::XData::from_object(object)?;
-        if !update(&mut data)? {
-            continue;
-        }
-        let value = data.encode()?;
-        let mut vars = object.list("VarTable").unwrap_or_default().to_vec();
-        let index = vars
-            .iter()
-            .position(|v| v.string("Name") == Some(b"XDATA") && v.integer("Type") == Some(3));
-        match (index, value) {
-            (Some(i), Some(s)) => vars[i].set("Value", Value::String(s.into_bytes())),
-            (Some(i), None) => {
-                vars.remove(i);
-            }
-            (None, Some(s)) => {
-                let mut v = Struct::new(0);
-                v.set("Name", Value::String(b"XDATA".to_vec()));
-                v.set("Type", Value::Dword(3));
-                v.set("Value", Value::String(s.into_bytes()));
-                vars.push(v);
-            }
-            (None, None) => continue,
-        }
-        edits.push(mg_edit::Edit::SetField {
-            key,
-            path,
-            label: "VarTable".into(),
-            value: Some(Value::List(vars)),
-        });
+        edits.extend(xdata_edit(key, path, object, &update)?);
     }
     Ok((!edits.is_empty()).then(|| mg_edit::Command::new(what, edits)))
+}
+
+/// Change only the XDATA string local, preserving the other fields and variables.
+pub(crate) fn xdata_edit(
+    key: mg_resman::ResKey,
+    path: mg_edit::GffPath,
+    object: &Struct,
+    update: impl FnOnce(&mut mg_preview::sinfar::XData) -> Result<bool, &'static str>,
+) -> Result<Option<mg_edit::Edit>, &'static str> {
+    let mut data = mg_preview::sinfar::XData::from_object(object)?;
+    if !update(&mut data)? {
+        return Ok(None);
+    }
+    let value = data.encode()?;
+    let mut vars = object.list("VarTable").unwrap_or_default().to_vec();
+    let index = vars
+        .iter()
+        .position(|v| v.string("Name") == Some(b"XDATA") && v.integer("Type") == Some(3));
+    match (index, value) {
+        (Some(i), Some(s)) => vars[i].set("Value", Value::String(s.into_bytes())),
+        (Some(i), None) => {
+            vars.remove(i);
+        }
+        (None, Some(s)) => {
+            let mut v = Struct::new(0);
+            v.set("Name", Value::String(b"XDATA".to_vec()));
+            v.set("Type", Value::Dword(3));
+            v.set("Value", Value::String(s.into_bytes()));
+            vars.push(v);
+        }
+        (None, None) => return Ok(None),
+    }
+    Ok(Some(mg_edit::Edit::SetField {
+        key,
+        path,
+        label: "VarTable".into(),
+        value: Some(Value::List(vars)),
+    }))
 }
 
 fn xdata_wheel(
@@ -524,12 +534,24 @@ pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
             .unwrap_or_default()
             .iter()
             .find(|v| v.string("Name") == Some(b"XDATA") && v.integer("Type") == Some(3));
-        let id = f.id("sinfar-texture-mode");
+        let mode_id =
+            |app: &mut crate::Moonglow, key: mg_resman::ResKey, path: &mg_edit::GffPath| {
+                if key.restype == ResType::GIT {
+                    super::sinfar_mode_id(super::follow::window_id(app, key.resref, path))
+                } else {
+                    super::window_state_id(app, key, path, "sinfar-texture-mode")
+                }
+            };
+        let id = mode_id(f.app, f.key, &f.path);
         let mut enabled = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(local.is_some());
         if ui.checkbox(&mut enabled, "Sinfar replacements (XDATA)").changed() {
+            let gallery = f.id("texture-gallery");
             ui.data_mut(|d| {
                 d.insert_temp(id, enabled);
-                d.remove::<TexturePick>(f.id("texture-gallery"));
+                for (key, path) in f.also.iter() {
+                    d.insert_temp(mode_id(f.app, *key, path), enabled);
+                }
+                d.remove::<TexturePick>(gallery);
             });
         }
         if enabled {

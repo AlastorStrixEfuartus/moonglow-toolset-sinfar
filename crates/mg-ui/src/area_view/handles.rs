@@ -488,7 +488,7 @@ pub(super) fn selection(
     // (Tilted, the dragged ring alone, as the board draws it: the other
     // axis' rings go.)
     if let Some(Drag::Tilt { ring, .. }) = view.drag {
-        rings.retain(|r| r.axis == ring.axis);
+        rings.retain(|r| r.axis == ring.axis && r.sinfar == ring.sinfar);
     }
     let eye = view.camera().map(|c| c.eye);
     for ring in &rings {
@@ -510,14 +510,29 @@ pub(super) fn selection(
     // where the model is now (snapped as it is), a hollow dot where the
     // tilt began, a dot and the chip at the grip.
     if let Some(Drag::Tilt { ring, grip, .. }) = view.drag
-        && let Some(&(i, visual)) = view.tilted().first()
+        && let Some((by, text)) = if ring.sinfar {
+            super::sinfar_rotation::turns(view).into_iter().find(|t| t.index == ring.of.1).map(
+                |t| {
+                    (t.by, format!("{} {:.0}°", super::sinfar_rotation::LABELS[ring.axis], t.value))
+                },
+            )
+        } else {
+            view.tilted().first().map(|&(i, visual)| {
+                let was = view
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.objects.get(i))
+                    .and_then(|o| o.visual)
+                    .unwrap_or_default();
+                let field = ring.field();
+                (
+                    wrapped((visual.rotate[field] - was.rotate[field]).to_radians()),
+                    format!("{} Rotation {:.0}°", ["X", "Y", "Z"][field], visual.rotate[field]),
+                )
+            })
+        }
     {
         let h = Handle::Tilt(ring);
-        let was = view.model.as_ref().and_then(|m| m.objects.get(i)).and_then(|o| o.visual);
-        let field = ring.field();
-        // (The short way round: from 170 by 30 the field reads -160.)
-        let by =
-            wrapped((visual.rotate[field] - was.unwrap_or_default().rotate[field]).to_radians());
         let (idle, bright) = (colors.of_handle(&h, false), colors.of_handle(&h, true));
         wedge(canvas, &at, ring.pivot, |a| ring.point(a), (grip, grip + by), idle);
         if let Some(c) = at(ring.point(grip)) {
@@ -525,8 +540,6 @@ pub(super) fn selection(
         }
         if let Some(c) = at(ring.point(grip + by)) {
             canvas.dot(c, 3.5, bright, 1.0, Lay::Top);
-            let name = ["X", "Y", "Z"][field];
-            let text = format!("{name} Rotation {:.0}°", visual.rotate[field]);
             canvas.chip(painter, t, c + RING_CHIP, text, idle);
         }
     }
@@ -729,7 +742,7 @@ const ARROW_CHIP: Vec2 = egui::vec2(10.0, -4.0);
 pub(super) const SCALE_CHIP: Vec2 = egui::vec2(12.0, -12.0);
 
 /// `a` (radians) within half a turn of 0.
-fn wrapped(a: f32) -> f32 {
+pub(super) fn wrapped(a: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     (a + PI).rem_euclid(TAU) - PI
 }

@@ -1179,6 +1179,11 @@ Shared parts:
     **Texture Replacements** and use **Select Texture…** or enter the names.
     The toolset previews the substitution and stores it in the XDATA string
     local. Placeables that already have that local open with this mode selected.
+    To rotate a static placeable in the area view, select it, hold **Shift**,
+    and drag one of the three colored rings. Hover over a ring to see the
+    XDATA rotation field it changes. The model turns around its XDATA offset
+    as you drag. Releasing the mouse commits one change you can undo.
+    The ordinary turning ring still changes the placed object's facing.
     Expand **XDATA adjustments** to edit XYZ position offsets, XYZ orientation
     in degrees, and signed red, green, blue and alpha adjustments (−128 to 127).
     Red, green and blue have sliders and editable numbers. Scroll over an

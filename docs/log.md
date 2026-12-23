@@ -1,5 +1,9 @@
 # Update log
 
+## 2026-12-23
+
+* Documented the three Shift-drag rings for rotating static Sinfar placeables using XDATA. [Blueprints](manual/05-blueprints.md)
+
 ## 2026-12-22
 
 * Expanded the [review of 5.34.0](adversarial-review-5-34.md) with

@@ -647,6 +647,7 @@ mod tests {
             visual: None,
             scopes: Vec::new(),
             is_static: false,
+            drag_transform: None,
             trigger_type: 0,
             conversation: None,
             spawn_points: Vec::new(),

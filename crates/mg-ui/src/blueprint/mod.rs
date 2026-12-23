@@ -40,6 +40,12 @@ pub(crate) mod picker;
 mod placeable;
 pub(crate) mod project_vars;
 mod replacements;
+pub(crate) use replacements::xdata_edit;
+
+/// One mode per placed object across its Properties panel, window, and area view.
+pub(crate) fn sinfar_mode_id(id: egui::Id) -> egui::Id {
+    id.with("sinfar-texture-mode")
+}
 mod scale;
 pub(crate) mod situated;
 mod sound;

@@ -290,6 +290,9 @@ pub struct AreaObject {
     /// A placeable's `Static`: part of the scenery. The game gives a
     /// static placeable no visual transform (Aurora resets it).
     pub is_static: bool,
+    /// Temporary model-space transform while an editor handle is dragged.
+    /// The saved appearance already includes the original XDATA transform.
+    pub drag_transform: Option<Box<Mat4>>,
     /// A trigger's `Type` (0 generic, 1 area transition, 2 trap).
     pub trigger_type: i64,
     /// Its conversation (`Conversation`), if it has one.
@@ -361,6 +364,7 @@ impl AreaObject {
             visual: o.visual,
             scopes: o.scopes,
             is_static: o.is_static,
+            drag_transform: None,
             trigger_type: o.trigger_type,
             conversation: o.conversation,
             spawn_points,
@@ -456,6 +460,9 @@ impl AreaObject {
     /// upright whatever its file says: `placeables_look`, in the client).
     pub fn model_transform(&self) -> Mat4 {
         let stands = self.turned(self.client_rotation());
+        if let Some(delta) = &self.drag_transform {
+            return stands * **delta;
+        }
         match &self.visual {
             Some(v) if self.takes_visual_transform() => stands * v.matrix(),
             _ => stands,
