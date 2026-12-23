@@ -2,6 +2,8 @@
 
 ## 2026-12-23
 
+* Added individual visibility and selection controls to the Sinfar [Outliner](manual/02-main-window.md#the-outliner), saved outside the module.
+
 * Documented the three Shift-drag rings for rotating static Sinfar placeables using XDATA. [Blueprints](manual/05-blueprints.md)
 
 ## 2026-12-22

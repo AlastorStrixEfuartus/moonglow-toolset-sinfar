@@ -304,6 +304,9 @@ pub struct AreaObject {
     pub spawn_facings: Vec<f32>,
     /// Locked in the area editor ([`LOCKED`]): not picked by clicks or boxes.
     pub locked: bool,
+    /// Outliner restrictions for this preview only. Never written to GIT.
+    pub editor_hidden: bool,
+    pub editor_unselectable: bool,
     /// Its outline's own color, red, green and blue ([`OUTLINE_COLOR`],
     /// an encounter's); `None`, its kind's.
     pub outline_color: Option<[u8; 3]>,
@@ -370,6 +373,8 @@ impl AreaObject {
             spawn_points,
             spawn_facings,
             locked: o.locked,
+            editor_hidden: false,
+            editor_unselectable: false,
             lifted: o.lifted,
             outline_color: o.outline_color,
             state: o.state,

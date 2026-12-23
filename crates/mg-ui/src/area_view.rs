@@ -1941,6 +1941,19 @@ impl AreaView {
         self.selection.contains(&(o.kind, o.index))
     }
 
+    pub(crate) fn apply_filters(&mut self, filters: &crate::object_filters::Filters) {
+        self.selection.retain(|key| !filters.objects.contains_key(key));
+        if let Some(model) = &mut self.model {
+            filters.apply(model);
+        }
+        self.posed = None;
+        self.drawn = None;
+        self.overlay_generation += 1;
+        self.model_gen += 1;
+        self.drag_surfaces.borrow_mut().take();
+        self.sound_ranges_kept = None;
+    }
+
     /// The object under the pointer.
     pub fn pick(&self, pos: Pos2) -> Option<usize> {
         // (Locked objects can't be picked: a click passes them by.)
@@ -1957,7 +1970,7 @@ impl AreaView {
             &ray,
             &|i| scene.bounds(model, i),
             &|i| scene.ray_hit(model, i, &ray),
-            &|o| self.show[o.kind.index()] && keep(o),
+            &|o| self.show[o.kind.index()] && !o.editor_hidden && !o.editor_unselectable && keep(o),
         )
     }
 
@@ -1973,7 +1986,9 @@ impl AreaView {
             &ray,
             &|i| scene.bounds(model, i),
             &|i| scene.ray_hit(model, i, &ray),
-            &|o| self.show[o.kind.index()] && !o.locked,
+            &|o| {
+                self.show[o.kind.index()] && !o.editor_hidden && !o.editor_unselectable && !o.locked
+            },
         )
     }
 
@@ -2448,7 +2463,9 @@ impl AreaView {
     /// placeable or door, shown.
     fn surface_kind(&self, model: &AreaModel, j: usize) -> bool {
         let k = model.objects[j].kind;
-        matches!(k, ObjectKind::Placeable | ObjectKind::Door) && self.show[k.index()]
+        matches!(k, ObjectKind::Placeable | ObjectKind::Door)
+            && self.show[k.index()]
+            && !model.objects[j].editor_hidden
     }
 
     /// How far along `ray` (from 0, before `before`) it first meets the
@@ -2545,7 +2562,9 @@ impl AreaView {
         self.selection
             .iter()
             .filter_map(|&(k, i)| self.place_in(model, k, i).map(|at| &model.objects[at]))
-            .filter(|o| self.show[o.kind.index()] && !o.locked)
+            .filter(|o| {
+                self.show[o.kind.index()] && !o.editor_hidden && !o.editor_unselectable && !o.locked
+            })
             .take(TOOLS_MAX)
     }
 
@@ -2940,6 +2959,8 @@ impl AreaView {
                     && !o.locked
                     && self.read_only.is_none()
                     && self.show[o.kind.index()]
+                    && !o.editor_hidden
+                    && !o.editor_unselectable
             })
             .flat_map(|(i, o)| {
                 o.spawn_points
@@ -2971,6 +2992,8 @@ impl AreaView {
                 && !o.locked
                 && self.read_only.is_none()
                 && self.show[o.kind.index()]
+                && !o.editor_hidden
+                && !o.editor_unselectable
         })
     }
 
@@ -3712,6 +3735,11 @@ fn preview_variables(app: &mut Moonglow, view: &mut AreaView) {
     // again, and the picture drawn with their boxes.)
     view.overlay_generation += 1;
     view.model_gen += 1;
+    if let Some(filters) = app.object_filters.get(&view.area)
+        && !filters.objects.is_empty()
+    {
+        filters.apply(model);
+    }
     view.var_previewed = (wanted, revision);
 }
 
@@ -4033,6 +4061,11 @@ fn show(
     view.posed = None;
     view.model_gen += 1;
     view.model = Some(model);
+    if let Some(filters) = app.object_filters.get(&view.area)
+        && !filters.objects.is_empty()
+    {
+        view.apply_filters(filters);
+    }
 }
 
 /// Why the scene left model `name` out: not found in the haks or the
@@ -4426,7 +4459,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         }
         view
     });
+    crate::object_filters::prepare(app, area);
     refresh(app, &mut view, ui.ctx());
+    view.selection.retain(|&key| crate::object_filters::allowed(app, area, key));
     preview_variables(app, &mut view);
     if crate::trace::on() {
         let r = ui.max_rect();
@@ -4486,7 +4521,9 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         && a == area
         && let Some(model) = &view.model
     {
-        if let Some(i) = model.objects.iter().position(|o| o.kind == kind && o.index == index) {
+        if let Some(i) = model.objects.iter().position(|o| {
+            o.kind == kind && o.index == index && !o.editor_hidden && !o.editor_unselectable
+        }) {
             let (min, max) = object_bounds_for_focus(view.scene.as_ref(), model, i);
             view.selection = vec![(kind, index)];
             view.start_selected = false;
@@ -4506,7 +4543,11 @@ pub(crate) fn ui(app: &mut Moonglow, ui: &mut egui::Ui, area: ResRef) {
         && *a == area
         && view.model.is_some()
     {
-        view.selection = objects.clone();
+        view.selection = objects
+            .iter()
+            .copied()
+            .filter(|&key| crate::object_filters::allowed(app, area, key))
+            .collect();
         app.area_select = None;
         // (The module tree's Adjust Location…: for them.)
         if app.area_adjust.take_if(|a| *a == area).is_some() {
@@ -5847,6 +5888,13 @@ fn sound_ranges_of(app: &mut Moonglow, view: &mut AreaView) -> std::sync::Arc<Ve
     let ranges: std::sync::Arc<Vec<SoundRange>> = std::sync::Arc::new(
         (list.iter().enumerate())
             .filter_map(|(index, raw)| {
+                if app
+                    .object_filters
+                    .get(&view.area)
+                    .is_some_and(|f| f.flags((ObjectKind::Sound, index)).hidden)
+                {
+                    return None;
+                }
                 let s = crate::area_audio::PlacedSound::from_git(raw);
                 s.positional.then(|| SoundRange {
                     index,
@@ -6066,7 +6114,7 @@ fn object_walkmesh_overlay(app: &Moonglow, ui: &egui::Ui, view: &mut AreaView) {
     };
     for (corners, object) in faces {
         let Some(o) = model.objects.get(*object) else { continue };
-        if !view.show[o.kind.index()] {
+        if o.editor_hidden || !view.show[o.kind.index()] {
             continue;
         }
         let lifted = corners.map(|c| c + Vec3::Z * 0.05);
@@ -6310,7 +6358,7 @@ fn object_boxes(
     let (mut markers, mut selected) = (Vec::new(), Vec::with_capacity(selection.len()));
     let mut trapped = Vec::new();
     for (i, o) in shown.objects.iter().enumerate() {
-        if !show[o.kind.index()] {
+        if o.editor_hidden || !show[o.kind.index()] {
             continue;
         }
         let picked = chosen[o.kind.index()].get(o.index).copied().unwrap_or(false);
@@ -6395,7 +6443,7 @@ fn alignment_guides(
     let tolerance = guides::tolerance(across.unwrap_or(0.0));
     let reach = guides::REACH * guides::REACH;
     let others = (shown.objects.iter().enumerate())
-        .filter(|(_, o)| lines_up(o.kind) && view.show[o.kind.index()])
+        .filter(|(_, o)| !o.editor_hidden && lines_up(o.kind) && view.show[o.kind.index()])
         .filter(|(_, o)| (o.position - at).truncate().length_squared() <= reach)
         .filter(|(_, o)| {
             let picked = chosen.as_ref().map(|c| &c[o.kind.index()]);
@@ -6456,7 +6504,11 @@ fn walk_route(app: &Moonglow, view: &AreaView, shown: &AreaModel) -> Vec<Vec3> {
         return Vec::new();
     };
     let Some(points) = git.root.list(Waypoint.list()) else { return Vec::new() };
-    let position = |k, i| view.place_in(shown, k, i).map(|at| shown.objects[at].position);
+    let position = |k, i| {
+        view.place_in(shown, k, i)
+            .filter(|&at| !shown.objects[at].editor_hidden)
+            .map(|at| shown.objects[at].position)
+    };
     let Some(start) = position(Creature, index) else { return Vec::new() };
     let mut route = Vec::new();
     for i in walk_indices(tag, points) {
@@ -6586,7 +6638,7 @@ fn overlays(
     let scene = view.scene.as_ref();
     let chosen = chosen_of(&view.selection);
     for (i, o) in shown.objects.iter().enumerate() {
-        if !view.show[o.kind.index()] {
+        if o.editor_hidden || !view.show[o.kind.index()] {
             continue;
         }
         let selected = chosen[o.kind.index()].get(o.index).copied().unwrap_or(false);
@@ -8239,7 +8291,9 @@ fn boxed(view: &AreaView, rect: Rect) -> Vec<(ObjectKind, usize)> {
     model
         .objects
         .iter()
-        .filter(|o| view.show[o.kind.index()] && !o.locked)
+        .filter(|o| {
+            view.show[o.kind.index()] && !o.editor_hidden && !o.editor_unselectable && !o.locked
+        })
         .filter(|o| {
             let at = if o.kind.has_outline() && !o.outline.is_empty() {
                 o.outline.iter().copied().sum::<Vec3>() / o.outline.len() as f32
@@ -11480,6 +11534,9 @@ pub(crate) fn held_objects(
 /// [`held_objects`], wherever and whether or not they are.
 fn held_places(app: &Moonglow) -> Vec<crate::blueprint::follow::Place> {
     let mut out = Vec::new();
+    for (&area, filters) in &app.object_filters {
+        out.extend(filters.objects.keys().map(|&(k, i)| place_of(area, k, i)));
+    }
     for (&area, view) in &app.area_views {
         let lists = [
             Some(&view.selection),
@@ -11549,6 +11606,15 @@ pub(crate) fn objects_moved(app: &mut Moonglow, moved: &crate::blueprint::follow
         let stays = replaced.get(&area).is_some_and(|r| r.contains(&o));
         object_now(moved, area, o).or(stays.then_some(o))
     };
+    for (&area, filters) in &mut app.object_filters {
+        if filters.objects.keys().any(|&key| object_now(moved, area, key) != Some(key)) {
+            filters.objects = std::mem::take(&mut filters.objects)
+                .into_iter()
+                .filter_map(|(key, flags)| Some((object_now(moved, area, key)?, flags)))
+                .collect();
+            filters.changed = true;
+        }
+    }
     let follow = |area: ResRef, objects: &mut Vec<(ObjectKind, usize)>| {
         if objects.iter().any(|&o| object_now(moved, area, o) != Some(o)) {
             *objects = objects.iter().filter_map(|&o| object_now(moved, area, o)).collect();

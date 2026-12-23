@@ -1330,3 +1330,140 @@ fn the_module_tree_lists_the_start_location_under_its_area() {
     settle(&mut h);
     assert!(h.state().adjust.as_ref().is_some_and(|a| a.start), "kept as the view opened");
 }
+
+#[test]
+fn individual_eyes_and_cursors_survive_group_toggles_and_a_restart() {
+    let Some((mut h, area)) = outliner_harness("outliner-individual", 4) else { return };
+    let dir = mg_testkit::scratch_dir("individual-outliner-settings");
+    h.state_mut().open_tabs_dir = Some(dir.clone());
+    let path = h.state().module_path().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let rev = h.state().ws.as_ref().unwrap().revision();
+    let p = |i| (ObjectKind::Placeable, i);
+    in_outliner(&h, "4 placeables").click();
+    until(&mut h, "individual toggles", |h| outliner_row(h, "Selectable placeable 2").is_some());
+    rest(&mut h);
+    outliner_row(&h, "tag CHEST_01").unwrap().click();
+    until(&mut h, "selected", |h| selection(h, area) == [p(1)]);
+    in_outliner(&h, "Selectable placeable 2").click();
+    until(&mut h, "click-through", |h| !pressed(&in_outliner(h, "Selectable placeable 2")));
+    assert!(selection(&h, area).is_empty());
+    assert!(pressed(&in_outliner(&h, "Visible placeable 2")));
+    in_outliner(&h, "Visible placeable 3").click();
+    until(&mut h, "hidden", |h| !pressed(&in_outliner(h, "Visible placeable 3")));
+    assert!(pressed(&in_outliner(&h, "Selectable placeable 3")));
+    in_outliner(&h, "Show Placeables").click();
+    until(&mut h, "group hidden", |h| !pressed(&in_outliner(h, "Show Placeables")));
+    in_outliner(&h, "Show Placeables").click();
+    until(&mut h, "group restored", |h| pressed(&in_outliner(h, "Show Placeables")));
+    outliner_row(&h, "tag CHEST_00").unwrap().click();
+    until(&mut h, "first", |h| selection(h, area) == [p(0)]);
+    outliner_row(&h, "tag CHEST_03").unwrap().click_modifiers(egui::Modifiers::SHIFT);
+    until(&mut h, "skips both", |h| selection(h, area) == [p(0), p(3)]);
+    outliner_row(&h, "tag CHEST_01").unwrap().click();
+    h.run_steps(3);
+    assert_eq!(selection(&h, area), [p(0), p(3)]);
+    assert_eq!(h.state().ws.as_ref().unwrap().revision(), rev);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(dir.join("outliner").is_dir());
+    drop(h);
+    let Some((mut app, _)) = area_ui_app("outliner-restart", "ttr01", None, 4, None, &|_, _, _| {})
+    else {
+        return;
+    };
+    app.open_tabs_dir = Some(dir);
+    app.open_module(&path);
+    app.actions.push(mg_ui::Action::OpenTab(Tab::Area(area)));
+    let mut h = harness(app, AREA_HARNESS_WIDTH, HEIGHT);
+    until(&mut h, "restored area", |h| {
+        h.state().area_views.get(&area).is_some_and(|v| v.model.is_some())
+    });
+    let model = h.state().area_views[&area].model.as_ref().unwrap();
+    let chest = |i| model.object(ObjectKind::Placeable, i).unwrap();
+    assert!(chest(1).editor_unselectable && !chest(1).editor_hidden && !chest(1).locked);
+    assert!(chest(2).editor_hidden && !chest(2).editor_unselectable);
+    assert!(!chest(0).editor_hidden && !chest(0).editor_unselectable);
+    let delete = mg_area::edit::delete_edits(ResKey::new(area, ResType::GIT), &[p(0)]);
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new("Delete", delete)));
+    until(&mut h, "indices shifted", |h| {
+        let model = h.state().area_views[&area].model.as_ref().unwrap();
+        model.object(ObjectKind::Placeable, 3).is_none()
+            && model.object(ObjectKind::Placeable, 0).unwrap().editor_unselectable
+            && model.object(ObjectKind::Placeable, 1).unwrap().editor_hidden
+    });
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    until(&mut h, "undo follows instances", |h| {
+        let model = h.state().area_views[&area].model.as_ref().unwrap();
+        model.object(ObjectKind::Placeable, 3).is_some()
+            && model.object(ObjectKind::Placeable, 1).unwrap().editor_unselectable
+            && model.object(ObjectKind::Placeable, 2).unwrap().editor_hidden
+    });
+}
+
+#[test]
+fn cursor_clicks_through_overlapping_models_and_the_eye_is_independent() {
+    let Some((mut app, rs, area)) =
+        area_app("outliner-overlap", "ttr01", None, 4, None, &|m, game, area| {
+            place_chests(m, game, area, 2);
+            let git = ResKey::new(area, ResType::GIT);
+            let mut doc = m.gff(&git).unwrap().unwrap();
+            let objects = doc.root.list_mut("Placeable List").unwrap();
+            for object in objects {
+                object.set("X", mg_gff::Value::Float(17.0));
+                object.set("Y", mg_gff::Value::Float(20.0));
+            }
+            m.set_gff(git, &doc).unwrap();
+        })
+    else {
+        return;
+    };
+    put_in(&mut app, Mode::Floating);
+    let mut h = area_gpu_harness(app, rs, AREA_HARNESS_WIDTH, HEIGHT);
+    until(&mut h, "3D area", |h| {
+        h.state().area_views.get(&area).is_some_and(|v| v.scene_counts().is_some())
+    });
+    unfold_left_dock(&mut h);
+    until(&mut h, "Outliner", |h| h.query_by_label(mg_ui::OUTLINER).is_some());
+    rest(&mut h);
+    in_outliner(&h, "2 placeables").click();
+    until(&mut h, "controls", |h| outliner_row(h, "Selectable placeable 1").is_some());
+    rest(&mut h);
+    let view = &h.state().area_views[&area];
+    let model = view.model.as_ref().unwrap();
+    let (pos, first, next) = (0..20)
+        .find_map(|i| {
+            let pos = view.screen_pos(glam::vec3(17., 20., i as f32 * 0.05))?;
+            let hits: Vec<_> = view
+                .pick_all(pos)
+                .into_iter()
+                .filter(|&j| model.objects[j].kind == ObjectKind::Placeable)
+                .collect();
+            if hits.len() != 2 || view.pick(pos) != Some(hits[0]) {
+                return None;
+            }
+            Some((pos, hits[0], hits[1]))
+        })
+        .expect("a point hitting both chests");
+    let number = model.objects[first].index + 1;
+    let cursor = format!("Selectable placeable {number}");
+    let eye = format!("Visible placeable {number}");
+    in_outliner(&h, &cursor).click();
+    until(&mut h, "passes through", |h| h.state().area_views[&area].pick(pos) == Some(next));
+    assert!(!h.state().area_views[&area].pick_all(pos).contains(&first));
+    let shots = shot_dir("ui-outliner-individual");
+    if let Some(dir) = &shots {
+        h.run_steps(3);
+        h.render().unwrap().save(dir.join("click-through.png")).unwrap();
+    }
+    in_outliner(&h, &eye).click();
+    until(&mut h, "hidden", |h| !pressed(&in_outliner(h, &eye)));
+    if let Some(dir) = &shots {
+        h.run_steps(3);
+        h.render().unwrap().save(dir.join("hidden.png")).unwrap();
+    }
+    in_outliner(&h, &cursor).click();
+    until(&mut h, "selectable but hidden", |h| pressed(&in_outliner(h, &cursor)));
+    assert_eq!(h.state().area_views[&area].pick(pos), Some(next));
+    in_outliner(&h, &eye).click();
+    until(&mut h, "restored", |h| h.state().area_views[&area].pick(pos) == Some(first));
+}

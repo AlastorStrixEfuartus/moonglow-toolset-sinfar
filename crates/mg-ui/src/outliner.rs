@@ -658,7 +658,7 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
             mg_uikit::list_rows(ui);
             // (Its row's arrow 2 px under the header, as the board has it.)
             ui.add_space(2.0);
-            let look = Look::Outliner { shown, fold };
+            let look = Look::Outliner { shown, fold, filters: app.object_filters.get(&area) };
             let commands = &menu_commands;
             tree::contents_ui(
                 ui,
@@ -693,6 +693,10 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         rows.inner_rect.height(),
         pitch,
     );
+    if let Some((key, toggle)) = keys.toggle {
+        crate::object_filters::toggle(app, area, key, toggle);
+        ctx.request_repaint();
+    }
     // An eye clicked: its kind shown or hidden, in every view.
     if let Some(kind) = keys.eye {
         crate::area_view::show_kind(app, area, kind, !shown[kind.index()]);
@@ -736,7 +740,8 @@ fn panel(app: &mut Moonglow, ui: &mut Ui) {
         app.outliner.anchor = anchor.map(|a| tree::Anchor::new(&app.area_contents, area, a));
         // (Kinds hidden in the view among them: shown, as a plain click
         // shows its kind.)
-        let chosen: Vec<Placed> = set.into_iter().collect();
+        let chosen: Vec<Placed> =
+            set.into_iter().filter(|&key| crate::object_filters::allowed(app, area, key)).collect();
         tree::show_kinds_of(app, area, &chosen);
         tree::select_in_view(app, area, chosen);
         made_here(app, area);

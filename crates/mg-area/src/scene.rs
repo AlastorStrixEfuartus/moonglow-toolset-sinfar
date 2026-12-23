@@ -1757,7 +1757,9 @@ impl AreaScene {
         // of creatures without emitters costs nothing more.)
         let emitting = (area.objects.iter().zip(&self.objects).enumerate())
             .filter(|(_, (o, shown))| {
-                view.shows(o.kind) && shown.as_ref().is_some_and(|s| s.composed.emits())
+                !o.editor_hidden
+                    && view.shows(o.kind)
+                    && shown.as_ref().is_some_and(|s| s.composed.emits())
             })
             .map(|(i, (o, _))| (i, o.position));
         let chosen = nearest(emitting, eye, MAX_PARTICLE_OBJECTS);
@@ -2404,7 +2406,7 @@ impl AreaScene {
         let lit_shadows = view.light_shadows_of(&area.lighting).is_some();
         let mut posed = 0;
         for (n, (o, shown)) in area.objects.iter().zip(&self.objects).enumerate() {
-            if !view.shows(o.kind) {
+            if o.editor_hidden || !view.shows(o.kind) {
                 continue;
             }
             let transform = o.model_transform();

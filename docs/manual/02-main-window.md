@@ -988,10 +988,30 @@ area has a **Start Location** row first. The header names the area and has
 **Expand All** and **Collapse All** (their Options › Keyboard keys work while
 the Outliner has the arrow keys).
 
-**Eyes** are the Show toggles of the area view. Click an eye to hide that kind:
-the eye is struck through, the row turns gray, and the header toggle goes off.
+**Category eyes** match the Show toggles of the area view. Click one to hide that kind.
+The eye is struck through, the row turns gray, and the header toggle goes off.
 Click again to show. The header toggle and the eye stay in step, in every area
 view. A hidden object cannot stay selected.
+
+**Individual objects (Sinfar edition).** Expand a kind to see two buttons at
+the right of each placed object's row.
+
+- Click the **cursor** to disable selection. The object stays visible and clicks
+  pass through to objects behind it. This is useful for a large floor or a
+  transparent effect covering the objects you want to edit.
+- Click the **eye** to hide just that object. Its row stays in the Outliner.
+  Click the eye again to show it. The cursor keeps its previous setting.
+- Either restriction removes the object from the current selection. Click,
+  box selection and Shift ranges skip it. The category eye preserves both
+  choices. To see the object, both eyes must be on.
+
+These are personal editor preferences. They leave the module, Sinfar ERFs
+and the existing **Lock** setting unchanged. Moonglow remembers them by
+module path and area under **open-tabs/outliner** in its data folder. A new
+module keeps them in memory until its first save. On reopen, Moonglow matches
+the kind, blueprint, tag and position. If the match is missing or ambiguous,
+the object starts visible and selectable. You can always change either
+setting again from the row.
 
 **Start Location** (where players start the module) stays in view above the
 open kinds:

@@ -586,6 +586,9 @@ impl Moonglow {
         // An area's view is rebuilt under its new name.
         if is_area {
             self.area_views.remove(&from);
+            if let Some(filters) = self.object_filters.remove(&from) {
+                self.object_filters.insert(to, filters);
+            }
         }
         let pages: Vec<_> = (self.blueprint_pages.keys())
             .filter(|(k, _)| k.resref == from && with(k.restype))
@@ -736,6 +739,7 @@ impl Moonglow {
         crate::palette_delete::after_removed(self, emptied);
         for area in areas {
             self.area_views.remove(&area);
+            self.object_filters.remove(&area);
         }
     }
 

@@ -1063,7 +1063,7 @@ pub(crate) fn contents_ui(
     // The plugins' commands for right-click menus.
     commands: &[crate::plugins::PluginCommand],
     // The module tree's rows, or the Outliner's.
-    look: Look,
+    look: Look<'_>,
     // Whether the area is read-only here (another builder holds it): its
     // menu leaves out Adjust Location…, as the area view's does.
     read_only: bool,
@@ -1076,9 +1076,9 @@ pub(crate) fn contents_ui(
     let outliner = matches!(look, Look::Outliner { .. });
     let hide_empty = matches!(look, Look::Tree { hide_empty: true, .. });
     let tags = matches!(look, Look::Tree { tags: true, .. });
-    let (shown_kinds, fold) = match look {
-        Look::Outliner { shown, fold } => (shown, fold),
-        Look::Tree { .. } => ([true; 9], None),
+    let (shown_kinds, fold, filters) = match look {
+        Look::Outliner { shown, fold, filters } => (shown, fold, filters),
+        Look::Tree { .. } => ([true; 9], None, None),
     };
     // (Of one kind: Properties opens them together.)
     let one_kind =
@@ -1252,8 +1252,41 @@ pub(crate) fn contents_ui(
                         // panel's width: `LightArea_crop_outl.png`.)
                         let how = "Click to select, double-click to go to it, triple-click for Properties.";
                         let label = object_label(&object.name, &object.tag);
-                        let row = mg_uikit::TreeRow::new(name).second(&object.tag).label(label);
-                        row.selected(is_marked).show(ui).on_hover_ui(tip(how))
+                        use crate::object_filters::Toggle;
+                        let key = (*kind, index);
+                        let flags = filters.map(|f| f.flags(key)).unwrap_or_default();
+                        let cursor_tip = if flags.unselectable {
+                            "Allow selection"
+                        } else {
+                            "Disable selection and click through this object"
+                        };
+                        let eye_tip = if flags.hidden { "Show this object" } else { "Hide this object" };
+                        let cursor = format!("Selectable {} {}", kind.name(), index + 1);
+                        let eye = format!("Visible {} {}", kind.name(), index + 1);
+                        let row = mg_uikit::TreeRow::new(name)
+                            .second(&object.tag)
+                            .selectable(!flags.unselectable, cursor, cursor_tip)
+                            .eye(!flags.hidden, eye, eye_tip)
+                            .label(label)
+                            .quiet(flags.hidden || !seen)
+                            .selected(is_marked)
+                            .show_parts(ui);
+                        if row.eye.is_some_and(|r| r.clicked()) {
+                            keys.toggle = Some((key, Toggle::Eye));
+                        }
+                        if row.cursor.is_some_and(|r| r.clicked()) {
+                            keys.toggle = Some((key, Toggle::Cursor));
+                        }
+                        if flags.hidden || flags.unselectable {
+                            let why = if flags.hidden {
+                                "Use the eye to show this object."
+                            } else {
+                                "Use the cursor to allow selection."
+                            };
+                            row.response.on_hover_ui(tip(why));
+                            continue;
+                        }
+                        row.response.on_hover_ui(tip(how))
                     } else {
                         let how = "Click to select, double-click to go to it, triple-click for Properties.";
                         // (The kit's row, its fill across the whole row.)
@@ -1517,7 +1550,7 @@ fn start_row(
 
 /// Whose rows [`contents_ui`] lays out, and how.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Look {
+pub(crate) enum Look<'a> {
     /// The module tree's, under an area's row: each kind named with its
     /// count ("Creatures (46)"), a kind with nothing placed quiet, or left
     /// out where `hide_empty` (Options › General); an object's row its
@@ -1532,7 +1565,11 @@ pub(crate) enum Look {
     /// object's row its name and its tag weak after it, cut to the
     /// panel's width, a click selecting it. Every kind opened (`fold`
     /// `Some(true)`, Expand All) or closed (Collapse All) this frame.
-    Outliner { shown: [bool; 9], fold: Option<bool> },
+    Outliner {
+        shown: [bool; 9],
+        fold: Option<bool>,
+        filters: Option<&'a crate::object_filters::Filters>,
+    },
 }
 
 /// A kind's count as the Outliner's row is named: "46 creatures", "1
@@ -1588,6 +1625,7 @@ pub(crate) struct ContentKeys {
     pub(crate) listed: Vec<(mg_area::ObjectKind, bool, Order)>,
     /// The kind whose eye was clicked (the Outliner's).
     pub(crate) eye: Option<mg_area::ObjectKind>,
+    pub(crate) toggle: Option<(Placed, crate::object_filters::Toggle)>,
     /// What the Start Location row asked ([`StartRow`]): Select, Go or
     /// Adjust.
     pub(crate) start_asked: Option<Asked>,
@@ -3864,6 +3902,7 @@ fn tree_rows(
                 shift,
             );
             app.tree_objects_anchor = anchor.map(|a| Anchor::new(&app.area_contents, area, a));
+            set.retain(|&key| crate::object_filters::allowed(app, area, key));
             let chosen: Vec<Placed> = set.iter().copied().collect();
             show_kinds_of(app, area, &chosen);
             if let Some(view) = app.area_views.get_mut(&area) {
@@ -4116,11 +4155,18 @@ pub(crate) fn act_on_object(
     menu_commands: &[crate::plugins::PluginCommand],
     in_tree: bool,
 ) {
+    if !crate::object_filters::allowed(app, area, (kind, index)) {
+        return;
+    }
     let git = ResKey::new(area, ResType::GIT);
     // Asked of a row among several chosen (its menu, the Delete key):
     // of them all.
     let targets: Vec<Placed> = match together {
-        Some(set) if set.contains(&(kind, index)) => set.iter().copied().collect(),
+        Some(set) if set.contains(&(kind, index)) => set
+            .iter()
+            .copied()
+            .filter(|&key| crate::object_filters::allowed(app, area, key))
+            .collect(),
         _ => vec![(kind, index)],
     };
     let path = |(kind, index): Placed| mg_edit::GffPath::root().item(kind.list(), index);
@@ -4338,7 +4384,8 @@ pub(crate) fn show_kinds_of(app: &mut Moonglow, area: ResRef, objects: &[Placed]
 /// `selection` selected in `area`'s view, where it is open: as a click on
 /// an object there, which leaves Select Tiles for the objects (the tiles
 /// selected let go of).
-pub(crate) fn select_in_view(app: &mut Moonglow, area: ResRef, selection: Vec<Placed>) {
+pub(crate) fn select_in_view(app: &mut Moonglow, area: ResRef, mut selection: Vec<Placed>) {
+    selection.retain(|&key| crate::object_filters::allowed(app, area, key));
     if let Some(view) = app.area_views.get_mut(&area) {
         if !selection.is_empty() {
             view.tile_mode = false;

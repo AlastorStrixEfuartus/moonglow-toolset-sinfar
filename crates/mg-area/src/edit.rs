@@ -653,6 +653,8 @@ mod tests {
             spawn_points: Vec::new(),
             spawn_facings: Vec::new(),
             locked: false,
+            editor_hidden: false,
+            editor_unselectable: false,
             lifted: false,
             outline_color: None,
             state: 0,

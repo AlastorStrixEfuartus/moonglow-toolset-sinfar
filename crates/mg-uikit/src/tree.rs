@@ -108,6 +108,7 @@ struct Line {
     fit: bool,
     /// A show or hide eye at its right, after its count.
     eye: Option<Eye>,
+    cursor: Option<Eye>,
     /// Its arrow's column another widget's: the row answers the pointer
     /// from its name on.
     arrow_apart: bool,
@@ -135,6 +136,7 @@ impl Line {
             sub,
             fit,
             eye,
+            cursor: None,
             arrow_apart,
             fill_under,
             after,
@@ -208,7 +210,7 @@ impl Line {
 
     /// The room its eye takes at its right, with the gap before it.
     fn eye_room(&self) -> f32 {
-        if self.eye.is_some() { EYE + ROW_GAP } else { 0.0 }
+        (u8::from(self.eye.is_some()) + u8::from(self.cursor.is_some())) as f32 * (EYE + ROW_GAP)
     }
 
     /// Its words laid out for a row `width` wide: whole, or where it is
@@ -327,7 +329,7 @@ fn eye_rect(ui: &Ui, rect: Rect) -> Rect {
 /// apart from it, and added after it, so it takes the clicks on it before
 /// the row). A toggle for a screen reader (said pressed while shown),
 /// named by its own name. Its response; clicked, the caller shows or hides
-/// what it stands for. Drawn after the row ([`paint_eye`]), over its fill.
+/// what it stands for. Drawn after the row ([`paint_toggle`]), over its fill.
 fn eye_button(ui: &mut Ui, rect: Rect, row_id: egui::Id, eye: &Eye) -> Response {
     let response = ui.interact(rect, row_id.with("eye"), Sense::click());
     let enabled = ui.is_enabled();
@@ -339,7 +341,7 @@ fn eye_button(ui: &mut Ui, rect: Rect, row_id: egui::Id, eye: &Eye) -> Response 
 /// Paints a row's eye ([`eye_button`], `response`): its icon, `eye` while
 /// shown, `eye-off` in `text-3` while hidden; `raised` under it while
 /// hovered; on a `marked` row in `on-fill`.
-fn paint_eye(ui: &Ui, response: &Response, eye: &Eye, marked: bool) {
+fn paint_toggle(ui: &Ui, response: &Response, eye: &Eye, marked: bool, cursor: bool) {
     let rect = response.rect;
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().tokens();
@@ -370,7 +372,17 @@ fn paint_eye(ui: &Ui, response: &Response, eye: &Eye, marked: bool) {
             };
             p.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, ring), egui::StrokeKind::Inside);
         }
-        let icon = if eye.shown { Icon::Eye } else { Icon::EyeOff };
+        let icon = if cursor {
+            Icon::Select
+        } else if eye.shown {
+            Icon::Eye
+        } else {
+            Icon::EyeOff
+        };
+        if cursor && !eye.shown {
+            let d = vec2(6.0, -6.0);
+            p.line_segment([rect.center() - d, rect.center() + d], egui::Stroke::new(1.6, color));
+        }
         icon.paint(p, Rect::from_center_size(rect.center(), vec2(EYE_ICON, EYE_ICON)), color);
     }
 }
@@ -530,7 +542,7 @@ impl TreeGroup {
             let taken = row.taken;
             let header_response = line.paint(ui, row, Some(openness));
             if let (Some(e), Some(r)) = (&line.eye, &eye) {
-                paint_eye(ui, r, e, line.marked);
+                paint_toggle(ui, r, e, line.marked, false);
             }
             // (Its rows as wide as the room the row took, not as the row
             // is drawn: `allocate`. Out of sight the row lays out no words
@@ -645,6 +657,12 @@ impl TreeRow {
         self
     }
 
+    /// Independent selection toggle immediately before the visibility eye.
+    pub fn selectable(mut self, on: bool, name: impl Into<String>, tip: impl Into<String>) -> Self {
+        self.line.cursor = Some(Eye { shown: on, name: name.into(), tip: tip.into() });
+        self
+    }
+
     /// A show or hide eye at its right, after its count, as
     /// [`TreeGroup::eye`]'s ([`TreeRowShown::eye`] is its response).
     pub fn eye(mut self, shown: bool, name: impl Into<String>, tip: impl Into<String>) -> Self {
@@ -692,6 +710,11 @@ impl TreeRow {
     pub fn show_parts(self, ui: &mut Ui) -> TreeRowShown {
         let TreeRow { line, sense } = self;
         let row = line.allocate(ui, sense, None);
+        let cursor = line.cursor.as_ref().map(|toggle| {
+            let shift = if line.eye.is_some() { EYE + ROW_GAP } else { 0.0 };
+            let rect = eye_rect(ui, row.rect).translate(vec2(-shift, 0.0));
+            eye_button(ui, rect, row.response.id.with("cursor"), toggle)
+        });
         let eye = (line.eye.as_ref()).map(|eye| {
             let rect = eye_rect(ui, row.rect);
             eye_button(ui, rect, row.response.id, eye)
@@ -716,9 +739,12 @@ impl TreeRow {
         let after_words = sub.map_or(after, |s| pos2(after.x + SUB_GAP + s.size().x, after.y));
         let response = line.paint(ui, row, None);
         if let (Some(e), Some(r)) = (&line.eye, &eye) {
-            paint_eye(ui, r, e, line.marked);
+            paint_toggle(ui, r, e, line.marked, false);
         }
-        TreeRowShown { response, arrow, after, after_words, eye }
+        if let (Some(e), Some(r)) = (&line.cursor, &cursor) {
+            paint_toggle(ui, r, e, line.marked, true);
+        }
+        TreeRowShown { response, arrow, after, after_words, eye, cursor }
     }
 }
 
@@ -737,4 +763,6 @@ pub struct TreeRowShown {
     pub after_words: Pos2,
     /// Its eye's response, where it has one ([`TreeRow::eye`]).
     pub eye: Option<Response>,
+    /// Selection toggle response, if requested.
+    pub cursor: Option<Response>,
 }

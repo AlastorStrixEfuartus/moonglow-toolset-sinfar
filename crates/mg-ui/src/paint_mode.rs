@@ -620,7 +620,12 @@ fn around(view: &AreaView, keys: &[ResKey], center: Vec3, reach: f32) -> Vec<Nea
     let ours = |o: &AreaObject| o.template.is_some_and(|t| keys.iter().any(|k| k.resref == t));
     let objects = view.model.iter().flat_map(|m| m.objects.iter().enumerate());
     let placed = objects
-        .filter(|(_, o)| o.kind == ObjectKind::Placeable && view.show[o.kind.index()])
+        .filter(|(_, o)| {
+            o.kind == ObjectKind::Placeable
+                && !o.editor_hidden
+                && !o.editor_unselectable
+                && view.show[o.kind.index()]
+        })
         .map(|(i, o)| {
             let scale = o.visual.map_or(1.0, |v| v.scale.x);
             let size = view.object_bounds(i).map_or(0.0, |b| reach_of(b, scale));
@@ -946,7 +951,13 @@ fn under_eraser(app: &Moonglow, view: &AreaView, keys: &[ResKey], center: Vec3) 
     view.model
         .iter()
         .flat_map(|m| &m.objects)
-        .filter(|o| o.kind == ObjectKind::Placeable && view.show[o.kind.index()] && !o.locked)
+        .filter(|o| {
+            o.kind == ObjectKind::Placeable
+                && !o.editor_hidden
+                && !o.editor_unselectable
+                && view.show[o.kind.index()]
+                && !o.locked
+        })
         .filter(|o| ours(o) && o.position.truncate().distance(middle) <= radius)
         .map(|o| o.index)
         .collect()

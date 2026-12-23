@@ -27,7 +27,7 @@ pub(crate) fn status(app: &Moonglow, view: &AreaView, ctx: &egui::Context) -> Sh
     let mut counts = selection_counts(view);
     let hints = hints(app, view, ctx, &k, &mut counts);
     if let Some(m) = &view.model {
-        let n = m.objects.iter().filter(|o| view.show[o.kind.index()]).count();
+        let n = m.objects.iter().filter(|o| view.show[o.kind.index()] && !o.editor_hidden).count();
         counts.push(Count::new(format!("{} by {} tiles", m.width, m.height)));
         // (The Tile Border on and nothing to draw: the tileset has no edge
         // table, which is the tileset's to give, not a fault of the view.)

@@ -87,6 +87,7 @@ mod destination;
 pub mod layers;
 pub mod nwsync_content_view;
 pub mod nwsync_view;
+mod object_filters;
 mod options;
 mod outliner;
 mod outside;
@@ -1332,6 +1333,7 @@ pub struct Moonglow {
     pub(crate) area_contents: HashMap<mg_core::ResRef, (tree::Read, tree::AreaContents)>,
     /// Open area viewers, by area.
     pub area_views: HashMap<mg_core::ResRef, area_view::AreaView>,
+    pub(crate) object_filters: HashMap<mg_core::ResRef, object_filters::Filters>,
     /// The Adjust Location window.
     pub adjust: Option<area_tools::AdjustLocation>,
     /// The scale a creature's Properties are being given by their slider,
@@ -2197,6 +2199,7 @@ impl Moonglow {
             area_names: Default::default(),
             area_contents: Default::default(),
             area_views: HashMap::new(),
+            object_filters: HashMap::new(),
             adjust: None,
             light_draft: None,
             tools: Default::default(),
@@ -5971,6 +5974,7 @@ impl Moonglow {
         // window of the same name is its own; Jasperre's report.)
         self.let_go_of_view_targets();
         self.area_views.clear();
+        self.object_filters.clear();
         self.panel_kept = None;
         self.area_contents.clear();
         self.dialog_views.clear();
@@ -7376,6 +7380,7 @@ impl Moonglow {
                 }
                 self.forget_recovery();
                 self.keep_locks();
+                object_filters::saved(self);
                 self.write_mod_beside_folder();
             }
             Err(e) => {

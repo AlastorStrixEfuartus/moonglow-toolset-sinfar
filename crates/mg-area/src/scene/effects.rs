@@ -359,7 +359,9 @@ impl AreaScene {
     ) {
         for (&(object, _), e) in &live.effects {
             let host = object.and_then(|k| area.objects.iter().find(|o| o.key == Some(k)));
-            if host.is_some_and(|o| !view.shows(o.kind)) || (object.is_some() && host.is_none()) {
+            if host.is_some_and(|o| o.editor_hidden || !view.shows(o.kind))
+                || (object.is_some() && host.is_none())
+            {
                 continue;
             }
             for m in &e.models {
