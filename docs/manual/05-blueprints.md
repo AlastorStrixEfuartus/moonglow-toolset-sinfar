@@ -3,13 +3,17 @@ type: Manual Page
 title: Blueprints
 description: Use the palette, Appearance Gallery, wizards, and editors to work with blueprints and placed instances.
 tags: [manual, blueprints, palettes]
-generated: { by: codex/gpt-6.3-astra, at: 2026-12-22T11:57:52Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-29T00:20:19Z }
 status: stable
 stale_after: 2027-03-13T00:00:00Z
 sources:
+  - { id: appearance-gallery, resource: crates/mg-ui/src/appearance_gallery.rs }
+  - { id: waypoint, resource: crates/mg-ui/src/blueprint/waypoint.rs }
+  - { id: wizard, resource: crates/mg-ui/src/blueprint_wizard.rs }
   - { id: material-previews, resource: crates/mg-ui/src/preview_values/views.rs }
   - { id: model-view, resource: crates/mg-ui/src/model_view.rs }
   - { id: creature, resource: crates/mg-ui/src/blueprint/creature.rs }
+  - { id: creature-wizard, resource: crates/mg-ui/src/creature_wizard.rs }
   - { id: parts, resource: crates/mg-ui/src/blueprint/part_gallery.rs }
   - { id: delete, resource: crates/mg-ui/src/palette_delete.rs }
   - { id: references, resource: crates/mg-ui/src/references.rs }
@@ -20,6 +24,10 @@ sources:
   - { id: shader-values, resource: crates/mg-render/src/game.rs }
   - { id: comments, resource: crates/mg-edit/src/comments.rs }
   - { id: inventory, resource: "crates/mg-ui/src/blueprint/inventory.rs, item_list" }
+  - { id: item-cost, resource: "crates/mg-rules/src/items.rs, GameData::item_cost" }
+  - { id: gear, resource: "crates/mg-rules/src/challenge.rs, GameData::gear_value" }
+verified:
+  - { by: codex/gpt-6.3-astra, at: 2026-12-29T00:22:50Z }
 ---
 
 # Blueprints
@@ -70,8 +78,8 @@ these items, from the top:
   - In the Gallery, the size slider for the pictures, which fills the space
     left.
   - **New…** makes a blueprint.
-  - **More** has **Categories…** and **Refresh Palette**. For placeables, it
-    also has **All Appearances…**. If the project hides the game's
+  - **More** has **Categories…** and **Refresh Palette**. For placeables and
+    waypoints, it also has **All Appearances…**. If the project hides the game's
     blueprints, it also has **Show the Game's Blueprints**
     ([below](#the-games-own-blueprints-stock)).
 
@@ -556,28 +564,25 @@ A blueprint's right-click menu in the palette has these commands:
 
 ### The Appearance Gallery
 
-**Tools › Appearance Gallery** opens the **Appearance Gallery**. So does
-**All Appearances…** under **More** in the Placeables palette. Its header has:
+Open **Tools › Appearance Gallery**. In the Placeables or Waypoints palette,
+**More › All Appearances…** opens the gallery for that type.
 
-- **Placeables**, **Creatures**, and **Doors**: which table's appearances show.
-- **Find**.
-- The size slider.
-- The count: "838 appearances (appearance.2da)", "12 of 838" while Find narrows
-  it, or, with hidden rows, "485 appearances, 212 hidden (genericdoors.2da)".
-- **Hide rows with no model**: on by default, and Moonglow keeps your setting.
+- Select **Placeables**, **Creatures**, **Doors**, or **Waypoints** in the header.
+  In a narrow window, use the list of types.
+- Use **Find** to filter the pictures by name.
+- The slider changes the picture size.
+- The count shows how many appearances match **Find** and how many rows are hidden.
+- **Hide rows with no model** is on by default. Moonglow keeps your setting.
   It hides rows with no model to draw (see "An appearance with no model"
   below): a row that names no model, is reserved (`USER`), or names a model
   that is not in the game, its haks, the module, or the override. The row's
   label has no effect: an `OS_RESERVED` row whose model is there stays. So do
-  the row of the object that you give an appearance to and the placeable that
-  you took to place. The Appearance lists in Properties use this setting too.
+  the current appearance and the appearance you took to place. The lists in
+  Properties and the Waypoint Wizard use this setting too.
 
-In a narrow tab, the slider, count, and check box go into the header's **…**
-(More). A line under the header says what a click does. If the tab was opened
-for one object, the line has **Use the Selection**. For example, with a
-placeable selected in the area and Placeables shown, it says: "A click takes a
-placeable to place. Right click gives it to the 1 placeable selected." If Find
-leaves no appearance, it says "No appearance matches."
+If a control does not fit in the header, open **…** (More).
+The line below the header tells you what a click does.
+If **Find** has no results, select **Clear Find** to see all the pictures again.
 
 The picture you click, or reach with the arrow keys, shows in two panels of the
 Right Dock:
@@ -623,36 +628,39 @@ The Status Bar names only the mouse actions that apply at the moment:
 
 - Click: Give the appearance, or Take to place.
 - Right Click: Menu. Its **Give to the Selection** gives the appearance. Its
-  **Open in Moonglow Viewer** shows a blueprint that Moonglow makes for the
-  appearance (see [Open in Moonglow Viewer](02-main-window.md#open-in-moonglow-viewer)).
+  **Open in Moonglow Viewer** shows the flag model for a waypoint. For other
+  types, it shows a blueprint that Moonglow makes for the appearance.
+  See [Open in Moonglow Viewer](02-main-window.md#open-in-moonglow-viewer).
 - Drag: Place in an area.
 - Double Click, and the wizard it opens.
 
 At its right, the Status Bar shows the header's count ("838 appearances", or
 "12 of 838 appearances" while Find narrows it).
 
-The tab shows every appearance in `placeables.2da`, `appearance.2da`, or
-`genericdoors.2da` as a picture, also one that is only an effect (flames,
-sparks, shafts of light). A creature's picture shows the creature that you are changing in each
-appearance (head, colors, phenotype, and what it wears), or else a plain body.
+The pictures come from `placeables.2da`, `appearance.2da`, `genericdoors.2da`,
+and `waypoint.2da`. They include effects such as flames, sparks, and shafts of
+light. A creature's picture shows its head, colors, phenotype, and equipment
+in each appearance, or a plain body. Each waypoint picture shows the flag
+from the row's `RESREF` column. A waypoint can store only rows 0 through 255.
 
 It opens as a tab or in a window of its own, as **Tools › Options › General ›
 Open editors** says. You can dock it beside the area or maximize it.
 
-- Click a placeable's picture to take it, as from the palette. It follows the
-  pointer over the area's view, see-through. Q and E turn it. Click to place a
-  plain, static placeable of that appearance, named for it, with no blueprint.
-  Shift + click places another. A right-click or Escape stops.
-- Drag a picture into the area's view to place one the same way.
+- Click a placeable or waypoint picture to take it from the gallery.
+  A preview follows the pointer over the area. Q and E turn it.
+  Click in the area to place the object without a blueprint. A placeable
+  is static unless its light flickers. Shift + click keeps the object ready
+  to place again. A right-click or Escape stops.
+- You can also drag a placeable or waypoint picture into the area.
 - Click a creature's or a door's picture to give the appearance to the selected
-  objects of that kind in the area shown. For a placeable, use **Give to the
-  Selection** on its right-click menu.
+  objects of that kind in the area shown. For placeables and waypoints,
+  use **Give to the Selection** on the picture's right-click menu.
+  **Undo** restores the previous appearances in one step.
 - The tab stays open, so that you can try another.
-- A **double-click** makes a blueprint. The Placeable or Door Wizard (the
-  Creature Wizard for a creature) opens with the appearance and names the
-  blueprint for it. Then the blueprint's Properties open, as for a palette
-  blueprint.
-- **Find** narrows the pictures by name.
+- Double-click a picture to open the wizard for that type of blueprint.
+  The wizard uses the selected appearance and its name. In the Waypoint
+  Wizard, you can change the tag and the flag before you finish.
+  The new blueprint opens in Properties by default.
 - The slider sets the smallest picture size, which the palette's Gallery shares
   and Moonglow keeps. The pictures grow to fill the tab.
 - You can choose a model here that the palettes do not offer.
@@ -664,10 +672,9 @@ Open editors** says. You can dock it beside the area or maximize it.
 **Down** in Find gives the arrow keys to the first picture. Enter or Space takes
 it, as a click does.
 
-**Gallery…**, beside the appearance in a placeable's, creature's, or door's
-Properties (blueprint or placed object), opens the gallery at that appearance,
-with its neighbors in the table. A click gives the appearance to that object.
-**Use the Selection** goes back to the area's selection.
+In Properties, **Gallery…** opens the gallery at the current appearance of
+the blueprint or placed object. Click a picture to change that object's
+appearance. **Use the Selection** returns to the area controls described above.
 
 ### Several blueprints together
 
@@ -1322,9 +1329,9 @@ Shared parts:
     Down opens one, Up and Down (Home, End) go along its rows, and Enter or
     Space acts as a click. A command closes the list. A check box leaves it open.
   - Escape closes a list and gives up the keys. Click the list to continue.
-  - A creature's and a placeable's Appearance list, and a door's Appearance type
-    and Generic appearance, show the picture of the row you hover over. For
-    Appearance type's **Use Generic Appearance**, it is the chosen generic door.
+  - The appearance lists for creatures, placeables, doors, and waypoints
+    show a picture when you move the pointer over a row. For a door,
+    **Use Generic Appearance** shows the selected generic door.
     Over the list's box, it shows the chosen appearance, and if you leave the
     pointer there, the picture follows the arrow keys.
   - An item's model and part lists (a model, the shapes and colors of a
@@ -1598,7 +1605,9 @@ Aurora does on OK), with Aurora's calculation for the rating:
   d12.
 - The speed is the creature's **Movement rate** (Statistics page), or the
   appearance's speed if it is **Default**.
-- The value of each item that the creature wears is added.
+- Equipment counts toward the rating. For **Cast Spell**, the rating
+  uses the full value even if the item has run out of charges. The
+  item's **Total cost** uses the charges left.
 
 When Aurora's Creature Properties opens, it gives a creature at least one base
 hit point for each level (a level 30 wizard with 20 gets 30), and the rating
@@ -1834,6 +1843,8 @@ game will not read them. The game chooses a domain or school left **Not set**.
     module's own among them, as in Aurora. A race with none of the gender, such
     as a monster's, lists those of no gender.
   - **All portraits** offers every creature's portrait.
+  - **Find a portrait** searches the portraits that the wizard offers.
+    The search keeps your selection, even if no portraits match.
   - Its categories are the custom palette's. There are no Familiars or Summoned
     Monsters, as in Aurora.
   - Its Name page takes a ResRef and Tag of your own.
@@ -1843,6 +1854,15 @@ game will not read them. The game chooses a domain or school left **Not set**.
     with the chosen portrait large at the right.
   - It opens at the object's portrait. The portraits are in rows that fill a
     scrolling well, with the spare space between them.
+  - **Find a portrait** narrows the list here and in the **Creature Wizard**.
+    Type part of a name, such as `hu_m` or `po_hu_m`, or a row number from
+    `portraits.2da`. The search ignores case. To see the ResRef and row
+    number, move the pointer over a portrait.
+  - Press **Ctrl+F** in the portrait grid to search. **Down** or **Enter**
+    selects the first match. With the field empty, either key returns to
+    the grid and keeps your choice.
+  - To clear the search, click the × or press **Esc** in the field.
+    Press **Esc** again to cancel the dialog.
   - Click, or use the arrow keys, Home, End, Page Up, or Page Down, to choose.
   - **OK** (or Enter, or a double-click) takes it. **Cancel**, Esc, or the close
     button leaves the portrait as it was.
@@ -1903,9 +1923,16 @@ An item's editor has these pages:
     property's choices. **Enter** or a double-click adds the selected choice.
 - Variables, Visuals, Description, and Comments.
 
-Moonglow calculates the cost again with every change, as the game does. A stack
-can be larger than the base item's limit (Aurora stops at the limit, and the
-game keeps the stack whole). Charges go up to 250, the most the game reads.
+Moonglow recalculates **Total cost** with every change. For a **Cast Spell**
+property that spends charges, the game values 50 charges at full price.
+At zero charges, that spell adds nothing to the cost. Single-use spells,
+spells that spend zero charges, and spells with daily or unlimited uses
+keep their value. **Total cost** shows the calculated amount before the
+game applies its 1 gp minimum to ordinary identified items.
+
+Charges go up to 250, the most the game reads. A stack can be larger than
+the base item's limit (Aurora stops at the limit, and the game keeps the
+stack whole).
 
 An armor's part lists offer the rows of its parts_*.2da that have an `ACBONUS`,
 as in Aurora. Every part's list also offers **0 (none)** first, which the game's
@@ -2150,8 +2177,14 @@ A sound's editor has these pages:
 
 ### Waypoints
 
-A waypoint's editor has these pages: Basic (name, tag, appearance, map note),
-Advanced, Variables, Description, and Comments.
+On **Basic**, **Appearance type** sets the flag that marks the waypoint in
+the area view. The list always has a **Filter** field.
+Enter a name or a row number. **Gallery…** opens the
+[Appearance Gallery](#the-appearance-gallery) at the current flag.
+
+A different flag leaves the name, tag, route, and map note unchanged.
+To edit the map note, open **Advanced**. The other pages are **Variables**,
+**Description**, and **Comments**.
 
 ## Instances
 

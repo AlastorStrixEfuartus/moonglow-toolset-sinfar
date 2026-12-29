@@ -3,14 +3,25 @@ type: Manual Page
 title: The main window
 description: Find commands, use keyboard shortcuts, and arrange editors, docks, and windows.
 tags: [manual, window, shortcuts]
-generated: { by: codex/gpt-6.3-astra, at: 2026-12-22T11:57:52Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-29T00:39:57Z }
 status: stable
 stale_after: 2027-03-13T00:00:00Z
 sources:
-  - { id: tab-menu, resource: crates/mg-ui/src/tabs.rs }
+  - id: appearance-gallery
+    resource: crates/mg-ui/src/appearance_gallery.rs
+  - id: appimage
+    resource: crates/mg-update/src/appimage.rs, crates/mg-ui/src/updates.rs, apps/moonglow/src/main.rs
+  - id: tab-menu
+    resource: crates/mg-ui/src/tabs.rs
   - id: resource-selection
     resource: crates/mg-ui/src/browser.rs
     title: Resource selection and file export
+  - id: resource-dependencies
+    resource: crates/mg-ui/src/browser/dependencies.rs
+    title: Review the selected copies and their dependencies
+  - id: resource-references
+    resource: crates/mg-preview/src/files.rs
+    title: Model, material, and TXI references
   - id: file-menu
     resource: crates/mg-ui/src/commands.rs, MENUS
   - id: desktop-editors
@@ -19,8 +30,14 @@ sources:
     resource: crates/mg-ui/src/area_view.rs, animates_now, and crates/mg-ui/src/model_view.rs
   - id: areas-divider
     resource: crates/mg-ui/src/tree.rs, tree_rows and well_handle
+  - id: area-menu
+    resource: crates/mg-ui/src/tree.rs, TreeMenus::resource
   - id: areas-tests
     resource: crates/mg-ui/tests/app/areas_height.rs
+  - id: area-objects
+    resource: crates/mg-ui/src/outliner.rs, crates/mg-ui/src/tree.rs and crates/mg-ui/tests/app/outliner.rs
+verified:
+  - { by: codex/gpt-6.3-astra, at: 2026-12-29T00:43:29Z }
 ---
 
 # The main window
@@ -70,7 +87,7 @@ Quick Open, and the hak editor list.
 
 | Menu | Commands |
 | --- | --- |
-| File | New Module…, Open Module…, Open Folder…, Recent Modules (with [Remove from List](01-getting-started.md#the-welcome-page)), Save, Save As…, [Save As Folder…](03-modules.md#opening-and-saving), Save As nasher Project…, Project ([the project's commands](03-modules.md#the-projects-commands): its update and its submit), Import…, Import Files…, Import Folder… (also imports [files that you drop onto the window](03-modules.md#import-and-export)), Export…, [Export Changed Resources…](03-modules.md#import-and-export), Import Conversation…, Close, and Exit. |
+| File | New Module…, Open Module…, Open Folder…, Recent Modules (with [Remove from List](01-getting-started.md#the-welcome-page)), Save, Save As…, [Save As Folder…](03-modules.md#opening-and-saving), Save As nasher Project…, Project ([the project's commands](03-modules.md#the-projects-commands): its update and its submit), Import…, Import Files…, Import Folder… (see also [where dropped files go](03-modules.md#import-and-export)), Export…, [Export Changed Resources…](03-modules.md#import-and-export), Import Conversation…, Close, and Exit. |
 | Edit | Undo, Redo, Module Properties, Builder Code… ([your code](03-modules.md#your-builder-code), for a module folder or a nasher project), Claims Table… ([who holds each area](03-modules.md#claimed-areas), in a project that keeps claims), Resize Area…, Rotate Area…, Tile Heights (submenu: Shift Height… and Flatten Tiles…), Fill Selected Tiles, Fill Selected Tiles with Copied Tiles ([filling tiles](04-areas.md#filling-tiles)), Change Tileset… ([Areas](04-areas.md)), Find Instance…, Prefabs, Edit Areas Together…, Update All Instances… ([for every blueprint](05-blueprints.md#update-instances)), Find and Replace Text…, Find References…, Advanced Search…, Convert Indentation to Tabs, and Convert Indentation to Spaces. |
 | View | Left Dock, Right Dock, Properties Panel, Reference Pane, Log, Wrap Lines, Copy Log, Save Log…, Clear Log, Go to Start Location, Split Editor, Tab Menu, Interface Size, Bring All Editors Back, Hide All Panels, and Reset Layout. |
 | Wizards | Area Wizard…, Creature Wizard…, a wizard for each other blueprint type (Door, Encounter, Item, Placeable, Sound, Store, Trigger, Waypoint), and the wizards of enabled plugins. |
@@ -840,10 +857,13 @@ Keyboard, under Module Tree and Palettes). Collapse All also closes opened
 areas and their kinds. Expand All leaves them closed, since an area can hold
 hundreds of objects.
 
-**Area menu:** **Edit** and **Edit Areas Together…** first, **Fields** (raw
-`.are` and `.git` fields), **Placeables** (Make Placeables Static and Dynamic),
-and **Properties** (Area Properties) last, as in Aurora. Script, area,
-conversation, and blueprint menus have **Find References** and **Rename…**
+**Area menu.** **View** opens the area in 3D or brings its tab to the front.
+**Properties** opens [Area Properties](04-areas.md#area-properties).
+**Edit Areas Together…** lets you change several areas at once.
+**Fields** shows the raw `.are` and `.git` fields.
+**Placeables** lets you make placeables static or dynamic.
+
+Script, area, conversation, and blueprint menus have **Find References** and **Rename…**
 ([Modules](03-modules.md)). Every resource menu has **Edit Copy…**, **Export**,
 and **Delete…**. Export has:
 
@@ -988,6 +1008,15 @@ area has a **Start Location** row first. The header names the area and has
 **Expand All** and **Collapse All** (their Options › Keyboard keys work while
 the Outliner has the arrow keys).
 
+**Filter by name or tag** searches this area's objects. Type any part of a
+name or tag. Words can be in any order. The filter ignores case and accents.
+Matching kinds open and show a count such as **3 of 42**. Each area keeps
+its own filter, separate from the module tree.
+
+Press **Ctrl+F** with the arrow keys in the Outliner to focus the filter.
+**Down** moves to the first match. **Escape** clears the filter and restores
+your open and closed kinds. Press it again to return to the rows.
+
 **Category eyes** match the Show toggles of the area view. Click one to hide that kind.
 The eye is struck through, the row turns gray, and the header toggle goes off.
 Click again to show. The header toggle and the eye stay in step, in every area
@@ -1027,8 +1056,8 @@ the kind, blueprint, tag and position. If the match is missing or ambiguous,
 the object starts visible and selectable. You can always change either
 setting again from the row.
 
-**Start Location** (where players start the module) stays in view above the
-open kinds:
+**Start Location** (where players start the module) appears above the kinds
+when the filter is empty.
 
 - Click to select it in the view, as clicking its marker does. Ctrl or Shift
   leaves the selection as is. The camera stays. Its Properties and
@@ -1048,8 +1077,7 @@ open kinds:
 **Kinds** open with a click on the row or arrow and list each object with its
 name and gray tag (cut with ellipses in a narrow dock, hover for more). An
 empty kind has no arrow. Kinds start closed, except the selected object's kind.
-Selecting an object in the view opens its kind and scrolls to its marked row.
-Only visible rows are drawn, so hundreds of objects are fine.
+Selecting an object in the view reveals its row if it passes the filter.
 
 **Selecting.** Click a row to select the object. The camera stays. In Select
 Tiles, a click returns to objects, as a view click does. Ctrl+click adds or
@@ -1059,8 +1087,9 @@ hidden kind, from the Outliner or module tree, shows that kind everywhere.
 
 Double-click a row to focus the camera on the object, and click a third time
 for Properties. Right-click for the
-[placed object menu](#the-module-tree) of the module tree. On a selected row,
-the menu acts on the whole selection.
+[placed object menu](#the-module-tree) of the module tree. Filtering keeps
+your selection in the area. Commands on a selected row affect only selected
+objects that match the filter.
 
 A click on a row gives the Outliner the arrow keys:
 
@@ -1070,7 +1099,9 @@ A click on a row gives the Outliner the arrow keys:
 - Enter selects the object and moves the camera to it. `.` focuses the
   selection without clearing the Outliner.
 - Letters go to the next matching name.
-- Delete deletes the row's object and any selected with it.
+- Delete removes the row's object and any matching objects selected with it.
+  After deleting several, move the pointer or use the arrow keys to choose
+  another row.
 - Escape returns the keys.
 
 F6 reaches the Outliner after the Left Dock tab.
@@ -1594,12 +1625,11 @@ pictures ([Blueprints](05-blueprints.md#palettes)). The tiles palette has the
 same switch for terrains and features
 ([Areas](04-areas.md#painting-terrain)).
 
-**Appearance Gallery** (**Tools › Appearance Gallery**, or **All Appearances…**
-under **More** in the placeables palette) shows every placeable, creature, and
-door appearance as a picture. It opens as a tab or window, as Open editors says
-([Tabs and windows](#tabs-and-windows)). Click an appearance to see it in the
-Preview and Appearance panels beside it
-([Blueprints](05-blueprints.md#palettes)).
+**Tools › Appearance Gallery** shows pictures of placeables, creatures, doors,
+and waypoint flags. In the Placeables or Waypoints palette, **More › All
+Appearances…** opens the gallery for that type. **Find** narrows the pictures
+by name. Use the arrow keys to see each model in **Preview** and its details
+in **Appearance**. See [The Appearance Gallery](05-blueprints.md#the-appearance-gallery).
 
 ## The resource browser
 
@@ -1640,25 +1670,50 @@ texture, or blueprint in the Viewer
 
 ### Export
 
-**Select some files.** Click a row, Ctrl+click (Command+click on macOS) to add
-or remove, or Shift+click for a range. Right-click a selected row and choose
-**Export Selected as Files…** (the menu shows the count). **Save As…** saves
-only the clicked row. Changing the name or type filter, toggling **Overridden
-copies**, or refreshing clears the selection.
+**Select files.** Click a row. To add or remove a row, use Ctrl+click
+(Command+click on macOS). To select a range, use Shift+click. If you change
+a filter, toggle **Overridden copies**, or click **Refresh**, select the files
+again. **Refresh** reads the load order again.
 
-The tab bar has:
+**Choose which files to save.**
 
-- **Export N as Files…** (arrow out of a tray): writes all listed resources to a
-  folder, even with a selection. The count includes shown overridden copies. It
-  needs a type or partial name filter, and its tooltip says so or gives the
-  count ("Write the 627 listed resources into a folder as files").
-- **Refresh**: rereads the load order.
+- **One file.** Right-click the row and choose **Save As…**. You can change
+  the file name. For a compiled model, **Save as Text…** saves its source text.
+- **Selected files.** Right-click a selected row. Check the selection count
+  and choose **Export Selected as Files…**.
+- **All listed files.** Set a type or name filter. Click **Export N as Files…**
+  on the tab bar. This includes all visible overridden copies.
 
-Both exports skip the game's `dialog.tlk` (export it from the Talk Table tab)
-and write files as they are. **Models as text** (under Overridden copies, shown
-when models are listed) exports compiled models as source text. If files exist,
-Moonglow asks (**Replace N**, **Skip Those**, or **Cancel**). A progress window
-with **Cancel** shows while it writes.
+**Models as text** converts all compiled models in a batch, including dependencies.
+Other files keep their original bytes. Look below **Overridden copies** when
+the list contains models. If you select a model, you can also change this
+setting on the row menu. If a conversion fails, the export stops before it
+writes that model. The log identifies the file.
+
+**Export with dependencies.** Dependencies are the files that a resource uses.
+
+1. Select one or more models (MDL), materials (MTR), or texture information files (TXI).
+   You can include other file types in the same selection.
+2. Right-click a selected row and choose **Export Selected with Dependencies…**.
+3. Check **Selected** and **Dependencies** for the files and their source layers.
+4. Check **Missing** for references that Moonglow could not find.
+   **Unreadable** lists files that Moonglow found but could not check.
+   These files can have more dependencies.
+5. To omit dependencies from the game installation, clear **Include game dependencies**.
+   This keeps any game files that you selected.
+6. Check the file count. Click **Choose Folder…** and select the destination.
+
+Moonglow reads each selected copy from its layer. It uses the current load order
+for references. For example, a model from a lower hak can use a texture from a
+higher hak. Moonglow exports a shared texture only once.
+
+The search includes walkmeshes, supermodel files, emitter chunk models, material
+textures, named shaders, and textures in TXI files. It does not follow shader
+includes, SET files, or 2DA tables.
+
+All batch exports skip the game's `dialog.tlk`. Export it from the Talk Table
+tab. If files exist in the folder, you can choose **Replace N**, **Skip Those**,
+or **Cancel**. You can also cancel the export in the progress window.
 
 ### Overridden copies
 
@@ -1675,9 +1730,10 @@ hak:top"). For an overridden copy you can:
 
 With **Overridden copies** off, only the game's copy is listed. **Export N as
 Files…** writes game copies into your folder and listed overridden copies into
-layer subfolders (`hak_low/portraits.2da`). **Export Selected as Files…** uses
+layer subfolders (`hak_low/portraits.2da`). Both commands for selected files use
 the same folders. If two files would share a path, even with different
 capitalization, Moonglow stops before writing anything. Export them separately.
+If two layers have the same name, save the copy from its row in **Resources**.
 `mg which NAME.EXT --module MODULE` lists copies in load order.
 
 ### Read-only tabs
@@ -1867,7 +1923,8 @@ it, **Open in Moonglow Viewer** is on these right-click menus:
   ([Modules](03-modules.md#the-hak-editor)).
 - **Palette** and **module tree**: blueprints.
 - **Appearance Gallery**: appearances and textures in its Textures list
-  ([Blueprints](05-blueprints.md#the-appearance-gallery)).
+  ([Blueprints](05-blueprints.md#the-appearance-gallery)). For a waypoint,
+  Viewer opens the flag model.
 - A tile's textures list ([Areas](04-areas.md#a-tiles-textures)).
 - **Area view**, **module tree**, and **Outliner**: a single placed creature,
   item, placeable, or door, with its colors and parts
@@ -2107,7 +2164,7 @@ Raise, **Q** **E** Turn by a step. They change as you work:
 - **Welcome:** New module, Open module, and Quick Open.
 - **Appearance Gallery:** click, right click, drag, and double click on a
   picture as they apply now. A click gives the appearance to a selected object,
-  or else takes a placeable to place. A click that would do nothing has no
+  or takes a placeable or waypoint to place. A click that would do nothing has no
   hint. Arrow keys show while the pictures have them, with a count at the right.
 - **Script:** Find, Find next, Definition, References, Complete, Bookmark,
   Compile all, and Replace.
@@ -2204,10 +2261,8 @@ the window and **Release Page** on the line instead of the install buttons.
 
 From the window or notice:
 
-- **Install Now** downloads, verifies, and installs your package. An AppImage
-  is replaced in place, keeping its name and
-  location, so links such as
-  `~/.local/bin/moonglow` or `mg` work. The Windows installer, Windows zip
+- **Install Now** downloads and verifies your package. Moonglow installs
+  an AppImage immediately. The Windows installer, Windows zip
   files, and macOS app install on close. The window asks **Restart Moonglow
   now?**. **Restart Now** asks about unsaved work (as Exit does), closes,
   installs, and restarts with the same module. **Later** waits for the next
@@ -2219,6 +2274,23 @@ From the window or notice:
   administrator). After **Restart Now**, it restarts Moonglow. Otherwise the new
   version runs next start. Zip files replace those in your unpacked folder and
   touch nothing else.
+
+**Linux AppImage.** Updates use `Moonglow.AppImage` in the same folder.
+Moonglow updates the `moonglow` and `mg` links and desktop shortcuts
+that point to the previous file. The old name still works as a link.
+If another installation uses the new name, the update stops. Put the
+download in its own folder and start it there.
+
+Custom names stay in use. A portable AppImage keeps its name so it can
+still find its `.home` or `.config` folder. On drives without link support,
+updates keep the original name.
+
+An older updater could leave a previous version in the filename. Start
+Moonglow once to update those links. To check the version, use **Help ›
+About Moonglow Toolset** or `mg --version`. The window keeps its current
+version until you restart. Moonglow keeps the previous version beside the
+AppImage with the extension `.rollback`. To restore it, close Moonglow.
+Make a copy of the rollback file and rename the copy over the active image.
 
 **Verification.** Each release has SHA-256 checksums in `SHA256SUMS`, signed
 with a [minisign](https://jedisct1.github.io/minisign/) key whose public half

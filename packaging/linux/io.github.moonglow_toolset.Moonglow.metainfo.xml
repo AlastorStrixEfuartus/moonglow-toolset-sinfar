@@ -46,6 +46,90 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="5.44.0" date="2026-12-28">
+      <description>
+        <p>You can search portraits by name, ResRef, or row number.
+        The Outliner lets you filter placed objects by name or Tag in
+        each area. You can choose whether exports include referenced
+        resources by default.</p>
+        <p>Moonglow corrects the cost of items with no charges and the
+        challenge rating of creatures with charged equipment.
+        See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.43.0" date="2026-12-28">
+      <description>
+        <p>Moonglow now writes JSON numbers the same way as nasher 1.2.3.
+        Coordinates such as 95.9779 keep their usual precision without
+        extra digits.</p>
+        <p>When you merge JSON files, a change to the sign of zero no
+        longer causes a false conflict. See the release notes for
+        behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.42.0" date="2026-12-27">
+      <description>
+        <p>In the module tree, the area menu now says View instead of
+        Edit. View opens the area in 3D or selects its tab. Properties
+        opens the area settings.</p>
+        <p>Moonglow fixes a GPU error that could occur when you changed
+        anti-aliasing with an area open. See the release notes for
+        behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.41.0" date="2026-12-26">
+      <description>
+        <p>Moonglow can now stop a visual effect on one object without
+        playing its final animation. The same effect can continue on other
+        objects.</p>
+      </description>
+    </release>
+    <release version="5.40.0" date="2026-12-26">
+      <description>
+        <p>Moonglow now distinguishes particle emitters with the same name
+        on different branches of a model. Each emitter follows its own
+        animation in model previews and the area view.</p>
+        <p>On a tile with two chimneys, the smoke from each chimney
+        can change independently.</p>
+      </description>
+    </release>
+    <release version="5.39.0" date="2026-12-25">
+      <description>
+        <p>You can browse waypoint flags in the Appearance Gallery. Filter
+        the list in Properties or the Waypoint Wizard. Drag a flag into an
+        area or change the flags of several waypoints at once.</p>
+        <p>Linux AppImage updates now use a stable filename and keep a
+        rollback copy. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.38.0" date="2026-12-24">
+      <description>
+        <p>You can drop resource files directly into a hak editor, even
+        without an open module. The hint names the destination. One Undo
+        reverses the batch.</p>
+        <p>On X11, Moonglow now accepts a quick drop even if the file
+        list arrives later. See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.37.0" date="2026-12-24">
+      <description>
+        <p>In Resources, you can export several models, materials, or TXI
+        files with their dependencies. Check the files and their sources
+        before you choose a folder. The row menu also lets you convert all
+        compiled models in the batch to text.</p>
+        <p>When layers share a name, Save As… uses the copy you choose.
+        See the release notes for behavior changes.</p>
+      </description>
+    </release>
+    <release version="5.36.0" date="2026-12-23">
+      <description>
+        <p>The 3D view skips light shadow maps that no pixel can use.
+        Objects outside the view can still cast shadows into it.
+        Moonglow also skips off-screen particles when the shader keeps
+        their positions. You can keep typing while another tileset reloads.
+        See the release notes for behavior changes.</p>
+      </description>
+    </release>
     <release version="5.35.0" date="2026-12-22">
       <description>
         <p>Moonglow protects edits when another program changes a module or hak.

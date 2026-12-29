@@ -168,6 +168,8 @@ mod tests {
 
     #[test]
     fn sinfar_revisions_compare_numerically_and_are_stable_releases() {
+        assert!(v("v5.44.0.s7") > v("5.35.0+s6"));
+        assert_eq!(v("5.44.0+s7").file_part(), "5.44.0.s7");
         assert_eq!(v("5.19.0+s1"), v("v5.19.0.s1"));
         assert_eq!(v("5.19.0+s1").to_string(), "5.19.0.s1");
         assert!(v("5.19.0.s1") > v("5.19.0"));

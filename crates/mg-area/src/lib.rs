@@ -40,6 +40,7 @@ pub mod border;
 #[cfg(feature = "edit")]
 pub mod edit;
 pub mod grass;
+mod grass_controls;
 mod grass_view;
 pub mod live;
 pub mod marker;
@@ -55,12 +56,13 @@ pub mod terrain;
 pub mod values;
 pub mod walk;
 
+pub use grass_controls::{GrassMover, GrassOptions};
 pub use grass_view::{CHUNK, GrassDraw, Grown, chunk_of, grass_chosen};
 pub use live::{EffectDuration, EffectKey, Live, Notice, ObjectKey};
 pub use mg_rules::rows::{REPLACE_TEX, replacement_row, replacement_value};
 pub use scene::{
-    AreaScene, BareLight, EffectError, GAME_CAMERA, SceneCounts, Sight, SimKey, Usage, View, fog,
-    fog_from, overview, placed_models,
+    AreaScene, BareLight, EffectError, GAME_CAMERA, Projectile, SceneCounts, Sight, SimKey, Usage,
+    View, fog, fog_from, overview, placed_models,
 };
 
 /// A tile's edge, metres.
@@ -796,11 +798,11 @@ impl Lighting {
     }
 }
 
-/// The fields of a placed object that change nothing of what it looks
-/// like (what the game draws it with): where it stands and how it turns,
-/// its tag, the area editor's lock and an outline's own color (drawn over
-/// the scene, not in it). [`AreaModel::touched_objects`]
-/// tells edits of these alone.
+/// Fields that can change without rebuilding a placed object's preview.
+#[cfg_attr(
+    feature = "edit",
+    doc = "[`AreaModel::touched_objects`] flags edits to these fields alone."
+)]
 pub const PLACED_ONLY: &[&str] = &[
     "XPosition",
     "YPosition",

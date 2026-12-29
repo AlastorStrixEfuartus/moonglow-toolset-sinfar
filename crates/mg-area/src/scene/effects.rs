@@ -1,12 +1,12 @@
 //! Visual effects in the area, for a game client: applied by the caller's
-//! keys ([`AreaScene::apply_effect`], [`AreaScene::apply_effect_at`]),
+//! keys ([`AreaScene::apply_effect`], [`AreaScene::apply_effect_at`],
+//! [`AreaScene::apply_beam`], [`AreaScene::apply_projectile`]),
 //! held in its [`Live`], stepped with the objects ([`AreaScene::step`])
 //! and drawn with them ([`AreaScene::scene_live`],
 //! [`AreaScene::particles_live`]). What a row shows and how its models
 //! play is `mg_preview::vfx`'s.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use glam::{Mat4, Vec3};
@@ -25,6 +25,13 @@ use crate::live::{
 };
 use crate::{AreaModel, ObjectKind};
 
+mod motion;
+mod sampling;
+pub(crate) use motion::Anchor;
+use motion::Position;
+pub use motion::Projectile;
+pub(crate) use sampling::ParticleSteps;
+
 /// Why an effect was not applied.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectError {
@@ -34,6 +41,29 @@ pub enum EffectError {
     /// No object of the area has the key, or it is drawn as no model.
     #[error("no object of key {0:?} drawn in the area")]
     NoObject(ObjectKey),
+    #[error("visualeffects.2da row {0} has no beam model")]
+    NoBeam(u32),
+    #[error("spells.2da row {0} has no projectile model")]
+    NoProjectile(u32),
+    #[error("cannot load effect model {0}")]
+    NoModel(String),
+    #[error("expected a finite affine transform or finite flight path")]
+    InvalidTransform,
+    #[error("flight duration must be finite and positive")]
+    InvalidDuration,
+}
+
+/// An affine inverse can round its bottom right entry by a few ulps.
+/// Restore the exact affine row before composing with a world transform.
+fn affine_transform(mut at: Mat4) -> Result<Mat4, EffectError> {
+    if !at.is_finite() || !at.row(3).abs_diff_eq(glam::Vec4::W, 1e-6) {
+        return Err(EffectError::InvalidTransform);
+    }
+    at.x_axis.w = 0.;
+    at.y_axis.w = 0.;
+    at.z_axis.w = 0.;
+    at.w_axis.w = 1.;
+    Ok(at)
 }
 
 /// What an effect on an object of `kind` hangs on.
@@ -83,8 +113,10 @@ impl AreaScene {
     /// and is gone once its models have stood their while after it (3 s),
     /// a model with no `impact` standing still 4 s, its `duration` not
     /// played, as the client's do ([`Notice::EffectEnded`]); any other
-    /// lasts until [`Live::remove_effect`]. Gives the models the row names
-    /// that could not be loaded (the effect is applied with the others).
+    /// lasts until [`Live::remove_effect`] or [`Live::finish_effect`].
+    /// Returns the names of models that could not be loaded. The effect
+    /// uses the others. Use [`Live::set_effect_particle_step`] after applying
+    /// to sample this attachment's emitters at 30 Hz.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_effect(
         &mut self,
@@ -131,7 +163,11 @@ impl AreaScene {
             host.composed.effect_lamps(&[light], &load)
         });
         self.keep(models);
-        live.effects.insert((Some(object), effect), started(&fx, made, lamps, None, applied));
+        live.insert_effect(
+            Some(object),
+            effect,
+            started(&fx, made, lamps, Anchor::Object, applied),
+        );
         Ok(missing)
     }
 
@@ -144,6 +180,8 @@ impl AreaScene {
     /// its end 3 s and then gone with its particles, as the client's do; a
     /// duration row's model with none stays until
     /// [`Live::remove_effect_at`]. A lighting effect gives no light there.
+    /// Use a finite affine transform in world meters. This can show an
+    /// impact independently of any [`Self::apply_projectile`] flight.
     pub fn apply_effect_at(
         &mut self,
         gpu: &Gpu,
@@ -153,14 +191,15 @@ impl AreaScene {
         row: u32,
         at: Mat4,
     ) -> Result<Vec<String>, EffectError> {
+        let at = affine_transform(at)?;
         let fx = vfx::row(game, row).ok_or(EffectError::NoRow(row))?;
         let models = self.models(game);
         let one = fx.model_at_location().into_iter().collect();
         let (made, missing) = self.effect_models(gpu, &models, one);
         self.keep(models);
         let made = made.into_iter().map(|(hook, c)| (hook, c, None)).collect();
-        let started = started(&fx, made, Vec::new(), Some(at), Applied::AtLocation);
-        live.effects.insert((None, effect), started);
+        let started = started(&fx, made, Vec::new(), Anchor::Location(at), Applied::AtLocation);
+        live.insert_effect(None, effect, started);
         Ok(missing)
     }
 
@@ -246,32 +285,27 @@ impl AreaScene {
     ) -> usize {
         let mut heard = Vec::new();
         let mut posed = 0;
-        let Live { objects, effects, leftovers, leftover_serial } = live;
+        let Live { objects, effects, leftovers, .. } = live;
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         // (Gone models' particles: let go once lived out, or after the
         // longest.)
         leftovers.retain_mut(|l| {
             l.age += dt;
-            !l.done.load(Ordering::Relaxed) && l.age <= LEFTOVER_LONGEST
+            !l.simulations.is_empty() && l.age <= LEFTOVER_LONGEST
         });
-        // (A model gone, its particles left to live out where it stood.)
-        let mut leave = |from: (Option<ObjectKey>, EffectKey, usize), m: &mut EffectModel| {
-            let Some(d) = m.drawn.take() else { return };
-            if !m.composed.emits() {
-                return;
-            }
-            *leftover_serial += 1;
-            leftovers.push(Leftover {
-                serial: *leftover_serial,
-                from,
-                composed: m.composed.clone(),
-                world: d.world,
-                animation: d.animation,
-                time: d.time,
-                age: 0.0,
-                done: AtomicBool::new(false),
-            });
-        };
         effects.retain(|&(object, key), e| {
+            // Time before launch belongs to neither the flight nor its
+            // animation and emitters. A pending beam also starts fresh.
+            let first = e.anchor.moving() && e.models.first().is_some_and(|m| m.drawn.is_none());
+            let dt = if first { 0.0 } else { dt };
+            let fixed = match e.anchor.step(self, area, at, objects, dt) {
+                Position::Pending => return true,
+                Position::Ended => {
+                    notices.push(Notice::EffectEnded { object, effect: key });
+                    return false;
+                }
+                Position::Draw(world) => world,
+            };
             // (Removed without a `cessation`: gone at once, its particles
             // with it.)
             for m in e.models.iter_mut().filter(|m| m.gone) {
@@ -288,29 +322,23 @@ impl AreaScene {
             });
             for (n, m) in e.models.iter_mut().enumerate().filter(|(_, m)| !m.gone) {
                 let c = m.composed.clone();
+                let before = m.player.time();
                 m.player.step(dt, &|n| c.animation(n), &mut heard);
                 heard.clear();
                 let over = m.player.held() || (m.player.current().is_none() && !e.lasting);
-                if over && e.removed {
-                    // (Its cessation played: gone, its particles left to
-                    // live out.)
-                    m.gone = true;
-                    leave((object, key, n), m);
-                    continue;
-                }
-                let stands = if m.player.held() { FIRED_HOLD } else { m.still };
-                if over && m.held < stands {
+                if over && !e.removed {
                     // (Fired, it stands a while held at its impact's last
                     // frame, its emitters going on; or still, where it
                     // plays nothing.)
+                    let stands = if m.player.held() { FIRED_HOLD } else { m.still };
+                    if m.held >= stands {
+                        m.gone = true;
+                        m.drawn = None;
+                        continue;
+                    }
                     m.held += dt;
-                } else if over {
-                    // (Then it goes, its particles with it.)
-                    m.gone = true;
-                    m.drawn = None;
-                    continue;
                 }
-                let world = match (e.at, &host) {
+                let world = match (fixed, &host) {
                     (Some(at), _) => Some(at),
                     (None, Some((transform, shown, pose))) => {
                         let rest = &shown.composed.base().rest;
@@ -323,6 +351,16 @@ impl AreaScene {
                     }
                     (None, None) => None,
                 };
+                if over && e.removed {
+                    // Cessation plays once at speed one. Only the part
+                    // of the step before its end can still make particles.
+                    let active = (m.player.time() - before).clamp(0.0, dt);
+                    let age = m.particle_steps.finish(&c, dt, active, m.drawn.as_mut(), world);
+                    m.gone = true;
+                    m.leave_particles(leftovers, e.serial, (object, key, n), age);
+                    continue;
+                }
+                m.particle_steps.step(&c, dt, m.drawn.as_ref(), world, &m.player);
                 m.drawn = world.map(|world| {
                     posed += 1;
                     let animation = m.player.animation().map(str::to_string);
@@ -331,7 +369,7 @@ impl AreaScene {
                     // (Swung by its own animation, as the client swings
                     // one: not by its object's moving.)
                     c.swing(&mut m.swing, &pose, dt, Vec3::ZERO);
-                    EffectDrawn { world, pose, animation, time }
+                    EffectDrawn { world, pose, animation, time, first }
                 });
             }
             let ended = e.models.iter().all(|m| m.gone) && (e.removed || !e.lasting);
@@ -409,15 +447,37 @@ impl AreaScene {
                 let drawn = mg_render::guard::guarded(&name, || {
                     let mut batches = Vec::new();
                     let mut keys = Vec::new();
-                    for em in c.emitting(d.animation.as_deref(), d.time) {
-                        let key = SimKey::of_effect(object, effect, n, em.source, em.model);
+                    let clock = m.particle_steps.clock();
+                    let (animation, time) =
+                        clock.map_or((d.animation.as_deref(), d.time), |s| s.current());
+                    for em in c.emitting(animation, time) {
+                        let key =
+                            SimKey::of_effect(object, effect, e.serial, n, em.source, em.model);
+                        let sim = sims.entry(key).or_insert_with(|| {
+                            let mut sim = m.simulations.seeded(em.model, key.seed());
+                            if let Some(clock) = clock {
+                                clock.start(&mut sim, c, em.source, d.world, dt);
+                            }
+                            sim
+                        });
+                        keys.push(key);
+                        if let Some(clock) = clock {
+                            batches.extend(clock.draw(sim, c, em, d.world, dt, camera));
+                            continue;
+                        }
                         let at = d.world * em.transform;
                         let t = em.held_at.unwrap_or(d.time);
-                        let sim = sims.entry(key).or_insert_with(|| {
-                            particles::Particles::new_seeded(em.model, key.seed())
-                        });
                         sim.ground = d.world.w_axis.z;
-                        sim.update(em.model, em.animation, t, dt, &em.pose, at);
+                        let dt = if d.first { 0.0 } else { dt };
+                        sim.update_with_beam(
+                            em.model,
+                            em.animation,
+                            t,
+                            dt,
+                            &em.pose,
+                            at,
+                            e.anchor.ends(),
+                        );
                         batches.extend(sim.batches(
                             em.model,
                             em.animation,
@@ -426,7 +486,6 @@ impl AreaScene {
                             at,
                             camera,
                         ));
-                        keys.push(key);
                     }
                     (batches, keys)
                 });
@@ -436,32 +495,60 @@ impl AreaScene {
                 }
             }
         }
-        // Gone models' particles, living out under keys of their own: the
-        // effect's taken over and stopped (none born), and let go once
-        // none is left.
+        // A finished model's simulations take their final samples under
+        // keys of their own, then stop and let the survivors live out.
         for l in &live.leftovers {
             let c = &l.composed;
             let (object, effect, n) = l.from;
-            let mut any = false;
             for em in c.emitting(l.animation.as_deref(), l.time) {
                 let key = SimKey::of_leftover(l.serial, n, em.source, em.model);
-                let owned = SimKey::of_effect(object, effect, n, em.source, em.model);
-                if let Some(mut sim) = sims.remove(&owned) {
-                    sim.stop();
+                let owned = SimKey::of_effect(object, effect, l.serial, n, em.source, em.model);
+                if let Some(sim) = sims.remove(&owned) {
                     sims.insert(key, sim);
                 }
                 let Some(sim) = sims.get_mut(&key) else { continue };
                 let at = l.world * em.transform;
                 let t = em.held_at.unwrap_or(l.time);
-                sim.update(em.model, em.animation, t, dt, &em.pose, at);
+                if let Some(clock) = l.particle_steps.clock() {
+                    let advancing = dt.is_finite() && dt > 0.0;
+                    let takeover = !sim.stopped();
+                    if takeover {
+                        if !advancing && clock.pending(sim) {
+                            // Keep even an empty simulation. Its first
+                            // births may be in the pending interval.
+                            out.extend(clock.draw(sim, c, em, l.world, dt, camera));
+                            seen.insert(key);
+                            continue;
+                        }
+                        clock.drain(sim, c, &em);
+                        sim.stop();
+                    }
+                    if advancing {
+                        // A camera-only stop still has a sample number.
+                        // The first update after stopping consumes it.
+                        let elapsed = if takeover || sim.last_sample().is_some() {
+                            clock.remainder() + l.age
+                        } else {
+                            dt
+                        };
+                        // Particles::advance takes at most a quarter second.
+                        let mut left = elapsed.min(LEFTOVER_LONGEST);
+                        while left > 0.25 && sim.live() {
+                            sim.update(em.model, em.animation, t, 0.25, &em.pose, at);
+                            left -= 0.25;
+                        }
+                        sim.update(em.model, em.animation, t, left, &em.pose, at);
+                    }
+                } else {
+                    if !sim.stopped() {
+                        sim.stop();
+                    }
+                    sim.update(em.model, em.animation, t, dt, &em.pose, at);
+                }
                 if sim.live() {
                     out.extend(sim.batches(em.model, em.animation, t, &em.pose, at, camera));
                     seen.insert(key);
-                    any = true;
                 }
-            }
-            if !any {
-                l.done.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -474,7 +561,7 @@ fn started(
     fx: &vfx::VisualEffect,
     made: Vec<(Hook, Arc<Composed>, Option<usize>)>,
     lamps: Vec<mg_render::anim::Lamp>,
-    at: Option<Mat4>,
+    anchor: Anchor,
     applied: Applied,
 ) -> Effect {
     let mut lasting = applied == Applied::Kept;
@@ -495,18 +582,67 @@ fn started(
             }
             sequence.for_each(|p| player.queue(p));
             let follow = fx.follows(hook);
-            EffectModel {
-                composed,
-                node,
-                follow,
-                player,
-                gone: false,
-                held: 0.0,
-                still,
-                drawn: None,
-                swing: Default::default(),
-            }
+            EffectModel::new(composed, node, follow, player, still)
         })
         .collect();
-    Effect { row: fx.row, lasting, models, lamps, at, removed: false }
+    Effect { serial: 0, row: Some(fx.row), lasting, models, lamps, anchor, removed: false }
+}
+
+impl EffectModel {
+    /// Let this model's particles finish at its last pose. The serial
+    /// keeps them separate from a new effect that reuses the same key.
+    pub(crate) fn leave_particles(
+        &mut self,
+        leftovers: &mut Vec<Leftover>,
+        serial: u64,
+        from: (Option<ObjectKey>, EffectKey, usize),
+        age: f32,
+    ) {
+        let Some(d) = self.drawn.take() else { return };
+        if !self.composed.emits() || age > LEFTOVER_LONGEST {
+            return;
+        }
+        // The hook follows every step. The last particle sample can be
+        // slightly earlier in the clip, or just before a clip change.
+        let (animation, time) = match self.particle_steps.clock() {
+            Some(clock) => {
+                let (animation, time) = clock.current();
+                (animation.map(str::to_owned), time)
+            }
+            None => (d.animation, d.time),
+        };
+        leftovers.push(Leftover {
+            serial,
+            from,
+            composed: self.composed.clone(),
+            world: d.world,
+            animation,
+            time,
+            particle_steps: std::mem::take(&mut self.particle_steps),
+            age,
+            simulations: std::mem::take(&mut self.simulations),
+        });
+    }
+
+    fn new(
+        composed: Arc<Composed>,
+        node: Option<usize>,
+        follow: bool,
+        player: Player,
+        still: f32,
+    ) -> Self {
+        Self {
+            composed,
+            node,
+            follow,
+            player,
+            particle_steps: ParticleSteps::default(),
+            simulations: particles::SimulationGroup::default(),
+            gone: false,
+            held: 0.0,
+            still,
+            drawn: None,
+            swing: Default::default(),
+        }
+    }
 }

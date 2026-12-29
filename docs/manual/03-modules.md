@@ -3,13 +3,28 @@ type: Manual Page
 title: Modules
 description: How to open, save, search, and share modules (nasher projects, git merges, and moonglow.toml), then work with haks, talk tables, 2DAs, and import and export.
 tags: [manual, modules, haks, nasher]
-generated: { by: codex/gpt-6.3-astra, at: 2026-12-22T12:12:04Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-28T13:27:55Z }
 sources:
-  - { id: conversation-merge, resource: "crates/mg-module/src/merge/align.rs, apps/mg/tests/merge_gff.rs" }
+  - id: export-dependencies
+    resource: crates/mg-ui/src/options.rs, crates/mg-ui/src/lib.rs, crates/mg-ui/src/transfer.rs
+    title: Default and per-export choices for referenced resources
+  - id: nasher-json
+    resource: crates/mg-gff/src/json.rs, apps/mg/src/merge.rs, crates/mg-corpus-tests/tests/nasher.rs
+    title: nasher 1.2.3 JSON numbers and merges with older project files
+  - id: file-drops
+    resource: crates/mg-ui/src/transfer/drops.rs
+    title: File drops in the main window and detached editors
+  - id: hak-add
+    resource: crates/mg-ui/src/hak_view.rs
+    title: Add Files and replacement choices in the hak editor
+  - id: conversation-merge
+    resource: crates/mg-module/src/merge/align.rs, apps/mg/tests/merge_gff.rs
   - id: folder-save
-    resource: "crates/mg-ui/src/lib.rs, Action::SaveAsFolderDialog and Action::SaveAt"
+    resource: crates/mg-ui/src/lib.rs, Action::SaveAsFolderDialog and Action::SaveAt
   - id: folder-destination
-    resource: "crates/mg-module/src/folder.rs, check_new_destination"
+    resource: crates/mg-module/src/folder.rs, check_new_destination
+verified:
+  - { by: codex/gpt-6.3-astra, at: 2026-12-28T05:33:10Z }
 ---
 
 # Modules
@@ -285,7 +300,7 @@ A `.mod` is one binary file, so git cannot show what changed in it or merge two 
 
 **To open a project**, use **File › Open Folder…** and choose the folder with `nasher.cfg`. Moonglow edits the default target if it packs a module, else a target that does. A `nasher.cfg` that is not all UTF-8 (a description typed in Windows-1252) opens too, as nasher reads it. If Moonglow adds a line to it, every other byte stays.
 
-**Save** writes only the files of the resources you changed, exactly as `nasher unpack` would, so `git diff` shows only your changes. New resources go where the project's rules put them, deleted ones lose their files, and other files are not touched.
+**Save** writes only the resources you changed. New files go where the project's rules put them. Deleting a resource removes its file.
 
 Moonglow writes a new file even if `include` in `nasher.cfg` does not take it in, and says so in the log. nasher would not pack that file, and reopening the project would not read it. Add its extension to the include (for a NUI window, `jui` and `txt`).
 
@@ -397,7 +412,9 @@ A lock (the area view's **Lock**) is a selection aid the game ignores, so a proj
 - An area file written by an earlier Moonglow can already carry locks. Each object still locked keeps its lock in the file until you unlock it.
 - A `.mod` and a module folder keep locks in their files, as before.
 
-nasher rounds numbers to 4 decimal places (`truncateFloats`), so objects can differ by up to a ten-thousandth of a meter from a `.mod`, which can show in the game as up to one degree of turn. Moonglow follows the project's settings (`.nasher/user.cfg`): decimal places, codepage, and whether the area list is kept up to date.
+nasher rounds numbers to 4 decimal places by default (`truncateFloats`). An object's position can differ from the `.mod` by up to a ten-thousandth of a meter. In the game, you might see up to one degree of turn. Moonglow reads the decimal places, codepage, and area list settings from `.nasher/user.cfg`.
+
+Moonglow writes JSON numbers like nasher 1.2.3. The first time you edit a resource from an older project, `git diff` may show `95.97790000000001` shortened to `95.9779` or `-0.0` changed to `0.0`. Building the project leaves the source files alone.
 
 ### NWNT projects
 
@@ -527,6 +544,10 @@ GFF stays binary. For JSON and NWNT, the driver follows `nasher unpack`
 for key order, decimal places, and codepage. It looks for a nasher project
 above `--path` or your file, then in the working folder (the repository
 root for Git). Use `--project DIR` to specify another project.
+
+When all three files are JSON, the driver treats `-0.0` and `0.0` as the
+same value. A teammate can move an object while you change its tag, even
+if your editor also changes the sign of zero.
 
 If the result matches your file, the driver leaves its bytes intact.
 If it matches theirs, you get their file.
@@ -1757,6 +1778,20 @@ The **Outliner** (in the Left Dock, also with no module open) lists the hak's ty
 
 ### Changing a hak
 
+You can drop resource files directly into a hak editor, even without an
+open module. This works in a tab, a floating window, or a separate desktop
+window.
+
+1. Drag the files over the hak editor or its active tab.
+2. Check the destination in the hint.
+3. Drop the files.
+4. If **Add Dropped Files** opens, select the destination.
+5. If you selected a destination, click **Continue**.
+
+The editor adds the files as **Add Files…** does. One **Undo** reverses
+the batch. **Save** writes the hak and updates any linked source.
+To add a folder to a hak, use **Add Folder…**.
+
 - **Compile Models** compiles text (ASCII) models, each against its supermodel from the hak, the module's haks, or the game, as one Undo step, with progress and Cancel (which leaves the hak). A model that fails, has errors Verify Module names, or lacks a supermodel stays text, and the log says why. `mg pack --compile-models` does this for a folder. The game reads text too, but compiled is smaller and quicker.
 - **Update from Folder** (More and Details): a hak built from a folder remembers it (across sessions once saved) and takes its current files again, as one step. Resources with no file in the folder are removed and named in the log, and **Undo** restores them.
 - **Adding:** if the hak has some files already, the editor lists them and asks **Replace**, **Skip Those** (add the rest), or **Cancel**, as Aurora does. Files the game could not read by name are left out and logged (over 16 characters, which other tools silently cut, or an unknown type). Hidden files, `Thumbs.db`, and `desktop.ini` are skipped.
@@ -2046,12 +2081,17 @@ used, even after a restart.
    scripts, and blueprints first, then other resources by extension.
    Use **Kind** and **Filter** to narrow it. **Select the N Listed**
    and **Clear Them** affect only the visible list.
-2. Choose whether to include resources they use, such as an area's
-   blueprints and scripts or a conversation's scripts. You can also
-   move creatures from module factions to standard factions.
+2. **Include the resources they use** adds referenced resources from the
+   module, such as an area's blueprints and scripts. Clear it to leave
+   those out unless you selected them. You can also move creatures from
+   module factions to standard factions.
 3. Check the count at the bottom. Choose **Export N…** for an archive
    or **Export N as Files…** for separate files. **Cancel** closes
    the window.
+
+To start with **Include the resources they use** off, go to **Tools ›
+Options › General › Saving and Exporting** and clear **Export referenced
+resources by default**. You can change the choice for a single export.
 
 In the module tree, select resources with Ctrl or Shift, then right-click
 and choose **Export › Export…**. For a placed object, use **Export as
@@ -2096,7 +2136,8 @@ module was opened". Adjust the selection before exporting.
   even if adding an area changed it. Importing it would replace the
   other module's area list, haks, and start location.
 - Removed resources count separately. You cannot export them.
-- **Include the resources they use** starts off.
+- **Include the resources they use** starts off for **Export Changed
+  Resources…**, regardless of your setting for regular exports.
 - A warning lists open scripts and 2DAs with unsaved changes.
   Export uses the last saved versions.
 
@@ -2189,7 +2230,19 @@ Importing over your files can undo those changes. Import on a branch
 from the named commit, then merge it. The warning can also identify
 **other work**, an unknown commit, or uncommitted changes.
 
-**Files dropped on the window** import as Import Files does, into the open module, with a hint while dragging. A lone `.erf` imports as Import…, a lone `.mod` opens (asking about unsaved work), and a hak opens in the hak editor. With no module open nothing imports, and the log says so. Under Wayland on Linux, winit (the windowing library) does not yet receive drops: run `WAYLAND_DISPLAY= moonglow` for an X11 window that does.
+**Files dropped on the window.** The hint shows the destination.
+
+- Drop loose files on [a hak editor](#changing-a-hak) to add them to that hak.
+- Drop loose files elsewhere to review them in **Import Resources** for the open module.
+- A folder goes to the open module. Without an open module, a module folder or a nasher project opens on its own.
+- A single `.hak` opens in the hak editor. A single `.mod` or `.nwm` opens as a module.
+- A single `.erf` goes to **Import…** for the open module.
+
+If Moonglow cannot tell which editor received the files, **Add Dropped Files**
+lists the destinations. **Cancel** leaves all files unchanged.
+
+On Linux, winit does not receive drops under Wayland. For an X11 window,
+run `WAYLAND_DISPLAY= moonglow`.
 
 **What is not imported is listed with the reason** and the rest comes in. Not imported:
 

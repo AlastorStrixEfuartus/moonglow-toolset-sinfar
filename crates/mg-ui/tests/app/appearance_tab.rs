@@ -97,7 +97,7 @@ fn the_appearance_gallery_comes_to_rest() {
     let Some((mut h, _)) = area_harness("u26-gallery-rests") else { return };
     h.set_size(egui::vec2(1600.0, 900.0));
     open_gallery(&mut h);
-    for k in [Kind::Placeable, Kind::Creature, Kind::Door] {
+    for k in [Kind::Placeable, Kind::Creature, Kind::Door, Kind::Waypoint] {
         kind(&mut h, k);
         assert_eq!(h.state().thumbnails.waiting(), 0, "{k:?}: the pictures in sight made");
     }
@@ -940,10 +940,10 @@ fn user_with_portraits(name: &str, count: usize, extra: &[&str]) -> std::path::P
 #[test]
 fn of_five_thousand_portraits_those_in_sight_are_asked_for() {
     let user = user_with_portraits("u26-portraits-many", MANY, &[]);
-    let check = |h: &mut Harness<'_, Moonglow>, at: &str| {
+    let check = |h: &mut Harness<'_, Moonglow>, at: &str, expected| {
         h.step();
         let (grid, count) = grid_of(h, "Portraits");
-        assert_eq!(count, MANY, "{at}: the portraits listed");
+        assert_eq!(count, expected, "{at}: the portraits listed");
         let drawn: Vec<egui::Rect> = cells_of(h, "Portraits")
             .into_iter()
             .map(|c| c.1)
@@ -959,6 +959,21 @@ fn of_five_thousand_portraits_those_in_sight_are_asked_for() {
             "{at}: {asked} portraits asked for, {} built, {across} a row",
             drawn.len()
         );
+    };
+    let filter = |h: &mut Harness<'_, Moonglow>| {
+        find_portrait(h, "pO_MGp49");
+        check(h, "100 matches", 100);
+        let cursor = |h: &Harness<'_, Moonglow>| crate::gallery_keys::grid_cursor(h, "Portraits");
+        h.key_press(egui::Key::ArrowDown);
+        settle(h);
+        assert_eq!(cursor(h), Some(("po_mgp4900".to_string(), 1)), "the first match");
+        h.key_press(egui::Key::End);
+        settle(h);
+        assert_eq!(cursor(h), Some(("po_mgp4999".to_string(), 100)), "the last match");
+        h.get_by_label("Clear Portrait Search").click();
+        settle(h);
+        check(h, "cleared", MANY);
+        assert_eq!(cursor(h), Some(("po_mgp4999".to_string(), MANY)), "still in sight");
     };
     let scroll_far = |h: &mut Harness<'_, Moonglow>| {
         let at = cells_of(h, "Portraits")[0].1.center();
@@ -984,9 +999,10 @@ fn of_five_thousand_portraits_those_in_sight_are_asked_for() {
     settle(&mut h);
     h.get_by_label("Portraits…").click();
     settle(&mut h);
-    check(&mut h, "Select Portrait");
+    check(&mut h, "Select Portrait", MANY);
     scroll_far(&mut h);
-    check(&mut h, "Select Portrait scrolled far");
+    check(&mut h, "Select Portrait scrolled far", MANY);
+    filter(&mut h);
     h.key_press(egui::Key::Escape);
     settle(&mut h);
     // The Creature Wizard's All Portraits.
@@ -995,9 +1011,139 @@ fn of_five_thousand_portraits_those_in_sight_are_asked_for() {
     w.classes = vec![(4, 1)];
     h.state_mut().creature_wizard = Some(w);
     settle(&mut h);
-    check(&mut h, "the wizard");
+    check(&mut h, "the wizard", MANY);
     scroll_far(&mut h);
-    check(&mut h, "the wizard scrolled far");
+    check(&mut h, "the wizard scrolled far", MANY);
+    filter(&mut h);
+    assert_eq!(h.state().creature_wizard.as_ref().unwrap().portrait, Some(4999));
+}
+
+fn find_portrait(h: &mut Harness<'_, Moonglow>, text: &str) {
+    h.get_by_label("Find a portrait").click();
+    settle(h);
+    h.get_by_label("Find a portrait").type_text(text);
+    settle(h);
+}
+
+/// Find searches only the eligible pictures. The one in the preview stays
+/// chosen even when hidden. A match writes its table row only on OK.
+#[test]
+fn find_a_portrait_in_the_current_category() {
+    let user = user_with_portraits(
+        "find-portrait-categories",
+        20,
+        &["mgp0004 0 6 **** 1", "mgp0007 0 6 1 0", "missing 0 6 **** 0"],
+    );
+    let Some((mut h, key)) =
+        blueprint_harness_with("nw_bandit001", "po_category", ResType::UTC, Some(user))
+    else {
+        return;
+    };
+    let open = |h: &mut Harness<'_, Moonglow>| {
+        h.get_by_label("Portraits…").click();
+        settle(h);
+    };
+    let count = |h: &Harness<'_, Moonglow>| grid_of(h, "Portraits").1;
+    settle(&mut h);
+    let before = field(&mut h, &key);
+    open(&mut h);
+    find_portrait(&mut h, "missing");
+    assert_eq!(count(&h), 0, "no picture");
+    h.get_by_label("No portraits found");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert_eq!(count(&h), 20, "Escape cleared Find");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label("Select Portrait").is_none(), "second Escape cancels");
+    assert_eq!(field(&mut h, &key), before);
+    open(&mut h);
+    find_portrait(&mut h, "MgP0007");
+    assert_eq!(count(&h), 1);
+    h.get_by_label("Placeable Objects and Doors").click();
+    settle(&mut h);
+    assert_eq!(count(&h), 1, "the other row of the same name");
+    h.get_all_by_label("po_mgp0007").next().unwrap().click();
+    settle(&mut h);
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert_eq!(field(&mut h, &key), before, "Cancel left the blueprint alone");
+    open(&mut h);
+    assert_eq!(count(&h), 20, "fresh search");
+    find_portrait(&mut h, "20");
+    assert_eq!(count(&h), 0, "a plot character");
+    h.get_by_label("Plot Characters").click();
+    settle(&mut h);
+    assert_eq!(count(&h), 1, "found by row number");
+    h.get_by_label("1 portrait");
+    h.get_by_label("Find a portrait").click();
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("Select Portrait");
+    assert_eq!(crate::gallery_keys::grid_cursor(&h, "Portraits"), Some(("po_mgp0004".into(), 1)));
+    assert_eq!(field(&mut h, &key), before);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(field(&mut h, &key).integer("PortraitId"), Some(20));
+}
+
+#[test]
+fn the_wizard_keeps_its_portrait_while_searching() {
+    let user = user_with_portraits(
+        "find-wizard-portraits",
+        20,
+        &["mgp0004 0 6 **** 1", "mgp0007 0 6 1 0", "mgp0008 1 6 **** 0", "mgp0009 0 7 **** 0"],
+    );
+    let Some((mut h, _)) =
+        blueprint_harness_with("nw_bandit001", "po_wizard", ResType::UTC, Some(user))
+    else {
+        return;
+    };
+    h.set_size(egui::vec2(560.0, 720.0));
+    let mut w = mg_ui::creature_wizard::CreatureWizard::default();
+    (w.page, w.race, w.appearance, w.portrait) = (3, Some(6), 6, Some(12));
+    w.classes = vec![(4, 1)];
+    h.state_mut().creature_wizard = Some(w);
+    settle(&mut h);
+    let count = |h: &Harness<'_, Moonglow>| grid_of(h, "Portraits").1;
+    assert_eq!(count(&h), 20, "race and gender, no plot characters");
+    find_portrait(&mut h, "PO_mGp000");
+    assert_eq!(count(&h), 10);
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    h.get_by_label("Find a portrait").type_text("x");
+    settle(&mut h);
+    h.get_by_label("No portraits found");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let w = h.state().creature_wizard.as_ref().unwrap();
+    assert_eq!(w.portrait, Some(12));
+    assert!(!w.no_portraits);
+    assert_eq!(w.page, 3);
+    h.get_by_label("mgp0012");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert_eq!(count(&h), 20);
+    assert_eq!(h.state().creature_wizard.as_ref().unwrap().portrait, Some(12));
+    find_portrait(&mut h, "22");
+    assert_eq!(count(&h), 0);
+    h.get_by_label("All portraits").click();
+    settle(&mut h);
+    assert_eq!(count(&h), 1, "the other gender");
+    h.get_all_by_label("po_mgp0008").next().unwrap().click();
+    settle(&mut h);
+    h.get_by_label("Clear Portrait Search").click();
+    settle(&mut h);
+    assert_eq!(count(&h), 23, "every creature, no placeables");
+    assert_eq!(h.state().creature_wizard.as_ref().unwrap().portrait, Some(22));
+    h.get_by_label("Find a portrait").click();
+    settle(&mut h);
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().creature_wizard.is_none(), "Escape with no text cancels the wizard");
 }
 
 /// Select Portrait's list never changes under the keys: opened at a
@@ -1486,6 +1632,11 @@ fn the_pickers_hold_from_least_to_greatest_width() {
                 for (n, r) in [("OK", ok), ("Cancel", cancel)] {
                     assert!(screen.contains_rect(r), "{what}: {n} {r:?} cut in {screen:?}");
                 }
+                if which != "Select Texture" {
+                    let find = h.get_by_label("Find a portrait").rect();
+                    assert!(screen.contains_rect(find), "{what}: Find {find:?} cut in {screen:?}");
+                    assert!(find.bottom() < ok.top(), "{what}: Find {find:?} over the footer");
+                }
                 // (Its grid whole across: in the window and inside the
                 // footer's width, not cut at the dialog's right.)
                 let name = if which == "Select Texture" { "Textures" } else { "Portraits" };
@@ -1693,4 +1844,52 @@ fn the_context_menu_s_key_opens_the_cursor_s_picture_s_menu() {
         assert!(h.query_all_by_label(last).next().is_none(), "closed");
         assert!(mg_uikit::gallery::grid_has_focus(&h.ctx), "the grid's keys again");
     }
+}
+
+/// Gallery… in an instance editor targets that waypoint alone. The compact
+/// kind switch stays beside Find when the gallery is too narrow for tabs.
+#[test]
+fn waypoint_instance_gallery_at_narrow_width() {
+    use mg_ui::appearance_gallery::Kind;
+    let Some((mut h, area)) = area_ui_harness("waypoint-instance-gallery") else { return };
+    let key = ResKey::new(area, ResType::GIT);
+    let path = mg_edit::GffPath::root().item("WaypointList", 1);
+    let tab = Tab::Instance { area, path: path.clone() };
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(tab.clone()));
+    settle(&mut h);
+    own_window(&mut h, &tab, egui::pos2(50.0, 60.0), egui::vec2(330.0, 590.0));
+    settle(&mut h);
+    let btn = h.get_by_label("Gallery…");
+    let at = h.state().dock.find_tab(&tab).unwrap();
+    let pane =
+        h.state().dock.iter_leaves().find(|(p, _)| p.surface == at.surface).unwrap().1.viewport;
+    assert!(pane.contains_rect(btn.rect()), "Gallery outside Properties");
+    btn.click();
+    settle(&mut h);
+    assert_eq!(h.state().placeable_gallery.as_ref().unwrap().target, Some((key, path)));
+    own_window(&mut h, &Tab::PlaceableGallery, egui::pos2(440.0, 55.0), egui::vec2(360.0, 590.0));
+    settle(&mut h);
+    let header = h.get_by_label(mg_ui::appearance_gallery::HEADER);
+    let kind = header.get_by_label("Kind");
+    assert_eq!(kind.accesskit_node().value().as_deref(), Some("Waypoints"));
+    assert!(kind.rect().right() <= header.get_by_label("Find").rect().left());
+    let before = field(&mut h, &key);
+    let mut expected = before.clone();
+    let second = &mut expected.list_mut("WaypointList").unwrap()[1];
+    let row = if second.integer("Appearance") == Some(1) { 2 } else { 1 };
+    second.set("Appearance", mg_gff::Value::Byte(row));
+    click_at(&mut h, "Waypoints", row.into(), false);
+    settle(&mut h);
+    assert_eq!(field(&mut h, &key), expected);
+    h.state_mut().actions.push(mg_ui::Action::Undo);
+    settle(&mut h);
+    assert_eq!(field(&mut h, &key), before);
+    let header = h.get_by_label(mg_ui::appearance_gallery::HEADER);
+    header.get_by_label("Kind").click();
+    settle(&mut h);
+    h.get_by_label("Doors").click();
+    settle(&mut h);
+    let gallery = h.state().placeable_gallery.as_ref().unwrap();
+    assert_eq!(gallery.kind, Kind::Door);
+    assert_eq!(gallery.target, None);
 }

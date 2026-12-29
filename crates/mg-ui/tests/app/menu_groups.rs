@@ -93,12 +93,12 @@ fn the_module_tree_s_menus_are_in_the_groups_order() {
         ]
     );
     close_menu(&mut h);
-    // An area: Edit (its view) first, Properties last.
+    // An area has View first and Properties last.
     right_click(&mut h, "area_1");
     assert_eq!(
         rows(&h, "Properties"),
         [
-            "Edit",
+            "View",
             "Edit Areas Together…",
             "Find References",
             "Fields",
@@ -125,12 +125,11 @@ fn the_module_tree_s_menus_are_in_the_groups_order() {
         ]
     );
     close_menu(&mut h);
-    // Edit opens the area's view, as View Area did.
     right_click(&mut h, "area_1");
-    popup_item(&h, "Edit").click();
+    popup_item(&h, "View").click();
     settle(&mut h);
     let area = ResRef::from_str("area_1").unwrap();
-    assert!(h.state().dock.find_tab(&Tab::Area(area)).is_some(), "the area's view opened");
+    assert_eq!(h.state().front_tab(), Some(Tab::Area(area)));
     // Both areas chosen: what is done to them together, Export in the
     // same order as one's (without Export Model Files…).
     tree_row(&h, "area_1").click();
@@ -545,29 +544,14 @@ fn the_resources_list_s_menus_open_by_the_keys() {
 /// open by a right click alone.
 #[test]
 fn every_context_menu_goes_through_the_kit_s_rule() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut dirs = vec![root.clone()];
-    let (mut files, mut found) = (0, Vec::new());
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            files += 1;
-            let text = std::fs::read_to_string(&path).unwrap();
-            for (i, line) in text.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or_default();
-                if ["Popup::context_menu(", ".context_menu(|"].iter().any(|o| code.contains(o)) {
-                    found.push(format!("{}:{}", path.display(), i + 1));
-                }
+    let mut found = Vec::new();
+    for (name, text) in crate::editor_sources::files(false) {
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            if ["Popup::context_menu(", ".context_menu(|"].iter().any(|o| code.contains(o)) {
+                found.push(format!("{name}:{}", i + 1));
             }
         }
     }
-    assert!(files > 100, "the sources found: {files}");
     assert!(found.is_empty(), "context menus not the kit's:\n{}", found.join("\n"));
 }

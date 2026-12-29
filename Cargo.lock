@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "mg"
-version = "5.35.0+s6"
+version = "5.44.0+s7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2859,6 +2859,7 @@ dependencies = [
  "mg-mdl",
  "mg-module",
  "mg-nui",
+ "mg-nui-preview",
  "mg-nwsync",
  "mg-plugin",
  "mg-preview",
@@ -2871,7 +2872,6 @@ dependencies = [
  "mg-set",
  "mg-testkit",
  "mg-tlk",
- "mg-ui",
  "rustix 1.1.5",
  "serde_json",
  "toml",
@@ -3101,6 +3101,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "mg-nui-preview"
+version = "0.0.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui_kittest",
+ "epaint",
+ "image",
+ "mg-core",
+ "mg-image",
+ "mg-module",
+ "mg-nui",
+ "mg-render",
+ "mg-resman",
+ "mg-rules",
+ "mg-search",
+ "mg-tlk",
+ "mg-uikit",
+ "png",
+ "serde",
+ "serde_json",
+ "skrifa",
+ "toml",
+ "wgpu",
+]
+
+[[package]]
 name = "mg-nwsync"
 version = "0.0.0"
 dependencies = [
@@ -3239,6 +3266,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mg-search"
+version = "0.0.0"
+dependencies = [
+ "memchr",
+ "mg-core",
+ "mg-resman",
+]
+
+[[package]]
 name = "mg-serve"
 version = "0.0.0"
 dependencies = [
@@ -3331,7 +3367,6 @@ dependencies = [
  "image",
  "jiff",
  "log",
- "memchr",
  "mg-2da",
  "mg-area",
  "mg-audio",
@@ -3343,6 +3378,7 @@ dependencies = [
  "mg-mdl",
  "mg-module",
  "mg-nui",
+ "mg-nui-preview",
  "mg-nwsync",
  "mg-plugin",
  "mg-preview",
@@ -3351,6 +3387,7 @@ dependencies = [
  "mg-rules",
  "mg-schema",
  "mg-script",
+ "mg-search",
  "mg-serve",
  "mg-set",
  "mg-ssf",
@@ -3359,7 +3396,6 @@ dependencies = [
  "mg-tlk",
  "mg-uikit",
  "mg-update",
- "png",
  "ron",
  "rustix 1.1.5",
  "scraper",
@@ -3367,7 +3403,6 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "siphasher",
- "skrifa",
  "toml",
  "ureq",
  "url",
@@ -3398,6 +3433,7 @@ dependencies = [
  "mg-core",
  "minisign",
  "minisign-verify",
+ "rustix 1.1.5",
  "serde_json",
  "ureq",
  "zip",
@@ -3486,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "moonglow"
-version = "5.35.0+s6"
+version = "5.44.0+s7"
 dependencies = [
  "eframe",
  "egui",

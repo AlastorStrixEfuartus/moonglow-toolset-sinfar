@@ -6021,6 +6021,7 @@ pub(crate) struct RowChoice<'a> {
     unset: &'a str,
     none: Option<&'a str>,
     ordered: bool,
+    filter: bool,
     wheel: bool,
     numbered: bool,
     hover: Option<String>,
@@ -6123,6 +6124,7 @@ pub(crate) fn row_choice<'a>(
         unset: "",
         none: None,
         ordered: false,
+        filter: false,
         wheel: false,
         numbered: false,
         hover: None,
@@ -6210,6 +6212,12 @@ impl<'a> RowChoice<'a> {
         self
     }
 
+    /// Show the Filter field even for a short list.
+    pub(crate) fn filterable(mut self) -> Self {
+        self.filter = true;
+        self
+    }
+
     /// What `about` shows of a row (its picture) beside the row the pointer
     /// rests on, and of the chosen one with the pointer on the box.
     pub(crate) fn about(mut self, about: About<'a>) -> Self {
@@ -6255,6 +6263,7 @@ impl<'a> RowChoice<'a> {
             unset,
             none,
             ordered,
+            filter,
             wheel,
             numbered,
             hover,
@@ -6270,7 +6279,7 @@ impl<'a> RowChoice<'a> {
         let key = ui.make_persistent_id(id);
         let filter_id = key.with("filter");
         let open_id = key.with("open");
-        let long = choices.len() > FILTERED_CHOICES;
+        let long = filter || choices.len() > FILTERED_CHOICES;
         // A long list by name; a short one as given. (Put in order only
         // when it is used: open, or in focus for the arrow keys.)
         let sorted = std::cell::OnceCell::new();

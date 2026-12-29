@@ -16,6 +16,8 @@ use mg_image::Rgba;
 #[derive(Debug, Default)]
 pub struct BuiltinCache {
     entries: Mutex<HashMap<(wgpu::TextureFormat, u32), Arc<crate::renderer::BuiltinPipelines>>>,
+    pub(crate) post_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
+    pub(crate) selection: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
 }
 
 impl BuiltinCache {
@@ -243,6 +245,13 @@ impl Gpu {
             pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| e.to_string())?;
         crate::backend::log_taken(&adapter.get_info(), &pick, choice);
         Ok(Gpu::new(device, queue))
+    }
+
+    /// Storage buffers are bound whole and grow in powers of two.
+    pub(crate) fn storage_limit(&self) -> u64 {
+        let limits = self.device.limits();
+        let bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        1 << bytes.max(1).ilog2()
     }
 
     /// The samples a pixel a target asked for with `wanted` gets on this

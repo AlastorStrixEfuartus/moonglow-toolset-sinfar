@@ -1,5 +1,5 @@
 //! Drawing a scene: opaque meshes first, then blended ones back to front
-//! (additive ones last), each with up to 32 lights chosen by priority and
+//! (additive ones last), each with lights chosen by priority and
 //! distance, as the game trims its light list.
 
 use std::collections::HashMap;
@@ -20,22 +20,6 @@ use crate::scene::{Camera, Instance, Scene};
 use crate::shadow;
 use crate::texture::GpuTexture;
 
-/// Lights per draw, as the game's default `max-lights`.
-pub const MAX_LIGHTS: usize = 32;
-/// The game's `max-intensity` and `intensity-at-range` settings. It
-/// linearises them and uploads 1 / max and a falloff factor that makes the
-/// attenuation's denominator 1 / at-range where d = cutoff / 2 (both read
-/// back from its uniforms).
-const MAX_INTENSITY: f32 = 1.5;
-const INTENSITY_AT_RANGE: f32 = 0.2;
-
-/// The attenuation uniforms: 1 / max intensity and the falloff factor, as
-/// the game computes them from its default settings.
-pub fn attenuation_params() -> (f32, f32) {
-    let max_inv = MAX_INTENSITY.powf(-2.2);
-    let m2 = crate::scene::CUTOFF_RANGE_MULTIPLIER.powi(2);
-    (max_inv, m2 * (INTENSITY_AT_RANGE.powf(-2.2) - max_inv))
-}
 /// The alpha at or below which a texel is cut out, whatever the texture's
 /// TXI says (`blending punchthrough` or not, `decal` or not) and with an
 /// MTR or without: the client's `fAlphaDiscardValue`, read from it
@@ -108,6 +92,8 @@ struct FrameUniform {
     fog_color: [f32; 4],
     light_params: [f32; 4],
     time: [f32; 4],
+    cutaway: [f32; 4],
+    cut_plane: [f32; 4],
 }
 
 #[repr(C)]
@@ -135,7 +121,6 @@ struct DrawUniform {
     effect: [f32; 4],
     uv_turn: [f32; 4],
     light_count: [u32; 4],
-    light_index: [[u32; 4]; 8],
 }
 
 /// How a draw blends.
@@ -188,6 +173,7 @@ pub(crate) fn depth_compare(sky: bool) -> wgpu::CompareFunction {
 }
 
 mod kept;
+pub(crate) mod selection;
 pub use kept::{STALE_TEXTURES_KEPT, STALE_TEXTURES_KEPT_INTEGRATED, TextureMemory};
 mod pictures;
 use pictures::{PictureKey, Pictures};
@@ -664,6 +650,8 @@ struct Surface {
     linear: [Vec3; 3],
     /// As [`Picture::gray_water`]. Both shader paths bind the original image.
     gray_water: bool,
+    /// Only the built-in shader can ignore the mask without an opaque copy.
+    missing_opaque: bool,
 }
 
 const RGBA_SUFFIX: &str = "\u{1}rgba";
@@ -723,6 +711,9 @@ struct SurfaceKey {
     replaced: u32,
     env: u32,
     env_default: bool,
+    suppress_reflections: bool,
+    /// Only external shaders need an actual opaque texture.
+    opaque_mask: bool,
     scene_env: u32,
     plt: Option<[u8; 10]>,
     rgba_adjustment: [i8; 4],
@@ -775,6 +766,7 @@ struct Draw<'a> {
     /// of one mesh together ([`crate::batch`]).
     bounds: Option<Bounds>,
     instance: u32,
+    selected: bool,
     /// A solid draw the sun's shadows fall on: drawn before the others,
     /// the shadows laid between.
     receives: bool,
@@ -960,7 +952,16 @@ pub struct GameProgram {
 }
 
 /// What [`GamePipelines`] are kept by ([`Renderer::game_pipelines`]).
-type GamePipelinesKey = (usize, crate::game::Traits, bool, bool, bool, crate::game::GamePass);
+type GamePipelinesKey = (
+    usize,
+    crate::game::LightVariant,
+    crate::game::Traits,
+    bool,
+    bool,
+    bool,
+    bool,
+    crate::game::GamePass,
+);
 
 /// The tile run's hypotheses of how the client gives a tile's meshes of one
 /// texture their alpha at night (item 6, paper A; first written for the tile
@@ -1063,7 +1064,7 @@ pub struct Renderer {
     game: crate::game::GameShaders,
     /// The pipelines of each mesh's slots ([`Renderer::game_pipelines`]): by
     /// the slots (their place), what chooses its stock pair, its
-    /// `NO_DISCARD`, whether it is skinned, and its pass.
+    /// `NO_DISCARD`, keyholing, skinning, tangents and pass.
     game_pipelines: crate::game::Fast<GamePipelinesKey, Option<GamePipelines>>,
     /// The program pair's key of each of a mesh's slots whose pipeline is
     /// still being made: asked for with it each frame until it is, not
@@ -1133,6 +1134,8 @@ pub struct Renderer {
     batcher: Batcher,
     white: Arc<GpuTexture>,
     white_cube: Arc<GpuTexture>,
+    /// Bound only for programs on instances with reflections disabled.
+    black_env: Option<(GpuTexture, GpuTexture)>,
     /// What is kept of the source the frame draws from (its textures and
     /// what is worked out of them), and of the others ([`Cache`]).
     cache: Cache,
@@ -1256,6 +1259,8 @@ struct Cache {
     /// The particles' materials, by their texture's name: a batch's is
     /// found by that alone (kept while the materials are).
     particle_materials: HashMap<Option<String>, u32>,
+    /// Checked once per source, on the first batch outside the view.
+    particle_positions_fixed: Option<bool>,
     /// Whether the source is still held (`None`: the source of all that
     /// give none, never let go of).
     watch: Option<std::sync::Weak<u64>>,
@@ -1521,7 +1526,7 @@ impl BuiltinPipelines {
                 uniform(0, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -1551,7 +1556,7 @@ impl BuiltinPipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -2141,6 +2146,38 @@ fn image_for_picture(assets: &dyn Assets, name: &str) -> Option<String> {
     })
 }
 
+// Internal texture keys. NUL cannot occur in a resource name. Keep an
+// opaque copy in the usual texture cache so it follows the same source,
+// background reads, aliases, PLT colors, lifetime and memory limits.
+const NO_ENV: &str = "\0";
+const OPAQUE: &str = "\0opaque:";
+
+fn image_key(assets: &dyn Assets, name: &str) -> Option<String> {
+    match name.strip_prefix(OPAQUE) {
+        Some(base) => Some(format!("{OPAQUE}{}", image_for_picture(assets, base)?)),
+        None => image_for_picture(assets, name),
+    }
+}
+
+/// A diffuse map's alpha was reflectivity. Ordinary shaders, including
+/// custom programs, must see alpha one even in stored compressed mips.
+fn remove_mask(t: &mut mg_image::Texture) {
+    use mg_image::Format;
+    t.has_alpha = false;
+    t.alpha_mean = None;
+    // Uncompressed pictures and one-bit DXT1 go through to_rgba, which
+    // supplies alpha one. DXT3 and DXT5 can go straight to the GPU.
+    if matches!(t.format, Format::Bc2 | Format::Bc3) {
+        for mip in &mut t.mips {
+            for block in mip.as_chunks_mut::<16>().0 {
+                // DXT3: sixteen opaque nibbles. DXT5: both endpoints
+                // 255, index 7 (the constant one) throughout.
+                block[..8].fill(255);
+            }
+        }
+    }
+}
+
 /// A texture read and uploaded (a cube map: a TXI with `cube 1` and six
 /// faces `name0`…`name5`), and what its TXI says of it; `None` where there
 /// is none, or where the GPU won't take it (said, as
@@ -2158,6 +2195,8 @@ fn load_texture(
     palettes: &crate::Palettes,
     role: Role,
 ) -> Option<TextureEntry> {
+    let base = name.strip_prefix(OPAQUE);
+    let name = base.unwrap_or(name);
     let (source, rgba) = split_adjustment(name);
     if let Some(txi) = assets.txi(source).filter(|t| t.cube()) {
         let faces: Option<Vec<mg_image::Texture>> =
@@ -2185,7 +2224,10 @@ fn load_texture(
         }
     }
     let read = || {
-        let t = assets.texture_kept(source, palettes)?;
+        let mut t = assets.texture_kept(source, palettes)?;
+        if base.is_some() {
+            remove_mask(&mut t.texture);
+        }
         texture_picture(gpu, name, t, role).map(Arc::new)
     };
     let picture = match image {
@@ -2753,6 +2795,9 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         };
+        let limit = gpu.storage_limit();
+        let storage =
+            |label, size: u64| buffer(label, size.min(limit), wgpu::BufferUsages::STORAGE);
         let draw_size = std::mem::size_of::<DrawUniform>() as u64;
         let frame_buffer = buffer(
             "frame",
@@ -2777,6 +2822,7 @@ impl Renderer {
                 vs: "vsparticle".into(),
                 fs: "fsparticle".into(),
                 no_discard: blend != ParticleBlend::PunchThrough,
+                cutaway: false,
                 skinned: false,
                 tangents: true,
                 twosided: false,
@@ -2828,13 +2874,14 @@ impl Renderer {
             views: Default::default(),
             dynamic_buffer: buffer("dynamic vertices", 1 << 16, wgpu::BufferUsages::VERTEX),
             frame_buffer,
-            light_buffer: buffer("lights", 32 * 256, wgpu::BufferUsages::STORAGE),
-            bone_buffer: buffer("bones", 64 * 64, wgpu::BufferUsages::STORAGE),
-            draw_buffer: buffer("draws", draw_size * 64, wgpu::BufferUsages::STORAGE),
-            order_buffer: buffer("draw order", 4 * 64, wgpu::BufferUsages::STORAGE),
+            light_buffer: storage("lights", 32 * 256),
+            bone_buffer: storage("bones", 64 * 64),
+            draw_buffer: storage("draws", draw_size * 64),
+            order_buffer: storage("draw order", 4 * 64),
             frame_buffers: 0,
             batcher: Batcher::default(),
             white: Arc::new(GpuTexture::solid(gpu, "white", [255; 4])),
+            black_env: None,
             white_cube: Arc::new(GpuTexture::upload_cube(gpu, "white cube", &{
                 let face =
                     mg_image::Rgba { width: 1, height: 1, data: vec![255; 4] }.into_texture(false);
@@ -3071,6 +3118,9 @@ impl Renderer {
             self.game.fail(g, "it is a geometry program, which wgpu has no stage for".into());
             return false;
         }
+        if surface.missing_opaque {
+            return false;
+        }
         let own = if surface.water { !self.water_now } else { surface.ripple.is_some() };
         slots.custom.is_some() || (slots.effect.is_none() && !own)
     }
@@ -3086,12 +3136,22 @@ impl Renderer {
         slots: &Arc<Slots>,
         traits: crate::game::Traits,
         no_discard: bool,
+        cutaway: bool,
         skinned: bool,
         tangents: bool,
         pass: crate::game::GamePass,
     ) -> Option<GamePipelines> {
         use crate::game::{GamePass, PipelineKey};
-        let at = (Arc::as_ptr(slots) as usize, traits, no_discard, skinned, tangents, pass);
+        let at = (
+            Arc::as_ptr(slots) as usize,
+            self.game.light_variant(),
+            traits,
+            no_discard,
+            cutaway,
+            skinned,
+            tangents,
+            pass,
+        );
         if let Some(p) = self.game_pipelines.get(&at) {
             return p.clone();
         }
@@ -3099,7 +3159,7 @@ impl Renderer {
         let key = self.game_keys_pending.remove(&at).unwrap_or_else(|| {
             let (vs, fs, _) = crate::game::program_pair(slots.custom.as_ref(), traits);
             let twosided = slots.twosided;
-            PipelineKey { vs, fs, no_discard, skinned, tangents, twosided, pass }
+            PipelineKey { vs, fs, no_discard, cutaway, skinned, tangents, twosided, pass }
         });
         let (format, samples, wait) = (self.color_format, self.sample_count, !self.game_background);
         use crate::game::Ready;
@@ -3175,6 +3235,10 @@ impl Renderer {
         if !self.game_shaders {
             return 0;
         }
+        // A saved list belongs to the ordinary view, regardless of which
+        // picture happened to draw last.
+        self.apply_shader_quality();
+        self.game.set_lighting(crate::Lighting::default());
         let (format, samples) = (self.color_format, self.sample_count);
         (lines.iter())
             .filter_map(|l| crate::game::PipelineKey::from_line(l))
@@ -3216,6 +3280,13 @@ impl Renderer {
     /// as `vs/fs` pairs or programs, and why: drawn with Moonglow's own.
     pub fn game_shader_failures(&self) -> &[(String, String)] {
         &self.game.failures
+    }
+
+    /// Whether the last frame used the built-in shader for draws whose
+    /// values would exceed the GPU storage binding limit. This depends on
+    /// the visible meshes and how many of them can share their lights.
+    pub fn game_storage_limited(&self) -> bool {
+        self.game.storage_limited
     }
 
     /// A mesh's texture slots and MTR parameters: an MTR named by the model,
@@ -3472,6 +3543,8 @@ impl Renderer {
             replaced: inst.replaced.as_deref().map_or(0, |t| self.renames_id(t)),
             env: self.name_id(inst.env_map.as_deref()),
             env_default: inst.env_map_default,
+            suppress_reflections: inst.suppress_reflections,
+            opaque_mask: inst.suppress_reflections && self.game_shaders,
             scene_env: scene_env_id,
             plt: inst.plt_colors,
             rgba_adjustment: inst.rgba_adjustment,
@@ -3645,21 +3718,41 @@ impl Renderer {
         // is drawn solid, alpha and all (seen in the client:
         // `creatures_look` in `client_render.rs`).
         let see_through = mat.transparency_hint > 0 || slots.transparency;
-        let (reflects, has_alpha) = (
-            env_mapped && !slots.no_env,
-            has_alpha && !(env_mapped && slots.no_env && !see_through),
-        );
-        let env = env.unwrap_or_else(area).to_ascii_lowercase();
-        let env_cube =
-            self.texture_read(gpu, assets, &env, Role::Picture).ok()?.is_some_and(|t| t.cube);
-        let key: MaterialKey = (
+        let mask = env_mapped && !slots.no_env;
+        let reflects = mask && !inst.suppress_reflections;
+        let has_alpha = has_alpha && !(env_mapped && slots.no_env && !see_through);
+        let (env, env_cube) = if inst.suppress_reflections {
+            (NO_ENV.to_string(), false)
+        } else {
+            let env = env.unwrap_or_else(area).to_ascii_lowercase();
+            let cube =
+                self.texture_read(gpu, assets, &env, Role::Picture).ok()?.is_some_and(|t| t.cube);
+            (env, cube)
+        };
+        let mut key: MaterialKey = (
             std::array::from_fn(|i| if bound[i] { names[i].clone() } else { None }),
             env,
             sampling,
         );
-        let hint = slots.normal_variant;
+        // Shiny water still reads the original mip's alpha for clarity,
+        // even if its TXI also specifies a reflection map.
         let water = tex.as_ref().is_some_and(|t| t.water);
-        let water_env = water.then(|| area().to_ascii_lowercase());
+        let opaque = inst.suppress_reflections && mask && has_alpha;
+        let mut missing_opaque = false;
+        if self.game_shaders
+            && opaque
+            && !water
+            && let Some(name) = &mut key.0[0]
+        {
+            let copy = format!("{OPAQUE}{name}");
+            if self.texture_read(gpu, assets, &copy, Role::Picture).ok()?.is_some() {
+                *name = copy;
+            } else {
+                missing_opaque = true;
+            }
+        }
+        let hint = slots.normal_variant;
+        let water_env = (water && !inst.suppress_reflections).then(|| area().to_ascii_lowercase());
         let water_cube = match &water_env {
             Some(env) => {
                 self.texture_read(gpu, assets, env, Role::Picture).ok()?.is_some_and(|t| t.cube)
@@ -3670,6 +3763,7 @@ impl Renderer {
             (self.material_group(gpu, assets, &(key.0.clone(), env, key.2)), water_cube)
         });
         Some(Surface {
+            missing_opaque,
             gray_water: tex.as_ref().is_some_and(|t| t.gray_water),
             water_material,
             linear: [lin(mat.ambient), lin(mat.diffuse), lin(mat.emissive)],
@@ -3681,7 +3775,7 @@ impl Renderer {
             decal,
             ripple: tex.as_ref().and_then(|t| t.ripple),
             water,
-            has_alpha,
+            has_alpha: has_alpha && !opaque,
             // (Where its bitmap names an MTR, the client's static buckets
             // take the image of the bitmap's own name, and 1 where there is
             // none: `see_through_fresh`, `see_through_mtr` (2026-12-01),
@@ -3713,6 +3807,9 @@ impl Renderer {
         name: &str,
         role: Role,
     ) -> Option<Arc<TextureEntry>> {
+        if name == NO_ENV {
+            return None;
+        }
         let now = self.kept.now;
         let stamped = |t: &Option<Arc<TextureEntry>>| {
             if let Some(t) = t {
@@ -3727,7 +3824,7 @@ impl Renderer {
         // that read them apart.)
         let (palettes, pictures) = (self.cache.palettes.clone(), self.cache.pictures.clone());
         let entry = crate::guard::guarded(name, || {
-            let image = image_for_picture(assets, name);
+            let image = image_key(assets, name);
             load_texture(gpu, assets, name, image, &pictures, &palettes, role).map(Arc::new)
         });
         let entry = stamped(&entry.flatten());
@@ -3763,7 +3860,7 @@ impl Renderer {
                             role,
                             // A custom source that fails to resolve an alias can
                             // still load this name without sharing it.
-                            image: crate::guard::guarded(name, || image_for_picture(assets, name))
+                            image: crate::guard::guarded(name, || image_key(assets, name))
                                 .flatten(),
                             pictures: self.cache.pictures.clone(),
                         }),
@@ -3967,7 +4064,7 @@ impl Renderer {
         size: (u32, u32),
     ) {
         self.draw_scene(
-            gpu, assets, scene, camera, target, resolve, depth, size, None, false, None,
+            gpu, assets, scene, camera, target, resolve, depth, size, None, false, None, None,
         );
     }
 
@@ -4000,6 +4097,7 @@ impl Renderer {
             Some(copies),
             false,
             None,
+            None,
         );
     }
 
@@ -4025,6 +4123,7 @@ impl Renderer {
             targets.size,
             Some(&targets.copies),
             true,
+            None,
             None,
         );
     }
@@ -4071,6 +4170,7 @@ impl Renderer {
             Some(&targets.copies),
             true,
             Some(encoder),
+            None,
         );
     }
 
@@ -4111,6 +4211,7 @@ impl Renderer {
         copies: Option<&crate::framebuffer::Copies>,
         stable_targets: bool,
         given: Option<&mut wgpu::CommandEncoder>,
+        selection: Option<selection::Request<'_>>,
     ) {
         // (A scene drawn into a caller's encoder reads what this one is
         // about to write to the queue, unless its encoder was submitted
@@ -4144,6 +4245,12 @@ impl Renderer {
         self.let_go_of_stale_textures();
         self.apply_anisotropy(gpu, assets);
         self.apply_shader_quality();
+        let lighting = scene.lighting.unwrap_or_default();
+        self.game.set_lighting(lighting);
+        let sources = lighting.lights(&scene.lights);
+        let (max_intensity_inv, falloff) = lighting.attenuation_params();
+        let ambient = lighting.color(scene.area.ambient);
+        let diffuse = lighting.color(scene.area.diffuse);
         if let Some(v) = &mut self.volumes {
             v.meshes.begin(self.kept.now);
         }
@@ -4153,7 +4260,9 @@ impl Renderer {
         let copies = copies.filter(|_| self.game_shaders);
         self.water_now = self.game_water && copies.is_some();
         let view = camera.view();
-        let proj = camera.projection(size.0 as f32 / size.1.max(1) as f32);
+        let aspect = size.0 as f32 / size.1.max(1) as f32;
+        let proj = camera.projection(aspect);
+        let cutaway = scene.cutaway.and_then(|c| c.project(camera, aspect));
         let area_dir = view.transform_vector3(scene.area.direction).normalize_or_zero();
         // The lights' shadows: which creatures cast them from which light.
         // (The sun's, what casts them and where their map is, are worked
@@ -4161,6 +4270,7 @@ impl Renderer {
         // (Planned for a map, or for the stencil volumes.)
         let for_volumes = self.shadow_volumes;
         // (Its floor set once the sun's plan has walked the receivers.)
+        // The shading cutoff does not move casters into or out of the shadow atlas.
         let mut light_plan =
             crate::shadow::light_plan(scene, camera, for_volumes, self.cap_creature_light_shadows);
         // (Whether there may be shadows: what they fall on is drawn first
@@ -4172,30 +4282,34 @@ impl Renderer {
         let frame = FrameUniform {
             view: cols(view),
             proj: cols(proj),
-            area_ambient: scene.area.ambient.extend(1.0).to_array(),
-            area_diffuse: scene.area.diffuse.extend(1.0).to_array(),
+            area_ambient: ambient.extend(1.0).to_array(),
+            area_diffuse: diffuse.extend(1.0).to_array(),
             area_dir: area_dir.extend(0.0).to_array(),
             fog,
             fog_color: scene.fog.map_or([0.0; 4], |f| f.color.extend(1.0).to_array()),
-            light_params: {
-                let (max_inv, falloff) = attenuation_params();
-                [max_inv, falloff, size.0 as f32, size.1 as f32]
-            },
-            time: [scene.time, 0.0, 0.0, 0.0],
+            light_params: [max_intensity_inv, falloff, size.0 as f32, size.1 as f32],
+            time: [scene.time, f32::from(!lighting.enhanced), 0.0, 0.0],
+            cutaway: cutaway.as_ref().map_or([0.0; 4], |c| {
+                [c.center.x, c.center.y, c.settings.min_diameter, c.settings.max_diameter]
+            }),
+            cut_plane: cutaway
+                .as_ref()
+                .map_or([0.0; 4], |c| [c.limit, c.settings.player.z, c.settings.min_height, 0.0]),
         };
         gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
         // What the game's shaders share across the frame's draws.
         let game_frame = self.game_shaders.then(|| {
-            let (max_intensity_inv, falloff) = attenuation_params();
             crate::game::FrameValues {
-                proj: camera.projection_gl(size.0 as f32 / size.1.max(1) as f32),
+                proj: camera.projection_gl(aspect),
+                cutaway,
                 view,
                 size: (size.0.max(1) as f32, size.1.max(1) as f32),
                 near: camera.near,
                 far: camera.far,
-                area_ambient: scene.area.ambient,
-                area_diffuse: scene.area.diffuse,
+                area_ambient: ambient,
+                area_diffuse: diffuse,
                 area_direction: area_dir,
+                legacy_lighting: !lighting.enhanced,
                 max_intensity_inv,
                 falloff,
                 fog,
@@ -4226,11 +4340,14 @@ impl Renderer {
         // Lights in view space.
         let mut lights = std::mem::take(&mut self.lights);
         lights.clear();
-        lights.extend(scene.lights.iter().map(|l| {
+        lights.extend(sources.iter().map(|l| {
             let r2 = l.cutoff * l.cutoff;
             LightUniform {
                 pos: view.transform_point3(l.position).extend(1.0).to_array(),
-                color: l.color.extend(if l.ambient_only { -r2 } else { r2 }).to_array(),
+                color: lighting
+                    .color(l.color)
+                    .extend(if l.ambient_only { -r2 } else { r2 })
+                    .to_array(),
             }
         }));
         let mut frame_dirty = upload(
@@ -4260,7 +4377,12 @@ impl Renderer {
         dynamic.clear();
         let on_screen = proj * view;
         let frustum = Frustum::new(on_screen);
-        let mut reach = LightGrid::new(&scene.lights);
+        let mut reach = LightGrid::new(&sources, lighting.max_lights);
+        // Pack the selected indices before the draw order. Spare light slots
+        // would otherwise cost every fallback draw the full 128 indices.
+        let mut named = std::mem::take(&mut self.named);
+        named.clear();
+        named.push(0);
         // (What each mesh took in the frames before, while the lights stay.)
         // (The view's own: another view's frame since has left them.)
         let view_key = all_copies.map(|c| c.id);
@@ -4271,7 +4393,7 @@ impl Renderer {
         }
         let view_key = all_copies.map(|c| (c.id, Arc::downgrade(&c.alive)));
         let mut reach_cache = std::mem::take(&mut kept_view.reach);
-        reach_cache.begin(&scene.lights);
+        reach_cache.begin(&reach);
         let mut chosen = std::mem::take(&mut self.chosen);
         let mut places = 0;
         // (The lights as a game draw's blocks take them.)
@@ -4304,12 +4426,13 @@ impl Renderer {
         // The sun's shadows' plan, on a thread of its own beside the meshes'
         // draws where there are many (every mesh of a large area tried, a
         // twentieth of its frame).
-        let aspect = size.0 as f32 / size.1.max(1) as f32;
         let plan = || crate::shadow::plan_and_receivers(scene, camera, aspect, for_volumes);
         let (shadow_plan, receivers) = std::thread::scope(|threads| {
             let apart = scene.instances.len() >= PLAN_APART && scene.shadows.is_some();
             let planning = apart.then(|| threads.spawn(plan));
             for (instance, (inst, is_sky, fade_color)) in all.enumerate() {
+                let selected = !is_sky && selection.as_ref().is_some_and(|s| (s.mark)(inst));
+                let dissolve = cutaway.is_some() && !is_sky && inst.can_cut_away();
                 // (Only where the frame has shadows: else the solid draws keep
                 // their order.) Grass too, as the client darkens it; it isn't
                 // a receiver of the map's (which bounds the map by them).
@@ -4454,6 +4577,8 @@ impl Renderer {
                     // (The instance's own material: the tile border's.)
                     let (ambient, diffuse) = inst.material.map_or((ambient, diffuse), |m| (m, m));
                     let emissive = replaced.and_then(|r| r.selfillum).map_or(emissive, lin);
+                    let [ambient, diffuse, emissive] =
+                        [ambient, diffuse, emissive].map(|c| lighting.color(c));
                     let dynamic_range = moved.map(|v| {
                         let size = std::mem::size_of::<Vertex>() as u64;
                         let start = dynamic.len() as u64 * size;
@@ -4561,7 +4686,7 @@ impl Renderer {
                     // (None of the sky is cut, whatever its texture's alpha:
                     // the game's sky program is made with `NO_DISCARD`.)
                     let discard = if is_sky { -1.0 } else { ALPHA_DISCARD };
-                    // The 32 most important lights that reach the mesh.
+                    // The most important lights that reach the mesh.
                     let set = reach_cache.reaching(
                         &mut reach,
                         light_ball,
@@ -4598,8 +4723,6 @@ impl Renderer {
                     {
                         // (`NO_DISCARD`: the material's, and the mesh's alpha
                         // as it is now.)
-                        // (The skybox and shiny water: 1 whatever their
-                        // textures' alpha, read from the client.)
                         let no_discard = traits.sky
                             || (traits.water && slots.custom.is_none())
                             || crate::game::no_discard(
@@ -4627,6 +4750,7 @@ impl Renderer {
                             slots,
                             traits,
                             no_discard,
+                            dissolve,
                             mesh.skin.is_some(),
                             // (The engine makes a mesh tangents for a render
                             // hint alone, the model's or its MTR's.)
@@ -4638,7 +4762,9 @@ impl Renderer {
                             Some(m) if traits.water && slots.custom.is_none() => m,
                             _ => (surface.material, surface.env_cube),
                         };
-                        if let Some((p, fringe)) = pipelines {
+                        if let Some((p, fringe)) = pipelines
+                            && self.game.fits(&p)
+                        {
                             // (A program that moves the mesh's vertices, a
                             // sway or an offset, takes them out of its box: on
                             // the screen, its box grown by as far as they go.)
@@ -4680,7 +4806,9 @@ impl Renderer {
                                     bound.get(i).copied().unwrap_or(false)
                                 }),
                                 env_cube,
+                                no_env: inst.suppress_reflections,
                                 alpha_discard: ALPHA_DISCARD,
+                                cutaway: dissolve,
                                 frame_lights,
                                 light_index: &light_set,
                                 lights: lights_id,
@@ -4702,6 +4830,7 @@ impl Renderer {
                             let geometry = crate::game::Geometry::Mesh(mesh);
                             let mut draw =
                                 self.game.push(p, material, geometry, dynamic_range, f, &d);
+                            draw.selected = selected && pass.depth_write();
                             // (A solid draw that reads the framebuffer's copies,
                             // shiny water through `fswater`, or whose material
                             // samples the framebuffer: after them, and after
@@ -4746,6 +4875,7 @@ impl Renderer {
                                         game_batch,
                                         bounds,
                                         instance: instance as u32,
+                                        selected,
                                         receives: false,
                                         // (A see-through mesh drawn in one
                                         // part that reads the copy, shiny
@@ -4781,6 +4911,7 @@ impl Renderer {
                                         game_batch: batches.0,
                                         bounds,
                                         instance: instance as u32,
+                                        selected,
                                         receives: soft_receives && !reads_fb,
                                         late: reads_fb,
                                         after_soft: false,
@@ -4821,10 +4952,8 @@ impl Renderer {
                     } else {
                         pass
                     };
-                    let mut light_index = [[0u32; 4]; 8];
-                    for (j, (_, _, i)) in chosen.iter().enumerate() {
-                        light_index[j / 4][j % 4] = *i;
-                    }
+                    let first_light = named.len() as u32;
+                    named.extend(chosen.iter().map(|&(_, _, i)| i));
                     let normal = if is_sky || fade_color.is_some() || inst.unlit {
                         Mat4::IDENTITY
                     } else {
@@ -4844,7 +4973,7 @@ impl Renderer {
                         emissive: emissive.extend(1.0).to_array(),
                         params: [
                             discard,
-                            flag(surface.reflects),
+                            if inst.suppress_reflections { -1.0 } else { flag(surface.reflects) },
                             flag(surface.textured),
                             // Unlit: 2 a marker (in its material's
                             // colour), 1 a decal and the sky.
@@ -4871,7 +5000,7 @@ impl Renderer {
                         ],
                         spec_color: slots
                             .specular_color
-                            .map_or([0.0; 4], |c| c.extend(1.0).to_array()),
+                            .map_or([0.0; 4], |c| lighting.color(c).extend(1.0).to_array()),
                         // (w: which part of a see-through mesh, below; 3 a
                         // cut-out, solid where it is not cut.)
                         extra: [
@@ -4916,11 +5045,10 @@ impl Renderer {
                         // tangent frame is taken from the derivatives.)
                         light_count: [
                             chosen.len() as u32,
-                            0,
+                            first_light,
                             bone_base,
-                            u32::from(mesh.tangents_made),
+                            u32::from(mesh.tangents_made) | (u32::from(dissolve) << 1),
                         ],
-                        light_index,
                     };
                     // A ghost's ripple, like a placed one's, needs the
                     // floor under it even if the model lists the water
@@ -4947,6 +5075,7 @@ impl Renderer {
                         game_batch: None,
                         bounds,
                         instance: instance as u32,
+                        selected,
                         receives: (receives && pass == Pass::Opaque && !own_water) || soft_receives,
                         late: false,
                         after_soft: own_water,
@@ -5009,7 +5138,6 @@ impl Renderer {
             light_plan.floor = crate::shadow::floor_of(receivers);
         }
         self.lights = lights;
-        self.chosen = chosen;
         self.light_set = light_set;
         let shadowing = shadow_plan.is_some() || light_plan.is_some();
         // (No shadows after all: the solid draws in their order.)
@@ -5228,8 +5356,7 @@ impl Renderer {
         // (And the game's solid draws', as they are drawn.)
         self.drawn.batches = starts.len() - 1;
         // (Each instance's uniforms, by its number.)
-        let mut named = std::mem::take(&mut self.named);
-        named.clear();
+        named[0] = named.len() as u32;
         named.extend(order.iter().map(|&d| draws[d as usize].uniform));
         frame_dirty |= upload(
             gpu,
@@ -5343,8 +5470,25 @@ impl Renderer {
 
         // Particles: punch-through, then blended by render order, then
         // additive; their textures bind like meshes'.
-        let mut batches: Vec<&crate::particles::ParticleBatch> =
-            scene.particles.iter().filter(|b| !b.vertices.is_empty()).collect();
+        // Simulation has already advanced. Avoid the upload and, for the
+        // last soft particle, the framebuffer copy. Never cull a shader
+        // that might move the batch back into the picture.
+        let mut batches: Vec<_> = scene
+            .particles
+            .iter()
+            .filter(|b| {
+                if b.vertices.is_empty() {
+                    return false;
+                }
+                let fixed = &mut self.cache.particle_positions_fixed;
+                if self.game_shaders && *fixed == Some(false) {
+                    return true;
+                }
+                !frustum.hides_points(b.vertices.iter().map(|v| Vec3::from(v.pos)))
+                    || (self.game_shaders
+                        && !*fixed.get_or_insert_with(|| assets.projects_particles_in_place()))
+            })
+            .collect();
         batches.sort_by_key(|b| {
             let rank = match b.blend {
                 ParticleBlend::PunchThrough => 0,
@@ -5394,7 +5538,7 @@ impl Renderer {
             let start = particle_vertices.len() as u32;
             match b.tint {
                 Some(at) => {
-                    let light = tint_light(scene, at);
+                    let light = crate::lighting::tint(scene, &mut reach, &mut chosen, at);
                     particle_vertices.extend(b.vertices.iter().map(|v| {
                         let mut v = *v;
                         for (c, l) in v.color.iter_mut().zip(light.to_array()) {
@@ -5442,6 +5586,9 @@ impl Renderer {
                 ) else {
                     continue;
                 };
+                if !self.game.fits(&p) {
+                    continue;
+                }
                 let textured = batches[k]
                     .texture
                     .as_deref()
@@ -5603,6 +5750,21 @@ impl Renderer {
                 let env = self.texture(gpu, assets, &key.1, Role::Picture);
                 let sampler = self.sampler(gpu, key.2);
                 let (env_view, cube_view) = match &env {
+                    _ if key.1 == NO_ENV => {
+                        let (flat, cube) = self.black_env.get_or_insert_with(|| {
+                            let face = mg_image::Rgba { width: 1, height: 1, data: vec![0; 4] }
+                                .into_texture(true);
+                            (
+                                GpuTexture::solid(gpu, "no reflection", [0; 4]),
+                                GpuTexture::upload_cube(
+                                    gpu,
+                                    "no reflection",
+                                    &std::array::from_fn(|_| face.clone()),
+                                ),
+                            )
+                        });
+                        (&flat.view, &cube.view)
+                    }
                     Some(t) if t.cube => (&white.view, &t.gpu.view),
                     Some(t) => (&t.gpu.view, &white_cube.view),
                     None => (&white.view, &white_cube.view),
@@ -5646,7 +5808,7 @@ impl Renderer {
                 self.drawn.sun_map_drawn = maps.cast(gpu, encoder, plan, &mut kept_view.sun);
             }
             if let Some(plan) = &light_plan {
-                self.drawn.light_maps_drawn = maps.cast_lights(gpu, encoder, plan);
+                self.drawn.light_maps_drawn = maps.cast_lights(gpu, encoder, plan, camera, size);
             }
         }
         {
@@ -5982,6 +6144,16 @@ impl Renderer {
                 self.drawn.outlines = outlines.len();
             }
         }
+        if let Some(request) = selection {
+            self.draw_mask(
+                encoder,
+                request.mask,
+                frame_group.as_ref().expect("frame group built above"),
+                &draws,
+                &order,
+                game_draws.iter().chain(&game_blended),
+            );
+        }
         if let Some((queries, i)) = &stamps {
             stamp(encoder, queries, i + 1);
         }
@@ -5994,6 +6166,7 @@ impl Renderer {
         drop(draws);
         (self.uniforms, self.bones, self.dynamic) = (uniforms, bones, dynamic);
         (self.starts, self.order) = (starts, order);
+        self.chosen = chosen;
         self.particle_vertices = particle_vertices;
         self.particle_draws = particle_draws;
         self.particle_softness = particle_softness;
@@ -6443,24 +6616,6 @@ fn screen_box(on_screen: Mat4, bounds: &Bounds) -> Bounds {
     }
 }
 
-/// The light tinted particles (`m_isTinted`) take at `at`, gamma space: the
-/// area's ambient and diffuse colours added as they are (in the client, a
-/// 0x40 ambient and 0x80 diffuse give 0xC0, whatever the particle's
-/// facing), and the point lights there, at most 1 a channel.
-pub fn tint_light(scene: &Scene, at: Vec3) -> Vec3 {
-    let gamma = |c: Vec3| c.max(Vec3::ZERO).powf(1.0 / 2.2);
-    let (max_inv, falloff) = attenuation_params();
-    let mut points = Vec3::ZERO;
-    for l in &scene.lights {
-        let (d2, r2) = (l.position.distance_squared(at), l.cutoff * l.cutoff);
-        if d2 < r2 {
-            let f = d2 / r2;
-            points += l.color * (1.0 - f) / (max_inv + falloff * f);
-        }
-    }
-    (gamma(scene.area.ambient) + gamma(scene.area.diffuse) + gamma(points)).min(Vec3::ONE)
-}
-
 /// How far a program of the game's that moves a mesh's vertices (a
 /// sway: [`crate::game::GamePipeline::moves`]) is taken to move them out of
 /// its box, in meters each way, when its draws are put in an order with
@@ -6783,6 +6938,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn removing_a_reflection_mask_preserves_compressed_colors_at_every_level() {
+        use mg_image::{Format, Texture};
+        // A red block with zero alpha, including a stored mip.
+        let mut block = vec![0; 16];
+        block[8..10].copy_from_slice(&0xf800_u16.to_le_bytes());
+        for format in [Format::Bc2, Format::Bc3] {
+            let mut image = Texture {
+                format,
+                width: 8,
+                height: 8,
+                mips: vec![block.repeat(4), block.clone()],
+                has_alpha: true,
+                alpha_mean: Some(0.0),
+            };
+            super::remove_mask(&mut image);
+            for (i, mip) in image.mips.iter().enumerate() {
+                let (w, h) = image.level_dims(i);
+                let pixels = mg_image::bc::decode(format, w, h, mip);
+                assert_eq!(pixels, [255, 0, 0, 255].repeat((w * h) as usize));
+            }
+        }
+    }
+
     /// The sky and its fade test no depth and write none, and no other pass
     /// is so (what a farther mesh that shows through a nearer one on RADV
     /// came from; a picture can't hold it, needing that driver).
@@ -6837,6 +7016,30 @@ mod tests {
     /// `alphamean`; an uncompressed picture's texels (1 without alpha); a
     /// compressed one's 0.5 with alpha, else 1. And the order it gives:
     /// the highest first, before every draw that isn't a static mesh's.
+    #[test]
+    fn sinfar_color_and_reflection_variants_have_independent_image_keys() {
+        use super::{OPAQUE, adjusted_name, image_key};
+        struct Alias;
+        impl crate::Assets for Alias {
+            fn texture(&self, _: &str) -> Option<crate::LoadedTexture> {
+                None
+            }
+
+            fn image_name(&self, name: &str) -> Option<String> {
+                assert!(matches!(name, "stone" | "alias"));
+                Some("stone".into())
+            }
+        }
+        let tint = [-20, 40, 0, -60];
+        let key = |name: &str| image_key(&Alias, name).unwrap();
+        let colored = adjusted_name("alias", tint);
+        let opaque = format!("{OPAQUE}{colored}");
+        assert_eq!(key(&colored), adjusted_name("stone", tint));
+        assert_eq!(key(&opaque), format!("{OPAQUE}{}", key(&colored)));
+        assert_ne!(key(&opaque), key(&format!("{OPAQUE}stone")));
+        assert_ne!(key(&colored), key("stone"));
+    }
+
     #[test]
     fn sinfar_rgba_variants_adjust_every_mip_with_saturation() {
         use super::{adjust_picture, adjusted_name, split_adjustment};
@@ -7236,18 +7439,18 @@ mod tests {
             area: AreaLight::from_are(ambient, diffuse, Vec3::Z),
             ..Default::default()
         };
-        let tint = super::tint_light(&scene(0x404040, 0x808080), Vec3::ZERO) * 255.0;
+        let tint = crate::tint_light(&scene(0x404040, 0x808080), Vec3::ZERO) * 255.0;
         assert!((tint - Vec3::splat(192.0)).abs().max_element() < 0.5, "{tint}");
-        let tint = super::tint_light(&scene(0x004000, 0x0000C0), Vec3::ZERO) * 255.0;
+        let tint = crate::tint_light(&scene(0x004000, 0x0000C0), Vec3::ZERO) * 255.0;
         assert!((tint - Vec3::new(192.0, 64.0, 0.0)).abs().max_element() < 0.5, "{tint}");
-        assert_eq!(super::tint_light(&scene(0xFFFFFF, 0xFFFFFF), Vec3::ZERO), Vec3::ONE);
+        assert_eq!(crate::tint_light(&scene(0xFFFFFF, 0xFFFFFF), Vec3::ZERO), Vec3::ONE);
     }
 
     /// The client's `lightMaxIntensityInv` and `lightFalloffFactor` with the
     /// default settings.
     #[test]
     fn attenuation_matches_the_game() {
-        let (max_inv, falloff) = super::attenuation_params();
+        let (max_inv, falloff) = crate::attenuation_params();
         assert!((max_inv - 0.4098).abs() < 1e-3, "{max_inv}");
         assert!((falloff - 136.31).abs() < 0.1, "{falloff}");
     }
@@ -7290,9 +7493,11 @@ mod tests {
                 panic!("{name}: Frame is no struct");
             };
             assert_eq!(*span as usize, std::mem::size_of::<super::FrameUniform>(), "{name}");
-            assert_eq!(members.len(), 9, "{name}");
-            // (The last field, which the copies lacked, where it is written.)
-            let time = members.last().unwrap();
+            assert_eq!(members.len(), 11, "{name}");
+            let plane = members.last().unwrap();
+            assert_eq!((plane.name.as_deref(), plane.offset), (Some("cut_plane"), 256));
+            assert_eq!(std::mem::offset_of!(super::FrameUniform, cut_plane), 256);
+            let time = &members[8];
             assert_eq!((time.name.as_deref(), time.offset), (Some("time"), 224), "{name}");
             assert_eq!(std::mem::offset_of!(super::FrameUniform, time), 224);
         }

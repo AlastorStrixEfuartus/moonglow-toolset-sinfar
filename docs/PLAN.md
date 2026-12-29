@@ -3,8 +3,22 @@ type: Reference
 title: 'Moonglow Toolset: Architecture and Record of the Phases'
 description: What Moonglow Toolset reproduces of Aurora, the landscape, its principles, crate architecture and key designs, a record of the phases it was built in with the tests that hold each, the testing strategy and licensing. The plan it began as, kept as the description of what was built.
 tags: [architecture, testing, parity, phases, plan]
-generated: { by: codex/gpt-6.3-astra, at: 2026-12-21T11:54:19Z }
+generated: { by: codex/gpt-6.3-astra, at: 2026-12-28T12:03:08Z }
 sources:
+  - { id: search, resource: crates/mg-search/src/lib.rs }
+  - { id: nui-canvas, resource: crates/mg-nui-preview/src/lib.rs }
+  - { id: editor-sources, resource: crates/mg-ui/tests/support/editor_sources.rs }
+  - { id: ci, resource: .github/workflows/ci.yml }
+  - { id: dependency-cache, resource: .github/workflows/cache.yml }
+  - { id: ci-report, resource: tools/ci/report.py }
+  - { id: walls, resource: crates/mg-render/src/cutaway.rs }
+  - { id: picks, resource: crates/mg-area/src/pick.rs }
+  - { id: mask, resource: crates/mg-render/src/renderer/selection.rs }
+  - { id: depth, resource: crates/mg-render/src/framebuffer.rs }
+  - { id: present, resource: crates/mg-render/src/present.rs }
+  - { id: playback, resource: crates/mg-preview/src/play.rs }
+  - { id: emitters, resource: crates/mg-render/src/particles.rs }
+  - { id: motion, resource: crates/mg-area/src/scene/effects/motion.rs }
   - { id: preview-provider, resource: crates/mg-plugin/src/preview.rs }
   - { id: preview-host, resource: crates/mg-ui/src/preview_values/mod.rs }
 ---
@@ -162,9 +176,14 @@ in this list (test code may also use `mg-testkit` and `mg-testkit-gpu`). All of 
 | `mg-area` | areas as the area editor shows them: tiles with their lights and animation loops, placed objects with their previews and outlines, sun, moon and fog, read from an area's files or built from values (`values`); the renderer's scene of an area, its objects added, moved and taken out and its tiles set anew (a server's `SetTile`: `AreaModel::set_tiles`, `AreaScene::update_tiles`, `Ground::update_tiles`) without building it again; picking, arranging and the walkmesh; the editing half (undoable edits, painting, reshaping, Change Tileset: mg-edit and mg-module) is the default feature `edit`, which a game client (Moonglow Client) leaves off |
 | `mg-update` | the app updating itself: the releases GitHub lists, the package each install takes, its checks against the release's `SHA256SUMS` signed with minisign, the download beside what it replaces, and the install's steps; the requests themselves (ureq) are the feature `http`, the GUI's alone ([the design](update-install-proposal.md)) |
 | `mg-uikit` | the suite's look, on egui alone so that Moonglow Viewer takes it too: the color tokens of the dark and light themes, metrics, the theme applied to egui's style, fonts, the drawn icon set and the generic form helpers ([the UI redesign](ui-redesign-proposal.md)) |
+| `mg-search` | resource indexes, Quick Open ranking and incremental name filters [^search] |
+| `mg-nui-preview` | NUI canvas, interaction, layout and offscreen rendering [^nui-canvas] |
 | `mg-ui` | egui widgets and editors |
-| `apps/mg` | the command line: 45 commands (`mg --help`; the manual's `11-command-line.md`), each able to answer in JSON; `mg nui render` and `mg nui layout` (mg-ui, wgpu) are the default feature `nui-preview`, and the rest builds without the GPU stack |
+| `apps/mg` | the command line: 45 commands (`mg --help`; the manual's `11-command-line.md`), each able to answer in JSON; `mg nui render` and `mg nui layout` (mg-nui-preview, wgpu) are the default feature `nui-preview`, and the rest builds without the GPU stack |
 | `apps/moonglow` | the GUI application |
+
+[^search]: [Resource search](../crates/mg-search/src/lib.rs).
+[^nui-canvas]: [NUI canvas](../crates/mg-nui-preview/src/lib.rs).
 
 Test support: `mg-testkit` (corpus locator, oracle tools, engine runner),
 `mg-testkit-gpu` (the GPU hold, `gpu::hold`, on mg-lock alone, whose
@@ -246,36 +265,79 @@ plane lays them (`mg_render::shadow`; what is left of them is on the
 [deferred list](deferred.md)). Editor overlays (grid, selection, trigger
 polygons, walkmeshes) are drawn over the scene. Toggles like Aurora's "use area lighting" and day/night stay.
 
-Since the [shaders proposal](shaders-proposal.md) was built, the game's own
-GLSL shaders draw the 3D views by default (the Shaders switch): the install's
-programs, a hak's overrides and the custom shaders MTRs name, compiled by
-`mg-shader` (glslang, naga) and drawn by `mg-render`, each mesh with the
-program the engine chooses for it. Moonglow's own WGSL shaders draw where the
-switch is off and where a program fails (reported). Shiny water is drawn by
-the game's `fswater` with copies of the picture drawn so far (the
-[framebuffer proposal](framebuffer-proposal.md); the shaders proposal's M5
-had kept it Moonglow's, as `fswater` without them was farther from the
-client). Both paths are compared with the client's reference scenes.
-The renderer also runs offscreen for image tests (§7, L5): reference scenes are
-compared, within a tolerance, with screenshots of the same area, camera and
-time of day taken in the real client (`nwmain` with a test user directory).
+The [shaders proposal](shaders-proposal.md) introduced the game shaders
+in 2.0. The editor now uses them by default. For each mesh, `mg-render`
+selects the program the game would use. That can be a stock program,
+a hak override, or a custom program from an MTR. The `mg-shader` crate
+compiles the installed GLSL with glslang and translates the SPIR-V to
+naga modules. Verify reports failures under `shader-compile`.
 
-Running the game's own shaders was not chosen for 1.x, and exact
-stock-shader parity is not a goal of the WGSL shader. For 2.0 it is
-chosen ([the shaders proposal](shaders-proposal.md), accepted
-2026-10-21): every mesh draws with the program the engine would choose,
-compiled on the user's machine from the install's and the haks' `.shd`
-files (a hak's override of a stock include, and the custom shaders MTRs
-name, included), by native glslang (relaxed Vulkan rules) into naga. The
-WGSL shader stays as the fallback: for a program still compiling, for one
-that doesn't compile (reported by Verify, not drawn magenta) and with the
-view's Shaders switch off. The switch is on by default once the frame
-budget is met. The compiler is built (`mg-shader`, M0, 2026-10-21:
-glslang-rs, with the combined-sampler split SPIRV-Tools did in the spike
-done in Rust on the SPIR-V words): it takes all 102 programs on the
-development machine to validated naga modules, and Verify's
-`shader-compile` check reports a module's programs that don't compile.
-Nothing is drawn with them yet.
+Moonglow uses its own WGSL while a program compiles, if compilation fails,
+or if the builder turns **Shaders** off. With the game shaders on, shiny
+water uses `fswater`. The [framebuffer copies](framebuffer-proposal.md)
+provide the color and depth behind the water, bottom row first. The
+renderer makes the copies only when a draw needs them. The image tests
+compare both paths with reference scenes from the game client (§7, L5).
+
+#### Views in Rust applications
+
+An application can set `View::cutaway` or `Scene::cutaway` for one camera.
+The opening follows the player's feet even if the camera looks elsewhere.
+It affects tiles and static placeables in front of the player. Their
+shadows and collision geometry stay intact. The built-in shaders and
+the game's standard lit and decal programs support the opening. Custom programs
+must implement keyholing to show it.[^walls]
+
+Project the opening once with `Cutaway::project`. Use the result with
+`AreaScene::ray_hit_visible` for objects or `ProjectedCutaway::cuts` for
+individual tile hits. If several rays test one pose, prepare the object
+once with `AreaScene::prepare_pick_live`. The bounds and rays then share
+the skinned vertices. A ray can pass through one face and hit another
+on the same model.[^picks]
+
+Draw the scene before the interface. These optional steps can use the
+same command encoder.
+
+* `Renderer::render_targets_with_mask` draws the scene and marks the
+  visible samples of selected instances. Read one `R32Uint` texel per
+  pixel. Bit `i` corresponds to sample `i` in `Targets::depth`. Surfaces
+  at exactly the same depth share coverage.[^mask]
+* `Targets::post_depth` gives the current scene depth, top row first,
+  even on dry frames. At 1× it returns the original view. With more
+  samples it takes the nearest depth at each pixel. Both paths give
+  `Depth32Float` and keep the raw samples.[^depth]
+* For a separate output texture, draw the interface over the effects
+  and call `Frame::present_encoded_from`. The original scene stays in
+  the targets. To capture the final picture, read the output texture.[^present]
+
+#### Playback and effects
+
+A negative speed reverses a loop in place. Events follow the direction
+of travel. A one-shot holds still at a negative speed. To limit the
+transition to idle on one explicit stop, call `stop_with_blend_cap` on
+`Player` or `Live`. The shorter of the idle transition and the cap
+determines the blend time in seconds.[^playback]
+
+For a separate particle simulation, pass the step from `Player::loop_step`
+to `Particles::update_looping`. A burst fires on arrival at its key,
+including the first frame of a new loop or restart. The particles still
+age in real time. `AreaScene::particles_live` does this for you.[^emitters]
+
+Use a separate `EffectKey` for each beam, flight, or effect at a location.
+A beam follows two posed hooks. A projectile travels between two fixed
+world positions for the specified duration. Its clock starts on the
+first step. An impact needs its own call to `AreaScene::apply_effect_at`.
+Call `Live::cancel_effect` to remove one occurrence. Call `Live::reset`
+on every area entry, even when the area ID stays the same.[^motion]
+
+[^walls]: [Opening and projection](../crates/mg-render/src/cutaway.rs).
+[^picks]: [Object picks](../crates/mg-area/src/pick.rs).
+[^mask]: [Visible samples](../crates/mg-render/src/renderer/selection.rs).
+[^depth]: [Depth and framebuffer copies](../crates/mg-render/src/framebuffer.rs).
+[^present]: [Presentation](../crates/mg-render/src/present.rs).
+[^playback]: [Player](../crates/mg-preview/src/play.rs).
+[^emitters]: [Particle simulation](../crates/mg-render/src/particles.rs).
+[^motion]: [Beams and flights](../crates/mg-area/src/scene/effects/motion.rs).
 
 ### 5.6 Tile painting
 
@@ -452,18 +514,59 @@ files run side by side; at most eight servers run at once
 How this came about, with the timings before and after, is in the
 [test review](test-review.md).
 
-**CI.** `.github/workflows/ci.yml` runs on Linux, Windows and macOS, two
-jobs on each side by side: Lint (`cargo fmt --check` and the three clippy
-commands of `CLAUDE.md`) and Test (`cargo test --workspace --lib --bins
---tests`, the corpus tests skipping without a game, then the doc tests).
-The tests are built without debug information
-(`CARGO_PROFILE_TEST_DEBUG=0`); the build's `--timings` report is each
-Test job's artifact, to read where the time went (Windows builds every
-unit about 1.8 times as long as Linux, compile and link alike, so its
-Test job is the long pole; `rust-lld` there didn't shorten it). The dependencies' builds are
-cached (rust-cache), saved by `develop` alone: a branch or pull request
-starts from develop's cache and saves none, so a branch that changes
-the dependencies builds the changed ones on each of its runs.
+### CI measurements
+
+CI runs Lint and Test side by side on Linux,
+Windows and macOS. Lint runs formatting and [Clippy](../tools/ci/clippy.sh).
+Test builds the workspace tests except the local corpus, runs them, then runs
+the documentation tests. All test steps, including the Windows search for
+executables that need DXC, inherit `CARGO_PROFILE_TEST_DEBUG=0`. Each Test job
+uploads its Cargo timing report. [Local checks](../CLAUDE.md#commands) keep
+the normal development profile.[^ci]
+
+The CLI and the NUI Creator use one canvas. A default build of `mg` can
+draw a window without compiling the editor. A build without default
+features leaves out the preview and GPU stack. Clippy checks these
+dependency graphs separately because a workspace build unifies features.
+The [editor source list](../crates/mg-ui/tests/support/editor_sources.rs)
+includes Quick Open search and every crate that depends directly on egui
+or the UI kit. The [dropdown and edit checks](../crates/mg-ui/tests/one_gate.rs)
+and the menu scrolling check cover the kit too. The color, icon, dialog and
+context menu checks cover its callers.
+
+Only a successful push run of CI for the same commit in this repository can
+supply an earlier result. A pull request checks its merge commit. Full CI
+saves dependencies only on develop. When a tested commit reaches develop
+and skips both matrices, a separate workflow
+checks the six cache keys. It uses the same runner, job ID, compiler, Cargo
+profile and commands for each. An exact hit needs no download. A different
+compiler or dependency graph can require a new build. Cache maintenance
+cannot count as verification.[^dependency-cache]
+
+For a completed workflow, run `python3 tools/ci/report.py RUN_ID` from this
+checkout with GitHub CLI access. Include any related cache run as a second
+ID to count its runner time too. The report includes all attempts, even
+when a retry ran only one failed job. For offline analysis, save the latest
+Actions run JSON, that attempt's jobs page and its log archive as
+`ID.json`, `ID.jobs` and `ID.zip` in one directory and pass
+`--offline DIRECTORY`. For earlier attempts, use `ID-1.json`, `ID-1.jobs`
+and `ID-1.zip` for the first attempt and so on. The report counts Cargo
+compilation and check lines, including repeated builds with different
+features. Cache times include unpacking or compression. A lookup alone
+does not transfer an archive.[^ci-report]
+
+Compare the same jobs on the same platforms, compiler and dependency graph.
+Use the first failed job to begin diagnosis. The last job measures the wait
+for all results, and the sum of job durations measures runner use. Include
+failed attempts in cost comparisons. A partial cache hit can still rebuild
+every dependency, so check actual compilation counts before attributing a
+speedup to the cache.
+
+[^ci]: [Branch and pull request checks](../.github/workflows/ci.yml).
+[^dependency-cache]: [Develop dependency cache](../.github/workflows/cache.yml).
+[^ci-report]: [Job and cache measurements](../tools/ci/report.py).
+
+### Oracle differences
 
 When an oracle tool disagrees with Moonglow, an engine test decides and the
 divergence is recorded (see `CLAUDE.md`). So far: `nwn_twoda` drops `""` 2DA

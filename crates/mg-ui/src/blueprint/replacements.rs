@@ -1187,7 +1187,7 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
         // (A key typed looks among what the filter before it found, not
         // among every name: 6.4 ms a letter at 135,000 textures.)
         let narrowing_id = id.with("narrowing");
-        type Kept = (Arc<Textures>, TextureFilters, crate::narrowing::Narrowing);
+        type Kept = (Arc<Textures>, TextureFilters, mg_search::Narrowing);
         let kept = ui.data(|d| d.get_temp::<Kept>(narrowing_id));
         let mut narrowing = match kept {
             Some((of, previous, n)) if Arc::ptr_eq(&of, &textures) && previous == filters => n,
