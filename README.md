@@ -2,29 +2,80 @@
   <img src="packaging/icons/moonglow.svg" width="128" height="128" alt="Moonglow Toolset">
 </p>
 
-<h1 align="center">Moonglow Toolset</h1>
+<h1 align="center">Moonglow Toolset – Sinfar ASEC edition</h1>
 
 <p align="center">
-  A module toolset for <strong>Neverwinter Nights: Enhanced Edition</strong>, rebuilt from scratch.<br>
-  Everything that Aurora does, natively on Linux, Windows, and macOS, and a good deal that Aurora does not do.
+  Build areas for <strong>Sinfar</strong> in Neverwinter Nights: Enhanced Edition.<br>
+  Preview XDATA, control individual objects in the Outliner and send the active area to Sinfar with Ctrl+S.
 </p>
 
 <p align="center">
   <a href="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest"><img src="https://img.shields.io/github/v/release/AlastorStrixEfuartus/moonglow-toolset-sinfar?label=release" alt="Latest release"></a>
-  <a href="https://github.com/jadzziaa/moonglow-toolset/actions/workflows/ci.yml"><img src="https://github.com/jadzziaa/moonglow-toolset/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
+  <a href="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/actions/workflows/ci.yml"><img src="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/actions/workflows/ci.yml/badge.svg?branch=develop" alt="Sinfar CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
-  <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-555" alt="Linux, Windows, macOS">
+  <img src="https://img.shields.io/badge/portable_download-Windows_x64-555" alt="Portable download for Windows x64">
 </p>
 
 <p align="center">
   <a href="https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest"><strong>Download</strong></a> ·
+  <a href="#what-the-sinfar-edition-adds"><strong>Sinfar features</strong></a> ·
   <a href="docs/manual/README.md"><strong>User manual</strong></a> ·
   <a href="docs/manual/14-coming-from-aurora.md"><strong>Coming from Aurora</strong></a>
 </p>
 
+## What the Sinfar edition adds
+
+This fork builds on [jadzziaa’s Moonglow Toolset](https://github.com/jadzziaa/moonglow-toolset).
+It keeps the original module editor, scripting tools and 3D area view. The
+additions below let you build for [Sinfar](https://nwn.sinfar.net/) without
+leaving the editor to write XDATA strings or package each area by hand.
+
+| Task | Original Moonglow | Sinfar ASEC edition |
+| --- | --- | --- |
+| Change a placeable’s appearance | Uses Enhanced Edition texture replacements. | Preview texture swaps, color, opacity, offsets and rotation on load and while editing. Store them in the `XDATA` string variable. |
+| Rotate a static placeable | Three-axis rotation handles are available for non-static placeables. | Enable XDATA and drag the rotation rings on a static placeable to write its X, Y and Z rotation into XDATA. |
+| Work around overlapping objects | The Outliner lets you hide a whole category. | Click an object’s **eye** to hide it or its **cursor** to keep it visible and click through it. |
+| Pick a texture | The picker can include interface textures. | Portrait textures are hidden by default. Check **Include portrait textures** to see them alongside other textures. |
+| Save an area | Save the module and export resources separately. | Choose whether **Ctrl+S** also creates a local area ERF or uploads it to Sinfar and requests a reload after verification. |
+
+**Editing XDATA.** Open a placeable’s **Visuals → Texture Replacements** and
+enable **Sinfar replacements (XDATA)**. Use the RGB sliders or enter precise
+values in **XDATA adjustments**. These edits leave the EE replacement list alone.
+
+**Outliner shortcuts.** To edit furniture under a glass roof, turn off selection
+on the roof. Drag along either icon column to change several rows.
+Click an icon on a selected row to apply it to the whole selection. The header
+icons affect the entire area, including collapsed and filtered rows. If any
+objects are hidden, one click on the header eye shows them all again. Moonglow
+[remembers these choices](docs/manual/02-main-window.md#the-outliner) separately
+from your module and exported ERFs.
+
+### Saving an area for Sinfar
+
+Open **Tools → Options → Sinfar** and choose what happens after **Ctrl+S** saves the module.
+
+- **Save module only** keeps the standard Moonglow workflow.
+- **Export local ERF only** writes the active area to disk for manual upload. No portal login is needed.
+- **Upload and reload active area** creates the same local ERF, finds a single writable ERF matching the area prefix and uploads using **Merge**. Moonglow checks the portal copy before requesting a reload. If it cannot verify the upload, it skips the reload and reports why in the log.
+
+For example, saving `demo_harbor` in `world.mod` with either export mode
+writes `world.mod.sinfar/demo.erf` beside the module. The prefix is the part
+before the first underscore, so Moonglow looks for a writable ERF with
+the prefix `demo`. The archive contains only the active area’s
+`.are` and `.git` files. It excludes `.gic`.
+
+**Each export overwrites the local ERF for that prefix.** Copy it elsewhere
+before saving another area with the same prefix if you need both files.
+**Portal uploads always use Merge.** Moonglow skips the upload if it cannot
+identify the Merge option.
+
+Sign in on the Sinfar options page to see writable and read-only ERFs.
+On Windows you can save your login in Windows Credential Manager. Moonglow
+can use it on the first upload and when a portal session expires.
+
 ![The area view: a district of Neverwinter from the original campaign, with the placeable palette beside it](docs/images/area.jpg)
 
-## What it is
+## About the original Moonglow Toolset
 
 Moonglow is a reimplementation of BioWare's Aurora Toolset. It is written
 in Rust, with an [egui](https://github.com/emilk/egui) interface and a
@@ -117,20 +168,16 @@ The later work on Moonglow follows what builders have long asked of Aurora
 
 ## Download
 
-Packages for each system are on the
-[releases page](https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest):
+The [latest Sinfar release](https://github.com/AlastorStrixEfuartus/moonglow-toolset-sinfar/releases/latest)
+provides a **Windows x64 portable ZIP**. Extract the entire archive into a new
+folder, keep `dxcompiler.dll` beside `moonglow.exe` and run `moonglow.exe`.
+If Moonglow cannot find Neverwinter Nights: Enhanced Edition, select the
+game folder in **Tools → Options → Folders**.
 
-| System | Package |
-| --- | --- |
-| Linux (x86-64) | `Moonglow-<version>-x86_64.AppImage`: Make it executable and run it. It needs glibc 2.35 or newer. |
-| Windows 10 and 11 | `Moonglow-<version>-windows-x64-setup.exe` |
-| macOS 11 and later | `Moonglow-<version>-macos.dmg` |
-
-Moonglow finds the game where Steam installs it. If the game is in a
-different place, choose its folder in Tools › Options › Folders. The
-packages are not signed yet. Thus Windows' SmartScreen and macOS'
-Gatekeeper ask you before the first run. The release notes tell you how to
-allow it.
+The version in the title bar combines the upstream version and the Sinfar
+revision. For example, `5.44.0.s7` is based on Moonglow `5.44.0` with Sinfar
+revision 7. The update checker follows this fork’s releases. Install portable
+updates manually using the ZIP.
 
 ### Scoop (Windows)
 
@@ -142,18 +189,17 @@ scoop bucket add moonglow https://github.com/AlastorStrixEfuartus/moonglow-tools
 scoop install moonglow
 ```
 
-### Nix
+### Nix (original Moonglow)
 
-On NixOS, you can run Moonglow directly from this repository:
+These commands run the upstream edition without the Sinfar additions.
 
 ```sh
 nix run github:jadzziaa/moonglow-toolset                 # the GUI
 nix shell github:jadzziaa/moonglow-toolset -c mg --help   # the command-line tools
 ```
 
-The flake builds from source. Thus you get the latest commit on `develop`,
-not the last release. With Nix on a different Linux distribution, `mg`
-works as it is. But the GUI typically needs a wrapper such as
+The upstream flake builds from source. On other Linux distributions, `mg`
+works as it is. The GUI typically needs a wrapper such as
 [nixGL](https://github.com/nix-community/nixGL) to reach your graphics
 drivers.
 
