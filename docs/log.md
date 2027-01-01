@@ -1,5 +1,10 @@
 # Update log
 
+## 2027-01-01
+
+* Preview [Sinfar XDATA texture choices](manual/05-blueprints.md) directly on
+  placed objects while browsing. Cancel restores the previous texture.
+
 ## 2026-12-29
 
 * Integrated Moonglow 5.44.0 with Sinfar Outliner controls and XDATA rendering.

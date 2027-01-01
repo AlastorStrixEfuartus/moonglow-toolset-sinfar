@@ -1595,10 +1595,9 @@ pub struct Moonglow {
     /// The Variables pages of the open Properties windows: each object's
     /// list as being edited there (`widgets::variables_page`).
     pub(crate) var_pages: HashMap<(ResKey, mg_edit::GffPath), widgets::VarPage>,
-    /// Objects' variables as a color is being picked for them, not yet
-    /// set (a picker open: the Variables page's swatch, the Tint
-    /// section's): the area views draw the objects so, and the command is
-    /// made as the picker closes. What the windows ask for in a frame
+    /// Temporary variables for a color or Sinfar texture being picked.
+    /// The area draws these without editing the module. Only accepting the
+    /// picker commits the change. What the windows ask for in a frame
     /// ([`Moonglow::var_preview_next`]) is drawn from the next.
     pub var_preview: Vec<(ResKey, mg_edit::GffPath, Vec<mg_gff::Struct>)>,
     pub(crate) var_preview_next: Vec<(ResKey, mg_edit::GffPath, Vec<mg_gff::Struct>)>,
@@ -2638,7 +2637,7 @@ impl Moonglow {
                 None => self.last_press.map(|(p, l)| (l, p)),
             };
         }
-        // (A color being picked, as the windows asked in the frame before.)
+        // Temporary picker values requested in the previous frame.
         self.var_preview = std::mem::take(&mut self.var_preview_next);
         let wearer = self.wearer();
         self.thumbnails.begin_frame(self.ws.as_ref(), wearer);

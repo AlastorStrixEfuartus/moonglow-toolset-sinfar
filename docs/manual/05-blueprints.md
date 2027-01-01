@@ -1184,8 +1184,12 @@ Shared parts:
   would.
   - On a Sinfar placeable, select **Sinfar replacements (XDATA)** under
     **Texture Replacements** and use **Select Texture…** or enter the names.
-    The toolset previews the substitution and stores it in the XDATA string
-    local. Placeables that already have that local open with this mode selected.
+    For a placed object, click textures in the gallery or move between them
+    with the arrow keys to preview each choice in the 3D area. **Cancel**,
+    **Escape** or closing the picker restores the previous texture. **OK**,
+    **Enter** on a picture or a double-click applies the choice to the XDATA
+    string local as one undoable edit. Placeables that already have that
+    local open with this mode selected.
     To rotate a static placeable in the area view, select it, hold **Shift**,
     and drag one of the three colored rings. Hover over a ring to see the
     XDATA rotation field it changes. The model turns around its XDATA offset

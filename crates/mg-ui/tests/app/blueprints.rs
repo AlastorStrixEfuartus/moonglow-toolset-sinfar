@@ -5838,6 +5838,162 @@ fn a_creature_s_ok_sorts_its_feats_by_name() {
     assert_eq!(feats(&mut h), before);
 }
 
+/// A placed static chest with an existing Sinfar replacement. Browsing in the
+/// floating window changes the area model but leaves the actual GIT alone.
+#[test]
+fn sinfar_texture_gallery_previews_in_area_until_accepted_or_cancelled() {
+    use mg_preview::sinfar::{Adjustment, XData};
+    let user = mg_testkit::scratch_dir("sinfar-texture-gallery-user");
+    std::fs::create_dir_all(user.join("override")).unwrap();
+    for (name, rgb) in [
+        ("shp02_wall04", [255, 0, 0]),
+        ("shp02_wall05", [0, 255, 0]),
+        ("shp02_wall06", [0, 0, 255]),
+    ] {
+        let image = mg_image::Rgba {
+            width: 32,
+            height: 32,
+            data: [rgb[0], rgb[1], rgb[2], 255].repeat(32 * 32),
+        };
+        std::fs::write(
+            user.join("override").join(format!("{name}.tga")),
+            mg_image::tga::write(&image, false),
+        )
+        .unwrap();
+    }
+    let Some((app, rs, area)) =
+        area_app("sinfar-gallery", "ttr01", None, 4, Some(user), &|_, _, _| {})
+    else {
+        return;
+    };
+    let mut h = area_gpu_harness(app, rs, 2240.0, 870.0);
+    h.run_steps(3);
+    let git = ResKey::new(area, ResType::GIT);
+    let path = mg_edit::GffPath::root().item("Placeable List", 0);
+    place_tinted_chest(h.state_mut(), git);
+    settle(&mut h);
+    let object = |h: &mut Harness<'_, Moonglow>| {
+        path.get(&h.state_mut().ws.as_mut().unwrap().doc(&git).unwrap().root).unwrap().clone()
+    };
+    let chest = object(&mut h);
+    // The first rows are particle emitters. Pick the chest's visible wood.
+    let old = "plc_woodb256".to_string();
+    let row = {
+        let game = h.state().game.as_deref().unwrap();
+        let model = mg_preview::placeable(game, &chest).unwrap();
+        mg_preview::replaceable::textures(game, &model)
+            .iter()
+            .position(|texture| texture.name.eq_ignore_ascii_case(&old))
+            .unwrap()
+    };
+    let mut data = XData::default();
+    data.textures.insert(old.clone(), "shp02_wall04".into());
+    data.set_adjustment(Adjustment::Green, 12.0).unwrap();
+    let mut vars = chest.list("VarTable").unwrap().to_vec();
+    let mut local = mg_gff::Struct::new(0);
+    local.set("Name", mg_gff::Value::String(b"XDATA".to_vec()));
+    local.set("Type", mg_gff::Value::Dword(3));
+    local.set("Value", mg_gff::Value::String(data.encode().unwrap().unwrap().into_bytes()));
+    vars.push(local);
+    let set = |label: &str, value| mg_edit::Edit::SetField {
+        key: git,
+        path: path.clone(),
+        label: label.into(),
+        value: Some(value),
+    };
+    h.state_mut().actions.push(mg_ui::Action::Apply(mg_edit::Command::new(
+        "Load static chest",
+        vec![set("Static", mg_gff::Value::Byte(1)), set("VarTable", mg_gff::Value::List(vars))],
+    )));
+    settle(&mut h);
+    let tab = Tab::Instance { area, path: path.clone() };
+    h.state_mut().blueprint_pages.insert((git, path.clone()), "Visuals");
+    h.state_mut().actions.push(mg_ui::Action::OpenTab(tab.clone()));
+    settle(&mut h);
+    let at = h.state().dock.find_tab(&tab).unwrap();
+    if let Some(w) = h.state_mut().dock.get_window_state_mut(at.surface) {
+        w.set_position(egui::pos2(1440.0, 60.0)).set_size(egui::vec2(760.0, 680.0));
+    }
+    // Leave the chest visible beside the picker for GPU captures.
+    let view = h.state_mut().area_views.get_mut(&area).unwrap();
+    view.grid = false;
+    view.orbit = Some(mg_ui::area_view::Orbit {
+        target: glam::Vec3::new(16.4, 20.0, 0.4),
+        yaw: -std::f32::consts::FRAC_PI_2,
+        pitch: 45f32.to_radians(),
+        distance: 6.0,
+    });
+    let dir = shot_dir("ui-sinfar-textures");
+    let capture = |h: &mut Harness<'_, Moonglow>, name: &str, channel: usize| {
+        h.run_steps(4);
+        let img = h.render().unwrap();
+        if let Some(dir) = &dir {
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        // Sample only the 3D chest, not the swatch or gallery thumbnails.
+        let center = screen(h, area, glam::vec3(12.0, 20.0, 0.4));
+        let rect = egui::Rect::from_center_size(center, egui::vec2(130., 110.));
+        let chest = crop_rect(&img, rect, h.ctx.pixels_per_point(), 0.);
+        let colored = chest
+            .pixels()
+            .filter(|p| {
+                let other = p[(channel + 1) % 3].max(p[(channel + 2) % 3]);
+                p[channel].saturating_sub(other) > 24
+            })
+            .count();
+        assert!(colored > 500, "{name}: only {colored} pixels in the expected color");
+    };
+    settle(&mut h);
+    let drawn = |h: &Harness<'_, Moonglow>| {
+        let view = &h.state().area_views[&area];
+        let chest = view.model.as_ref().unwrap().object(mg_area::ObjectKind::Placeable, 0).unwrap();
+        let base = &chest.preview.as_ref().unwrap().base;
+        assert_eq!(base.rgba_adjustment, [0, 12, 0, 0]);
+        base.textures[&old].clone()
+    };
+    let depth = |h: &Harness<'_, Moonglow>| h.state().ws.as_ref().unwrap().undo_depth();
+    let before = object(&mut h);
+    let undo = depth(&h);
+    assert_eq!(drawn(&h), "shp02_wall04");
+    capture(&mut h, "before", 0);
+    for close in ["Cancel", "Escape", "OK"] {
+        h.get_all_by_label("Select Texture…").nth(row).unwrap().click();
+        settle(&mut h);
+        type_into_hint(&mut h, "Find", "shp02_wall");
+        for (name, channel) in [("shp02_wall06", 2), ("shp02_wall05", 1)] {
+            if close == "Escape" && channel == 1 {
+                h.key_press(egui::Key::ArrowLeft);
+            } else {
+                h.get_by_label(name).click();
+            }
+            settle(&mut h);
+            h.get_by_label("Select Texture");
+            assert_eq!(drawn(&h), name);
+            capture(&mut h, name, channel);
+            assert_eq!(object(&mut h), before);
+            assert_eq!(depth(&h), undo);
+        }
+        if close == "Escape" {
+            h.key_press(egui::Key::Escape);
+        } else {
+            h.get_all_by_label(close).last().unwrap().click();
+        }
+        settle(&mut h);
+        assert!(h.query_by_label("Select Texture").is_none());
+        capture(&mut h, close, usize::from(close == "OK"));
+        if close == "OK" {
+            assert_eq!(drawn(&h), "shp02_wall05");
+            assert_eq!(XData::from_object(&object(&mut h)).unwrap().textures[&old], "shp02_wall05");
+            assert_eq!(depth(&h), undo + 1);
+            h.state_mut().actions.push(mg_ui::Action::Undo);
+            settle(&mut h);
+        }
+        assert_eq!(drawn(&h), "shp02_wall04");
+        assert_eq!(object(&mut h), before);
+        assert_eq!(depth(&h), undo);
+    }
+}
+
 #[test]
 fn sinfar_texture_edits_only_the_string_local_and_undo_restores_the_object() {
     let Some((mut h, key)) = blueprint_harness("plc_chest1", "sinfar_visuals", ResType::UTP) else {

@@ -3699,11 +3699,9 @@ struct Read {
 /// the window kept going ([`Moonglow::background_jobs`]: the desktop
 /// app), on a thread of its own: the view shows it once it is read, its
 /// models as their textures are ([`mg_render::Renderer::textures_apart`]).
-/// Draws the objects a color is being picked for with it
-/// ([`Moonglow::var_preview`]: the Variables page's swatch, the Tint
-/// section's), each read again from its struct with those variables, as
-/// an edit of them reads it; and those no longer picked for as they are.
-/// No command is made: the window makes one as its picker closes.
+/// Draw a temporary color or Sinfar texture from [`Moonglow::var_preview`].
+/// When a picker closes, read the object's current variables from the
+/// workspace again, whether the change was accepted or cancelled.
 fn preview_variables(app: &mut Moonglow, view: &mut AreaView) {
     let git_key = view.git();
     let wanted: Vec<(mg_edit::GffPath, Vec<mg_gff::Struct>)> = (app.var_preview.iter())

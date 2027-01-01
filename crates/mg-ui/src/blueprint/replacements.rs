@@ -716,7 +716,7 @@ pub(super) fn textures(f: &mut Form<'_>, ui: &mut Ui) {
     if let Some((entry, old, new)) = pick {
         open_gallery(f, ui, entry, old, new);
     }
-    if let Some(picked) = gallery(f, ui) {
+    if let Some(picked) = gallery(f, ui, &p) {
         set_new = Some(picked);
     }
     if let Some((entry, old, new)) = set_new {
@@ -1132,6 +1132,22 @@ fn open_gallery(f: &mut Form<'_>, ui: &Ui, entry: Option<usize>, old: String, cu
 }
 
 impl TexturePick {
+    /// Prepare exactly the same per-instance changes as OK, but give only the
+    /// temporary variable lists to the area. Never enqueue an edit while browsing.
+    fn preview_sinfar(&self, f: &mut Form<'_>, new: ResRef) {
+        let pairs = Pairs::SINFAR;
+        let Some(items) = pairs.replaced(pairs.items(f), self.entry, &self.old, new) else {
+            return;
+        };
+        let Ok(Some(command)) = pairs.sinfar_command(f, &items) else { return };
+        for edit in command.edits {
+            if let mg_edit::Edit::SetField { key, path, value: Some(Value::List(vars)), .. } = edit
+            {
+                f.app.var_preview_next.push((key, path, vars));
+            }
+        }
+    }
+
     fn listed(&mut self, textures: Option<Arc<Textures>>) {
         let Some(textures) = textures.filter(|_| self.listing) else { return };
         self.filters.interface |= self
@@ -1158,12 +1174,17 @@ impl TexturePick {
 /// Select Texture, while it is open: Find, the textures as pictures (made
 /// as they come into sight, a few milliseconds' worth a frame), the one
 /// chosen larger; OK gives (the model's texture, the one picked).
-fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResRef)> {
+fn gallery(
+    f: &mut Form<'_>,
+    ui: &mut Ui,
+    pairs: &Pairs,
+) -> Option<(Option<usize>, String, ResRef)> {
     let id = f.id("texture-gallery");
     let mut state: TexturePick = ui.data(|d| d.get_temp(id))?;
     if state.listing {
         state.listed(texture_names(f.app, ui));
     }
+    let previous = state.chosen.clone();
     let needle = mg_core::text::Needle::new(&state.filter);
     let textures = state.textures.clone();
     let filters = state.filters;
@@ -1377,12 +1398,21 @@ fn gallery(f: &mut Form<'_>, ui: &mut Ui) -> Option<(Option<usize>, String, ResR
     if left > 0 {
         ui.ctx().request_repaint_after(Duration::from_millis(10));
     }
-    let picked = state
-        .chosen
-        .as_deref()
-        .filter(|_| ok)
-        .and_then(|c| ResRef::from_str(c).ok())
-        .map(|r| (state.entry, state.old.clone(), r));
+    let choice = state.chosen.as_deref().and_then(|c| ResRef::from_str(c).ok());
+    if pairs.field == "XDATA" && f.key.restype == ResType::GIT {
+        // The area consumes temporary variables on the next frame, even when
+        // the picker is in a floating window. Closing drops the overlay.
+        if previous != state.chosen || ok || cancel {
+            ui.ctx().request_repaint();
+        }
+        if !ok
+            && !cancel
+            && let Some(new) = choice
+        {
+            state.preview_sinfar(f, new);
+        }
+    }
+    let picked = choice.filter(|_| ok).map(|r| (state.entry, state.old.clone(), r));
     let made_id = id.with("made");
     if ok || cancel {
         if let Some(made) = ui.data_mut(|d| d.remove_temp::<MadePictures>(made_id)) {
